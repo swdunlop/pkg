@@ -149,14 +149,22 @@ func Tx(ctx context.Context, fn func(context.Context) error) (rerr error) {
 	}
 	panicked := true
 	defer func() {
-		if panicked || rerr != nil {
-			execConn(conn, "ROLLBACK TO "+name)
-			execConn(conn, "RELEASE "+name)
-		} else {
-			if err := execConn(conn, "RELEASE "+name); err != nil {
+		if !panicked && rerr == nil {
+			if err := execConn(conn, "RELEASE "+name); err == nil {
+				return
+			} else {
 				rerr = err
 			}
 		}
+		if conn.AutocommitEnabled() {
+			return
+		}
+		// Clear the interrupt channel so a canceled context cannot abort
+		// ROLLBACK TO / RELEASE and leave the connection in an open tx.
+		prev := conn.SetInterrupt(nil)
+		defer conn.SetInterrupt(prev)
+		_ = execConn(conn, "ROLLBACK TO "+name)
+		_ = execConn(conn, "RELEASE "+name)
 	}()
 	rerr = fn(ctx)
 	panicked = false

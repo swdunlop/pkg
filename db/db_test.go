@@ -1101,3 +1101,69 @@ func TestTxV_Rollback(t *testing.T) {
 		t.Errorf("expected 'original' after rollback, got %q", got)
 	}
 }
+
+// TestTx_RollbackAfterInterrupt ensures that canceling the connection's
+// interrupt channel mid-transaction still rolls back and releases the
+// savepoint instead of leaving the connection stuck in an open transaction.
+func TestTx_RollbackAfterInterrupt(t *testing.T) {
+	ctx := setup(t)
+	conn := db.From(ctx)
+	exec(t, ctx, "CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT)")
+	exec(t, ctx, "INSERT INTO items VALUES (1, 'original')")
+
+	txCtx, cancel := context.WithCancel(ctx)
+	conn.SetInterrupt(txCtx.Done())
+
+	err := db.Tx(txCtx, func(ctx context.Context) error {
+		if _, err := db.Exec(ctx, "UPDATE items SET val = 'dirty' WHERE id = 1"); err != nil {
+			return err
+		}
+		cancel()
+		return txCtx.Err()
+	})
+	if err == nil {
+		t.Fatal("expected error from canceled transaction")
+	}
+
+	// Simulate sqlitex.Pool.Put resetting the interrupt channel before reuse.
+	conn.SetInterrupt(nil)
+	if !conn.AutocommitEnabled() {
+		t.Fatal("expected connection back in autocommit mode after interrupted rollback")
+	}
+	got, err := db.Select[string]("items", "val").Where("id = ?").Exec1(ctx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != "original" {
+		t.Errorf("expected 'original' after interrupted rollback, got %q", got)
+	}
+}
+
+// TestTx_FailedReleaseRollsBack ensures that when RELEASE fails on commit
+// (for example, a deferred foreign-key violation), Tx rolls back and releases
+// the savepoint rather than leaving the transaction open on the connection.
+func TestTx_FailedReleaseRollsBack(t *testing.T) {
+	ctx := setup(t)
+	conn := db.From(ctx)
+	exec(t, ctx, "PRAGMA foreign_keys = ON")
+	exec(t, ctx, "CREATE TABLE parent (id INTEGER PRIMARY KEY)")
+	exec(t, ctx, "CREATE TABLE child (id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED)")
+
+	err := db.Tx(ctx, func(ctx context.Context) error {
+		_, err := db.Exec(ctx, "INSERT INTO child(id, parent_id) VALUES (1, 999)")
+		return err
+	})
+	if err == nil {
+		t.Fatal("expected deferred foreign-key error on RELEASE")
+	}
+	if !conn.AutocommitEnabled() {
+		t.Fatal("expected connection back in autocommit mode after failed RELEASE")
+	}
+	n, err := db.Select[int]("child", "COUNT(*)").Exec1(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Errorf("expected 0 rows after failed RELEASE rollback, got %d", n)
+	}
+}
