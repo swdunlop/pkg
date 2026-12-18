@@ -2104,10 +2104,11 @@ func TestExternalUnsupportedTypeErrors(t *testing.T) {
 	}
 }
 
-func TestExternalUint64OverflowErrors(t *testing.T) {
+func TestExternalUint64LargeValue(t *testing.T) {
+	const want uint64 = math.MaxInt64 + 1
 	huge := func(ctx context.Context, b seminaive.Bindings) iter.Seq[[]any] {
 		return func(yield func([]any) bool) {
-			yield([]any{"x", uint64(math.MaxInt64) + 1})
+			yield([]any{"x", want})
 		}
 	}
 
@@ -2121,12 +2122,16 @@ func TestExternalUint64OverflowErrors(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_, err = tr.Transform(context.Background(), memory.NewBuilder().Build())
-	if err == nil {
-		t.Fatal("expected an error, got nil")
+	out, err := tr.Transform(context.Background(), memory.NewBuilder().Build())
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
 	}
-	if !strings.Contains(err.Error(), "ext_huge") {
-		t.Errorf("expected error to name predicate ext_huge, got: %v", err)
+	var got []datalog.Constant
+	for row := range out.Facts("huge", 2) {
+		got = append(got, row[1])
+	}
+	if len(got) != 1 || got[0] != datalog.Uint(want) {
+		t.Fatalf("huge = %v, want [Uint(%d)]", got, want)
 	}
 }
 
@@ -2208,9 +2213,10 @@ func TestBuiltinUnsupportedTypeErrors(t *testing.T) {
 	}
 }
 
-func TestBuiltinUint64OverflowErrors(t *testing.T) {
+func TestBuiltinUint64LargeValue(t *testing.T) {
+	const want uint64 = math.MaxInt64 + 1
 	huge := func(inputs []any) (any, bool) {
-		return uint64(math.MaxInt64) + 1, true
+		return want, true
 	}
 
 	b := memory.NewBuilder()
@@ -2227,12 +2233,16 @@ func TestBuiltinUint64OverflowErrors(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_, err = tr.Transform(context.Background(), input)
-	if err == nil {
-		t.Fatal("expected an error, got nil")
+	out, err := tr.Transform(context.Background(), input)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
 	}
-	if !strings.Contains(err.Error(), "@huge") {
-		t.Errorf("expected error to name builtin @huge, got: %v", err)
+	var got []datalog.Constant
+	for row := range out.Facts("huge", 2) {
+		got = append(got, row[1])
+	}
+	if len(got) != 1 || got[0] != datalog.Uint(want) {
+		t.Fatalf("huge = %v, want [Uint(%d)]", got, want)
 	}
 }
 

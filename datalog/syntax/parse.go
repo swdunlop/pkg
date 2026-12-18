@@ -1464,10 +1464,13 @@ func (p *parser) parseTerm() (datalog.Term, error) {
 	case tokInt:
 		val := p.advance().val
 		n, err := strconv.ParseInt(val, 10, 64)
-		if err != nil {
-			return nil, p.errorf(p.prev.pos, "invalid integer %q: %v", val, err)
+		if err == nil {
+			return datalog.Integer(n), nil
 		}
-		return datalog.Integer(n), nil
+		if u, uerr := strconv.ParseUint(val, 10, 64); uerr == nil {
+			return datalog.Uint(u), nil
+		}
+		return nil, p.errorf(p.prev.pos, "invalid integer %q: %v", val, err)
 	case tokFloat:
 		val := p.advance().val
 		f, err := strconv.ParseFloat(val, 64)

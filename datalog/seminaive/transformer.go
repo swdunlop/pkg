@@ -209,9 +209,25 @@ func (t *transformer) Declarations(ctx context.Context, input datalog.Database) 
 // Transform reads facts from the input database, applies rules via semi-naive
 // evaluation, and returns a new database containing all input and derived facts.
 func (t *transformer) Transform(ctx context.Context, input datalog.Database) (datalog.Database, error) {
-	dict, existing, decls, err := t.loadInput(input)
-	if err != nil {
-		return nil, err
+	pdb, isPushdown := input.(datalog.PushdownDatabase)
+	var (
+		dict     *interned.Dict
+		existing interned.InternedFactSet
+		decls    []datalog.Declaration
+		err      error
+		ps       *pushdownState
+	)
+	if isPushdown {
+		dict, existing, decls, err = t.loadFromPushdown(pdb)
+		if err != nil {
+			return nil, err
+		}
+		ps = t.initPushdownState(pdb)
+	} else {
+		dict, existing, decls, err = t.loadInput(input)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	// rec accumulates witnesses for this Transform call only; it is
@@ -279,6 +295,12 @@ func (t *transformer) Transform(ctx context.Context, input datalog.Database) (da
 				return fmt.Errorf("stratum [%s]: %w", strings.Join(preds, " "), err)
 			}
 
+			if ps != nil && (len(s.rules) > 0 || len(s.aggRules) > 0) {
+				if err := t.materializeStratumEDB(ctx, ps, s, dict, existing); err != nil {
+					return nil, stratumErr(err)
+				}
+			}
+
 			if len(s.rules) > 0 {
 				factCount, iterations, err := ev.evalRules(ctx, s.rules, s.ruleIdx, existing, t.maxIter)
 				if err != nil {
@@ -304,6 +326,15 @@ func (t *transformer) Transform(ctx context.Context, input datalog.Database) (da
 					ss.FactCount += len(aggDerived.Index)
 				}
 				existing.Merge(aggDerived)
+			}
+
+			if ps != nil {
+				for _, r := range s.rules {
+					ps.readyPreds[r.Head.Pred] = true
+				}
+				for _, ar := range s.aggRules {
+					ps.readyPreds[ar.Head.Pred] = true
+				}
 			}
 
 			if stats != nil {
@@ -352,7 +383,22 @@ func (t *transformer) Transform(ctx context.Context, input datalog.Database) (da
 		// tell a genuinely-produced witness-less base fact from a fact that
 		// was never produced but whose terms merely happen to be interned.
 		// See Provenance.present.
-		t.provenance.install(t.rules, t.aggRules, dict, rec.witnesses, existing.Index)
+		var edbFallback datalog.Database
+		if isPushdown {
+			edbFallback = pdb
+		}
+		t.provenance.install(t.rules, t.aggRules, dict, rec.witnesses, existing.Index, edbFallback)
+	}
+
+	if isPushdown {
+		memFacts := filterOutPureEDB(dict, existing, ps.pureEDB)
+		return &layeredDatabase{
+			mem:        interned.Memory.Wrap(dict, memFacts, decls),
+			edb:        pdb,
+			pureEDB:    ps.pureEDB,
+			mixedPreds: ps.mixedPreds,
+			decls:      decls,
+		}, nil
 	}
 
 	return interned.Memory.Wrap(dict, existing, decls), nil

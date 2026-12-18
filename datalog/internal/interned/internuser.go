@@ -2,15 +2,14 @@ package interned
 
 import (
 	"fmt"
-	"math"
 
 	"swdunlop.dev/pkg/datalog"
 )
 
 // InternUser validates and interns a value produced by user code (an
 // ExternalFunc, BuiltinFunc, or MultiBuiltinFunc), converting it to one of
-// the types the dict natively stores: int64, float64, string, datalog.ID,
-// datalog.Bool, datalog.Null, or *datalog.Composite.
+// the types the dict natively stores: int64, uint64, float64, string,
+// datalog.ID, datalog.Bool, datalog.Null, or *datalog.Composite.
 //
 // This is the designated entry point for values the engine does not
 // control. Dict.Intern trusts its input -- its type switch only runs later,
@@ -25,15 +24,15 @@ import (
 // datalog.Constant values (the typed wrapper the syntax/rule layer uses)
 // are unwrapped via ConstantToAny, in case a user function returns one
 // directly instead of a bare Go value; Go's other numeric types widen to
-// int64/float64, with uint64 overflow rejected rather than wrapped.
+// int64/uint64/float64.
 func (d *Dict) InternUser(v any) (uint64, error) {
 	switch val := v.(type) {
 	// Already dict-native; intern as-is. (datalog.ID, Bool, Null, and
 	// *Composite are also Constants, but need no unwrapping.)
-	case int64, float64, string, datalog.ID, datalog.Bool, datalog.Null, *datalog.Composite:
+	case int64, uint64, float64, string, datalog.ID, datalog.Bool, datalog.Null, *datalog.Composite:
 		return d.Intern(val), nil
 
-	// Go integer types, widened to int64.
+	// Go integer types, widened to int64/uint64.
 	case int:
 		return d.Intern(int64(val)), nil
 	case int8:
@@ -43,15 +42,13 @@ func (d *Dict) InternUser(v any) (uint64, error) {
 	case int32:
 		return d.Intern(int64(val)), nil
 	case uint:
-		return d.internUint64(uint64(val))
+		return d.Intern(uint64(val)), nil
 	case uint8:
 		return d.Intern(int64(val)), nil
 	case uint16:
 		return d.Intern(int64(val)), nil
 	case uint32:
 		return d.Intern(int64(val)), nil
-	case uint64:
-		return d.internUint64(val)
 
 	// Go float32, widened to float64.
 	case float32:
@@ -62,22 +59,11 @@ func (d *Dict) InternUser(v any) (uint64, error) {
 		return d.Intern(datalog.Bool(val)), nil
 
 	default:
-		// Any remaining Constant (Integer, Float, String, or a future
+		// Any remaining Constant (Integer, Uint, Float, String, or a future
 		// addition) unwraps through the one canonical switch.
 		if c, ok := v.(datalog.Constant); ok {
 			return d.Intern(ConstantToAny(c)), nil
 		}
 		return 0, fmt.Errorf("unsupported value type %T", v)
 	}
-}
-
-// internUint64 interns a uint64 as int64, erroring if the value overflows --
-// the dict has no native unsigned integer representation, and silently
-// wrapping to a negative number would corrupt the value rather than just
-// its type.
-func (d *Dict) internUint64(v uint64) (uint64, error) {
-	if v > math.MaxInt64 {
-		return 0, fmt.Errorf("value %d overflows int64", v)
-	}
-	return d.Intern(int64(v)), nil
 }

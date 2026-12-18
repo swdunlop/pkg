@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"math/bits"
 
 	"swdunlop.dev/pkg/datalog"
 	"swdunlop.dev/pkg/datalog/internal/interned"
@@ -300,9 +301,13 @@ func computeGroupAggregate(
 		return dict.Intern(int64(count)), nil
 
 	case syntax.AggSum:
+		// Track exact sum across int64, uint64, and float64.
+		// mode: 0 = int64, 1 = uint64 (used once a uint64 operand appears or
+		// non-negative int64 sum stays unsigned), 2 = float64.
 		var sumInt int64
+		var sumUint uint64
 		var sumFloat float64
-		isInt := true
+		mode := 0
 		for _, id := range values {
 			val, err := resolveInternedAggValue(id, dict, "sum", aggVarName, aggIsConst)
 			if err != nil {
@@ -310,7 +315,8 @@ func computeGroupAggregate(
 			}
 			switch v := val.(type) {
 			case int64:
-				if isInt {
+				switch mode {
+				case 0:
 					next, overflow := addInt64Checked(sumInt, v)
 					if overflow {
 						// Route through the shared errInt64Overflow reason so
@@ -320,27 +326,88 @@ func computeGroupAggregate(
 						return 0, fmt.Errorf("sum: %w: %d + %d", errInt64Overflow, sumInt, v)
 					}
 					sumInt = next
-				} else {
+				case 1:
+					if v >= 0 {
+						next, carry := bits.Add64(sumUint, uint64(v), 0)
+						if carry != 0 {
+							return 0, fmt.Errorf("sum: %w: %d + %d", errInt64Overflow, sumUint, v)
+						}
+						sumUint = next
+					} else {
+						absV := uint64(-(v + 1)) + 1
+						if sumUint >= absV {
+							sumUint -= absV
+						} else {
+							diff := absV - sumUint
+							if diff == uint64(math.MaxInt64)+1 {
+								sumInt = math.MinInt64
+							} else {
+								sumInt = -int64(diff)
+							}
+							mode = 0
+						}
+					}
+				case 2:
+					sumFloat += float64(v)
+				}
+			case uint64:
+				switch mode {
+				case 0:
+					if sumInt >= 0 {
+						next, carry := bits.Add64(uint64(sumInt), v, 0)
+						if carry != 0 {
+							return 0, fmt.Errorf("sum: %w: %d + %d", errInt64Overflow, sumInt, v)
+						}
+						sumUint = next
+						mode = 1
+					} else {
+						absSum := uint64(-(sumInt + 1)) + 1
+						if v >= absSum {
+							sumUint = v - absSum
+							mode = 1
+						} else {
+							diff := absSum - v
+							if diff == uint64(math.MaxInt64)+1 {
+								sumInt = math.MinInt64
+							} else {
+								sumInt = -int64(diff)
+							}
+						}
+					}
+				case 1:
+					next, carry := bits.Add64(sumUint, v, 0)
+					if carry != 0 {
+						return 0, fmt.Errorf("sum: %w: %d + %d", errInt64Overflow, sumUint, v)
+					}
+					sumUint = next
+				case 2:
 					sumFloat += float64(v)
 				}
 			case float64:
-				if isInt {
+				if mode == 0 {
 					// Promote to float64, converting the running int64 total.
 					// This conversion may itself lose precision for very
 					// large accumulated sums; that's acceptable and matches
 					// ordinary float semantics once a float is involved.
 					sumFloat = float64(sumInt)
-					isInt = false
+					mode = 2
+				} else if mode == 1 {
+					sumFloat = float64(sumUint)
+					mode = 2
 				}
 				sumFloat += v
 			default:
 				return 0, fmt.Errorf("cannot sum non-numeric value: %v", val)
 			}
 		}
-		if isInt {
+		switch mode {
+		case 0:
 			return dict.Intern(sumInt), nil
+		case 1:
+			return dict.Intern(sumUint), nil
+		default:
+			return dict.Intern(sumFloat), nil
 		}
-		return dict.Intern(sumFloat), nil
 
 	case syntax.AggMin:
 		return computeExtremum("min", -1, aggVarName, aggIsConst, values, dict)
@@ -375,7 +442,7 @@ func computeExtremum(
 			return 0, err
 		}
 		switch val.(type) {
-		case int64, float64:
+		case int64, uint64, float64:
 		default:
 			return 0, fmt.Errorf("cannot compute %s of non-numeric value: %v", name, val)
 		}

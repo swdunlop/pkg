@@ -21,7 +21,10 @@ type Database struct {
 	scanMu sync.Mutex
 }
 
-var _ datalog.Database = (*Database)(nil)
+var (
+	_ datalog.Database        = (*Database)(nil)
+	_ datalog.CountedDatabase = (*Database)(nil)
+)
 
 func init() {
 	interned.Memory = interned.MemoryHook{
@@ -141,13 +144,8 @@ func (db *Database) FactCount(pred string, arity int) int {
 	return len(db.facts.Get(predID, arity))
 }
 
-// PredArity names one predicate/arity pair, the key PredicateCounts iterates
-// over — predicates may be overloaded by arity, so a bare name is not a
-// unique key on its own.
-type PredArity struct {
-	Name  string
-	Arity int
-}
+// PredArity aliases [datalog.PredArity] for backward compatibility.
+type PredArity = datalog.PredArity
 
 // PredicateCounts iterates every predicate/arity pair that has at least one
 // fact (the same set Predicates enumerates) paired with its fact count.

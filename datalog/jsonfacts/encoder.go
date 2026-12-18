@@ -86,6 +86,8 @@ func constantToJSON(c datalog.Constant) any {
 		return string(v)
 	case datalog.Integer:
 		return int64(v)
+	case datalog.Uint:
+		return uint64(v)
 	case datalog.Float:
 		return float64(v)
 	case datalog.ID:

@@ -96,6 +96,7 @@ const (
 	TermAny     TermType = ""        // matches any constant (default)
 	TermString  TermType = "string"  // matches String
 	TermInteger TermType = "integer" // matches Integer
+	TermUint    TermType = "uint"    // matches Uint or non-negative Integer
 	TermFloat   TermType = "float"   // matches Float
 	TermID      TermType = "id"      // matches ID
 	TermJSON    TermType = "json"    // matches *Composite
@@ -115,6 +116,15 @@ func (typ TermType) CheckConstant(c Constant) bool {
 	case TermInteger:
 		_, ok := c.(Integer)
 		return ok
+	case TermUint:
+		switch v := c.(type) {
+		case Uint:
+			return true
+		case Integer:
+			return v >= 0
+		default:
+			return false
+		}
 	case TermFloat:
 		_, ok := c.(Float)
 		return ok

@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"math/bits"
 	"regexp"
 	"strings"
 	"sync"
@@ -328,13 +329,13 @@ func (e builtinValueError) Error() string {
 // error instead of deriving a wrapped, wrong value that joins downstream.
 type arithmeticOverflowError struct {
 	op  string
-	a   int64
-	b   int64
+	a   any
+	b   any
 	err error
 }
 
 func (e arithmeticOverflowError) Error() string {
-	return fmt.Sprintf("is-expression %d %s %d: %v", e.a, e.op, e.b, e.err)
+	return fmt.Sprintf("is-expression %v %s %v: %v", e.a, e.op, e.b, e.err)
 }
 
 // Unwrap exposes the shared errInt64Overflow reason so errors.Is matches
@@ -369,11 +370,31 @@ func compareValues(lhs, rhs any) (int, bool) {
 		switch r := rhs.(type) {
 		case int64:
 			return cmp.Compare(l, r), true
+		case uint64:
+			if l < 0 {
+				return -1, true
+			}
+			return cmp.Compare(uint64(l), r), true
 		case float64:
 			if math.IsNaN(r) {
 				return 0, false
 			}
 			return compareInt64Float64(l, r), true
+		}
+	case uint64:
+		switch r := rhs.(type) {
+		case uint64:
+			return cmp.Compare(l, r), true
+		case int64:
+			if r < 0 {
+				return 1, true
+			}
+			return cmp.Compare(l, uint64(r)), true
+		case float64:
+			if math.IsNaN(r) {
+				return 0, false
+			}
+			return compareUint64Float64(l, r), true
 		}
 	case float64:
 		if math.IsNaN(l) {
@@ -387,6 +408,8 @@ func compareValues(lhs, rhs any) (int, bool) {
 			return cmp.Compare(l, r), true
 		case int64:
 			return -compareInt64Float64(r, l), true
+		case uint64:
+			return -compareUint64Float64(r, l), true
 		}
 	case string:
 		if r, ok := rhs.(string); ok {
@@ -394,6 +417,31 @@ func compareValues(lhs, rhs any) (int, bool) {
 		}
 	}
 	return 0, false
+}
+
+// compareUint64Float64 compares a uint64 and a non-NaN float64 exactly without
+// losing precision beyond 2^53.
+func compareUint64Float64(l uint64, r float64) int {
+	if r < 0 {
+		return 1
+	}
+	const maxUint64BoundAsFloat = 18446744073709551616.0 // 2^64, exact in float64
+	if r >= maxUint64BoundAsFloat {
+		return -1
+	}
+	rFloor := math.Floor(r)
+	ru := uint64(rFloor)
+	switch {
+	case l < ru:
+		return -1
+	case l > ru:
+		return 1
+	default:
+		if r > rFloor {
+			return -1
+		}
+		return 0
+	}
 }
 
 // compareInt64Float64 compares an int64 and a float64 exactly, without
@@ -534,6 +582,23 @@ func applyBinOp(op string, lhs, rhs any) (any, bool) {
 				}
 				return l % r, true
 			}
+		case uint64:
+			if l >= 0 {
+				return applyBinOpUint64(op, uint64(l), r)
+			}
+			return applyBinOpMixedNegIntUint(op, l, r)
+		case float64:
+			return applyBinOpFloat(op, float64(l), r)
+		}
+	case uint64:
+		switch r := rhs.(type) {
+		case uint64:
+			return applyBinOpUint64(op, l, r)
+		case int64:
+			if r >= 0 {
+				return applyBinOpUint64(op, l, uint64(r))
+			}
+			return applyBinOpMixedUintNegInt(op, l, r)
 		case float64:
 			return applyBinOpFloat(op, float64(l), r)
 		}
@@ -543,7 +608,123 @@ func applyBinOp(op string, lhs, rhs any) (any, bool) {
 			return applyBinOpFloat(op, l, r)
 		case int64:
 			return applyBinOpFloat(op, l, float64(r))
+		case uint64:
+			return applyBinOpFloat(op, l, float64(r))
 		}
+	}
+	return nil, false
+}
+
+// applyBinOpUint64 evaluates a binary op on two uint64 operands using checked
+// unsigned arithmetic, returning an int64 when subtraction yields a negative
+// result that fits in int64, or panicking arithmeticOverflowError on overflow.
+func applyBinOpUint64(op string, l, r uint64) (any, bool) {
+	switch op {
+	case "+":
+		sum, carry := bits.Add64(l, r, 0)
+		if carry != 0 {
+			panic(arithmeticOverflowError{op: op, a: l, b: r, err: errInt64Overflow})
+		}
+		return sum, true
+	case "-":
+		if l >= r {
+			return l - r, true
+		}
+		diff := r - l
+		if diff == uint64(math.MaxInt64)+1 {
+			return int64(math.MinInt64), true
+		}
+		if diff > math.MaxInt64 {
+			panic(arithmeticOverflowError{op: op, a: l, b: r, err: errInt64Overflow})
+		}
+		return -int64(diff), true
+	case "*":
+		hi, lo := bits.Mul64(l, r)
+		if hi != 0 {
+			panic(arithmeticOverflowError{op: op, a: l, b: r, err: errInt64Overflow})
+		}
+		return lo, true
+	case "/":
+		if r == 0 {
+			return nil, false
+		}
+		return l / r, true
+	case "mod":
+		if r == 0 {
+			return nil, false
+		}
+		return l % r, true
+	}
+	return nil, false
+}
+
+// applyBinOpMixedUintNegInt handles l (uint64) op r (int64 < 0).
+func applyBinOpMixedUintNegInt(op string, l uint64, r int64) (any, bool) {
+	absR := uint64(-(r + 1)) + 1 // exact |r| even for math.MinInt64
+	switch op {
+	case "+":
+		return applyBinOpUint64("-", l, absR)
+	case "-":
+		return applyBinOpUint64("+", l, absR)
+	case "*":
+		if l == 0 {
+			return int64(0), true
+		}
+		hi, lo := bits.Mul64(l, absR)
+		if hi != 0 || lo > uint64(math.MaxInt64)+1 {
+			panic(arithmeticOverflowError{op: op, a: l, b: r, err: errInt64Overflow})
+		}
+		if lo == uint64(math.MaxInt64)+1 {
+			return int64(math.MinInt64), true
+		}
+		return -int64(lo), true
+	case "/":
+		q := l / absR
+		if q == uint64(math.MaxInt64)+1 {
+			return int64(math.MinInt64), true
+		}
+		if q > math.MaxInt64 {
+			panic(arithmeticOverflowError{op: op, a: l, b: r, err: errInt64Overflow})
+		}
+		return -int64(q), true
+	case "mod":
+		return l % absR, true
+	}
+	return nil, false
+}
+
+// applyBinOpMixedNegIntUint handles l (int64 < 0) op r (uint64).
+func applyBinOpMixedNegIntUint(op string, l int64, r uint64) (any, bool) {
+	absL := uint64(-(l + 1)) + 1 // exact |l| even for math.MinInt64
+	switch op {
+	case "+":
+		return applyBinOpUint64("-", r, absL)
+	case "-":
+		sum, carry := bits.Add64(absL, r, 0)
+		if carry != 0 || sum > uint64(math.MaxInt64)+1 {
+			panic(arithmeticOverflowError{op: op, a: l, b: r, err: errInt64Overflow})
+		}
+		if sum == uint64(math.MaxInt64)+1 {
+			return int64(math.MinInt64), true
+		}
+		return -int64(sum), true
+	case "*":
+		return applyBinOpMixedUintNegInt("*", r, l)
+	case "/":
+		if r == 0 {
+			return nil, false
+		}
+		q := absL / r
+		if q == uint64(math.MaxInt64)+1 {
+			return int64(math.MinInt64), true
+		}
+		return -int64(q), true
+	case "mod":
+		if r == 0 {
+			return nil, false
+		}
+		rem := absL % r
+		return -int64(rem), true
 	}
 	return nil, false
 }

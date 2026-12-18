@@ -44,6 +44,8 @@ func toEpoch(v any) (float64, bool) {
 	switch t := v.(type) {
 	case int64:
 		return float64(t), true
+	case uint64:
+		return float64(t), true
 	case float64:
 		return t, true
 	case string:

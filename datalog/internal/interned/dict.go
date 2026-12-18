@@ -110,6 +110,8 @@ func ConstantToAny(c datalog.Constant) any {
 		return float64(v)
 	case datalog.Integer:
 		return int64(v)
+	case datalog.Uint:
+		return uint64(v)
 	case datalog.String:
 		return string(v)
 	case datalog.ID:
@@ -158,12 +160,17 @@ const (
 // result is identical on every platform: 2^63 (and anything >=) stays a
 // float64, never becomes an int64.
 func NormalizeNumeric(v any) any {
-	if f, ok := v.(float64); ok {
-		if f >= minInt64AsFloat && f < maxInt64BoundAsFloat {
-			i := int64(f)
-			if float64(i) == f {
+	switch n := v.(type) {
+	case float64:
+		if n >= minInt64AsFloat && n < maxInt64BoundAsFloat {
+			i := int64(n)
+			if float64(i) == n {
 				return i
 			}
+		}
+	case uint64:
+		if n <= math.MaxInt64 {
+			return int64(n)
 		}
 	}
 	return v
@@ -183,6 +190,8 @@ func (d *Dict) ResolveConstant(id uint64) datalog.Constant {
 		return datalog.Float(v)
 	case int64:
 		return datalog.Integer(v)
+	case uint64:
+		return datalog.Uint(v)
 	case string:
 		return datalog.String(v)
 	case datalog.ID:
@@ -261,6 +270,8 @@ func dictCompare(a, b any) int {
 		return cmp.Compare(va, b.(float64))
 	case int64:
 		return cmp.Compare(va, b.(int64))
+	case uint64:
+		return cmp.Compare(va, b.(uint64))
 	case string:
 		return cmp.Compare(va, b.(string))
 	case datalog.ID:
@@ -301,18 +312,20 @@ func typeOrder(v any) int {
 		return 0
 	case int64:
 		return 1
-	case string:
+	case uint64:
 		return 2
-	case datalog.ID:
+	case string:
 		return 3
-	case *datalog.Composite:
+	case datalog.ID:
 		return 4
-	case datalog.Bool:
+	case *datalog.Composite:
 		return 5
-	case datalog.Null:
+	case datalog.Bool:
 		return 6
-	default:
+	case datalog.Null:
 		return 7
+	default:
+		return 8
 	}
 }
 

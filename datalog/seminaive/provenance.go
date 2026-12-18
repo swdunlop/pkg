@@ -220,6 +220,8 @@ func detailValue(v any) string {
 		return datalog.Float(tv).String()
 	case int64:
 		return datalog.Integer(tv).String()
+	case uint64:
+		return datalog.Uint(tv).String()
 	case string:
 		return datalog.String(tv).String()
 	case datalog.ID:
@@ -322,6 +324,11 @@ type Provenance struct {
 	// fact absent from the produced database is a not-found (ok=false), and
 	// only a genuinely-produced witness-less fact reports Base.
 	present map[uint64]struct{}
+
+	// edbFallback, when non-nil (for lazy PushdownDatabase inputs), allows
+	// Explain/ExplainTree to confirm an untouched base EDB fact exists without
+	// having eagerly materialized the entire EDB into present.
+	edbFallback datalog.Database
 }
 
 // NewProvenance creates a disabled-until-attached witness recorder. Pass it
@@ -347,7 +354,7 @@ func WithProvenance(p *Provenance) Option {
 // Nothing about a failed or in-progress Transform is ever visible through p:
 // the caller's *Provenance is only mutated here, at the very end of a
 // successful run.
-func (p *Provenance) install(rules []syntax.Rule, aggRules []syntax.AggregateRule, dict *interned.Dict, witnesses map[uint64]witness, present map[uint64]struct{}) {
+func (p *Provenance) install(rules []syntax.Rule, aggRules []syntax.AggregateRule, dict *interned.Dict, witnesses map[uint64]witness, present map[uint64]struct{}, edbFallback datalog.Database) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.rules = rules
@@ -355,6 +362,7 @@ func (p *Provenance) install(rules []syntax.Rule, aggRules []syntax.AggregateRul
 	p.dict = dict
 	p.witnesses = witnesses
 	p.present = present
+	p.edbFallback = edbFallback
 }
 
 // ruleText renders the plain rule at the given flat index, or "" if the
@@ -471,9 +479,26 @@ func (p *Provenance) Explain(fact datalog.Fact) (Derivation, bool) {
 	}
 	fk, ok := p.resolveKey(fact)
 	if !ok {
+		if p.hasBaseFactInEDB(fact) {
+			return Derivation{Fact: fact, Base: true}, true
+		}
 		return Derivation{}, false
 	}
 	return p.explainLocked(fk, fact), true
+}
+
+func (p *Provenance) hasBaseFactInEDB(fact datalog.Fact) bool {
+	if p.edbFallback == nil {
+		return false
+	}
+	terms := make([]datalog.Term, len(fact.Terms))
+	for i, c := range fact.Terms {
+		terms[i] = c
+	}
+	for range p.edbFallback.Query(fact.Name, terms...) {
+		return true
+	}
+	return false
 }
 
 // resolveKey interns fact's key under p's dict and confirms the fact was
@@ -635,6 +660,9 @@ func (p *Provenance) ExplainTree(fact datalog.Fact, opts ...TreeOption) (Derivat
 	}
 	fk, ok := p.resolveKey(fact)
 	if !ok {
+		if p.hasBaseFactInEDB(fact) {
+			return Derivation{Fact: fact, Base: true}, true
+		}
 		return Derivation{}, false
 	}
 

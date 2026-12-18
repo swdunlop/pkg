@@ -583,6 +583,10 @@ func normalizeToConstant(v any) datalog.Constant {
 		return datalog.Integer(int64(val))
 	case int64:
 		return datalog.Integer(val)
+	case uint:
+		return datalog.Uint(uint64(val))
+	case uint64:
+		return datalog.Uint(val)
 	case float64:
 		// Route through NormalizeNumeric rather than doing our own
 		// int64(val)/float64(i) round-trip: the round-trip guard is

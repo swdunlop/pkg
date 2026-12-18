@@ -17,6 +17,14 @@ func (val Integer) isaConstant()   {}
 func (val Integer) isaTerm()       {}
 func (val Integer) String() string { return strconv.FormatInt(int64(val), 10) }
 
+// Uint is an unsigned 64-bit integer constant, supporting forensic and system
+// values (such as inodes, addresses, or counters) that exceed math.MaxInt64.
+type Uint uint64
+
+func (val Uint) isaConstant()   {}
+func (val Uint) isaTerm()       {}
+func (val Uint) String() string { return strconv.FormatUint(uint64(val), 10) }
+
 type String string
 
 func (val String) isaConstant()   {}
@@ -94,7 +102,7 @@ func (ref Variable) isaTerm()       {}
 func (ref Variable) String() string { return string(ref) }
 
 // Constant is a ground term (non-variable). This interface is sealed;
-// the only implementations are [String], [Integer], [Float], [ID],
+// the only implementations are [String], [Integer], [Uint], [Float], [ID],
 // [Bool], [Null], and [*Composite].
 type Constant interface {
 	Term
@@ -103,7 +111,7 @@ type Constant interface {
 
 // Term represents a value in a Datalog atom — either a [Constant] or a [Variable].
 // This interface is sealed; the only implementations are [String], [Integer],
-// [Float], [ID], [Bool], [Null], [*Composite], and [Variable].
+// [Uint], [Float], [ID], [Bool], [Null], [*Composite], and [Variable].
 type Term interface {
 	isaTerm()
 	String() string // returns a string representation of the term.
