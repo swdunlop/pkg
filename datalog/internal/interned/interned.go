@@ -477,6 +477,38 @@ func (fs InternedFactSet) Get(pred uint64, arity int) []InternedFact {
 	return nil
 }
 
+// ReplacePred replaces all facts stored under (pred, arity) with facts,
+// removing old hashes from Index and invalidating any cached column indexes
+// for that predicate so subsequent Scans rebuild cleanly over the new facts.
+// Used by lattice strata to drop superseded intermediate tuples.
+func (fs InternedFactSet) ReplacePred(pred uint64, arity int, facts []InternedFact) {
+	k := PredArityI{pred, arity}
+	if old := fs.ByPred[k]; old != nil {
+		for _, f := range old.facts {
+			delete(fs.Index, InternedFactHash(f))
+		}
+		delete(fs.ByPred, k)
+	}
+	if fs.ByCol != nil {
+		delete(fs.ByCol, k)
+	}
+	if len(facts) == 0 {
+		return
+	}
+	fc := &factChunks{facts: make([]InternedFact, 0, len(facts))}
+	for _, f := range facts {
+		fk := InternedFactHash(f)
+		if _, dup := fs.Index[fk]; dup {
+			continue
+		}
+		fs.Index[fk] = struct{}{}
+		fc.facts = append(fc.facts, f)
+	}
+	if len(fc.facts) > 0 {
+		fs.ByPred[k] = fc
+	}
+}
+
 // Scan returns facts matching bound arguments. When a column index is
 // available (or worth building) for a bound position, uses it for O(1)
 // lookup; otherwise falls back to a full predicate scan.

@@ -797,7 +797,7 @@ func kindName(k tokenKind) string {
 }
 
 // ParseStatement parses a single datalog statement.
-// Returns one of: *Rule (fact or rule), *Query, *AggregateRule.
+// Returns one of: *Rule (fact or rule), *Query, *AggregateRule, *LatticeDecl.
 func ParseStatement(input string) (any, error) {
 	p := newParser(input)
 	return p.parseStatement()
@@ -817,6 +817,8 @@ func ParseAll(input string) (Ruleset, error) {
 			rs.Rules = append(rs.Rules, *v)
 		case *AggregateRule:
 			rs.AggRules = append(rs.AggRules, *v)
+		case *LatticeDecl:
+			rs.Lattices = append(rs.Lattices, *v)
 		case *Query:
 			rs.Queries = append(rs.Queries, *v)
 		}
@@ -847,6 +849,10 @@ func (p *parser) takeDoc() string {
 
 func (p *parser) parseStatement() (any, error) {
 	doc := p.takeDoc()
+
+	if p.current.kind == tokDot {
+		return p.parseDirective(doc)
+	}
 
 	// Could be a rule, fact, aggregate rule, or query. Patterns are parsed
 	// permissively here because the first atom may turn out to be a query
@@ -1086,6 +1092,82 @@ func (p *parser) parseComparisonAtom() (Atom, error) {
 		return Atom{}, err
 	}
 	return Atom{Pred: op, Terms: []datalog.Term{lhs, rhs}}, nil
+}
+
+func (p *parser) parseDirective(doc string) (any, error) {
+	dotPos := p.current.pos
+	p.advance() // consume '.'
+	dirTok, err := p.expect(tokIdent)
+	if err != nil {
+		return nil, err
+	}
+	if dirTok.val != "lattice" {
+		return nil, p.errorf(dotPos, "unknown directive .%s (supported: .lattice)", dirTok.val)
+	}
+
+	predTok, err := p.expect(tokIdent)
+	if err != nil {
+		return nil, err
+	}
+	if strings.HasPrefix(predTok.val, "@") {
+		return nil, p.errorf(predTok.pos, "lattice predicate name %q cannot start with '@'", predTok.val)
+	}
+	if _, err := p.expect(tokLParen); err != nil {
+		return nil, err
+	}
+
+	var cols []LatticeColumn
+	hasLatticeCol := false
+	for {
+		colTok, err := p.expect(tokIdent)
+		if err != nil {
+			return nil, err
+		}
+		if p.current.kind == tokLParen {
+			var op LatticeOp
+			switch colTok.val {
+			case "min":
+				op = LatticeMin
+			case "max":
+				op = LatticeMax
+			default:
+				return nil, p.errorf(colTok.pos, "unknown lattice operator %q (expected min or max)", colTok.val)
+			}
+			p.advance() // consume '('
+			nameTok, err := p.expect(tokIdent)
+			if err != nil {
+				return nil, err
+			}
+			if _, err := p.expect(tokRParen); err != nil {
+				return nil, err
+			}
+			cols = append(cols, LatticeColumn{Name: nameTok.val, Op: op})
+			hasLatticeCol = true
+		} else {
+			cols = append(cols, LatticeColumn{Name: colTok.val, Op: LatticeKey})
+		}
+
+		if p.current.kind == tokComma {
+			p.advance()
+			continue
+		}
+		break
+	}
+
+	if _, err := p.expect(tokRParen); err != nil {
+		return nil, err
+	}
+	if _, err := p.expectStatementEnd(tokDot); err != nil {
+		return nil, err
+	}
+	if !hasLatticeCol {
+		return nil, p.errorf(predTok.pos, ".lattice %s must declare at least one min(...) or max(...) column", predTok.val)
+	}
+	return &LatticeDecl{
+		Pred:    predTok.val,
+		Columns: cols,
+		Doc:     doc,
+	}, nil
 }
 
 func (p *parser) parseAtom() (Atom, error) {

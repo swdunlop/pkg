@@ -362,7 +362,15 @@ func factHeaderNames(decl *datalog.Declaration, arity int) []string {
 	header := make([]string, arity)
 	for i := range header {
 		if decl != nil && i < len(decl.Terms) && decl.Terms[i].Name != "" {
-			header[i] = decl.Terms[i].Name
+			name := decl.Terms[i].Name
+			switch decl.Terms[i].Use {
+			case "lattice min":
+				header[i] = "min(" + name + ")"
+			case "lattice max":
+				header[i] = "max(" + name + ")"
+			default:
+				header[i] = name
+			}
 			continue
 		}
 		header[i] = "col" + strconv.Itoa(i)

@@ -67,18 +67,19 @@ type assembledHead struct {
 // arity -- an explicit declaration already covers, so the operator's
 // schema always wins outright; see the seen/seenDecl checks at each call
 // site.
-func assembleHeadDocs(rules []syntax.Rule, aggRules []syntax.AggregateRule) []datalog.Declaration {
+func assembleHeadDocs(rules []syntax.Rule, aggRules []syntax.AggregateRule, lattices []syntax.LatticeDecl) []datalog.Declaration {
 	heads := map[headKey]*assembledHead{}
+	latByKey := map[headKey]syntax.LatticeDecl{}
 	var keyOrder []headKey
-	get := func(name string, terms []datalog.Term) *assembledHead {
-		k := headKey{name, len(terms)}
+	get := func(name string, arity int) *assembledHead {
+		k := headKey{name, arity}
 		h, ok := heads[k]
 		if !ok {
 			h = &assembledHead{
-				arity:    len(terms),
-				names:    make([]string, len(terms)),
-				conflict: make([]bool, len(terms)),
-				seen:     make([]bool, len(terms)),
+				arity:    arity,
+				names:    make([]string, arity),
+				conflict: make([]bool, arity),
+				seen:     make([]bool, arity),
 			}
 			heads[k] = h
 			keyOrder = append(keyOrder, k)
@@ -112,12 +113,23 @@ func assembleHeadDocs(rules []syntax.Rule, aggRules []syntax.AggregateRule) []da
 		}
 	}
 
+	// Register .lattice declarations first so their %% doc and column names
+	// lead the assembled declaration even when rules use different variable names.
+	for _, l := range lattices {
+		k := headKey{l.Pred, l.Arity()}
+		latByKey[k] = l
+		h := get(l.Pred, l.Arity())
+		if l.Doc != "" {
+			h.docs = append(h.docs, l.Doc)
+		}
+	}
+
 	for _, r := range rules {
-		h := get(r.Head.Pred, r.Head.Terms)
+		h := get(r.Head.Pred, len(r.Head.Terms))
 		observe(h, r.Head.Terms, r.Doc)
 	}
 	for _, ar := range aggRules {
-		h := get(ar.Head.Pred, ar.Head.Terms)
+		h := get(ar.Head.Pred, len(ar.Head.Terms))
 		observe(h, ar.Head.Terms, ar.Doc)
 	}
 
@@ -125,12 +137,25 @@ func assembleHeadDocs(rules []syntax.Rule, aggRules []syntax.AggregateRule) []da
 	for _, k := range keyOrder {
 		h := heads[k]
 		terms := make([]datalog.TermDeclaration, h.arity)
-		for i := range terms {
-			if h.seen[i] && !h.conflict[i] {
-				// Lower-case the agreed name for display, matching the
-				// jsonfacts term-name convention (the agreement check above
-				// used the original case).
-				terms[i] = datalog.TermDeclaration{Name: strings.ToLower(h.names[i])}
+		if l, isLat := latByKey[k]; isLat {
+			for i, col := range l.Columns {
+				td := datalog.TermDeclaration{Name: col.Name}
+				switch col.Op {
+				case syntax.LatticeMin:
+					td.Use = "lattice min"
+				case syntax.LatticeMax:
+					td.Use = "lattice max"
+				}
+				terms[i] = td
+			}
+		} else {
+			for i := range terms {
+				if h.seen[i] && !h.conflict[i] {
+					// Lower-case the agreed name for display, matching the
+					// jsonfacts term-name convention (the agreement check above
+					// used the original case).
+					terms[i] = datalog.TermDeclaration{Name: strings.ToLower(h.names[i])}
+				}
 			}
 		}
 		out = append(out, datalog.Declaration{
@@ -147,6 +172,8 @@ func assembleHeadDocs(rules []syntax.Rule, aggRules []syntax.AggregateRule) []da
 type transformer struct {
 	rules         []syntax.Rule
 	aggRules      []syntax.AggregateRule
+	lattices      map[latticeKey]syntax.LatticeDecl
+	latticeList   []syntax.LatticeDecl
 	strata        []stratum // computed at compile time from rules and aggRules
 	facts         []datalog.Fact
 	maxIter       int
@@ -191,7 +218,7 @@ func (t *transformer) Declarations(ctx context.Context, input datalog.Database) 
 	// this gates on `seen` (explicit declarations only), never re-marking
 	// `seen` for an assembled entry, unlike the explicit-declaration loop
 	// above.
-	for _, d := range assembleHeadDocs(t.rules, t.aggRules) {
+	for _, d := range assembleHeadDocs(t.rules, t.aggRules, t.latticeList) {
 		if !seen[d.Name] {
 			decls = append(decls, d)
 		}
@@ -243,6 +270,20 @@ func (t *transformer) Transform(ctx context.Context, input datalog.Database) (da
 		rec = newRecorder()
 	}
 
+	// Fold any pre-existing / ruleset-asserted facts belonging to .lattice
+	// predicates up front (covers fact-only lattices with no defining rules,
+	// and deduplicates base seeds before any stratum reads them).
+	if len(t.lattices) > 0 {
+		allPreds := make(map[string]bool, len(t.lattices))
+		for lk := range t.lattices {
+			allPreds[lk.pred] = true
+		}
+		st := newLatticeStore(allPreds, t.lattices, dict)
+		if err := st.seedFromExisting(existing, dict); err != nil {
+			return nil, err
+		}
+	}
+
 	// Run evaluation if we have rules. Strata were computed at compile time.
 	if len(t.strata) > 0 {
 		strata := t.strata
@@ -253,7 +294,7 @@ func (t *transformer) Transform(ctx context.Context, input datalog.Database) (da
 			}
 		}
 
-		ev := &evaluator{ctx: ctx, dict: dict, maxIter: t.maxIter, factLimit: t.factLimit, builtins: t.builtins, multiBuiltins: t.multiBuiltins, rec: rec}
+		ev := &evaluator{ctx: ctx, dict: dict, maxIter: t.maxIter, factLimit: t.factLimit, builtins: t.builtins, multiBuiltins: t.multiBuiltins, lattices: t.lattices, rec: rec}
 
 		var stats []StratumStats
 		if t.profile != nil {
@@ -363,7 +404,7 @@ func (t *transformer) Transform(ctx context.Context, input datalog.Database) (da
 	for _, d := range decls {
 		seenDecl[d.Name] = true
 	}
-	for _, d := range assembleHeadDocs(t.rules, t.aggRules) {
+	for _, d := range assembleHeadDocs(t.rules, t.aggRules, t.latticeList) {
 		if !seenDecl[d.Name] {
 			decls = append(decls, d)
 		}

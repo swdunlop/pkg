@@ -53,11 +53,20 @@ func newREPL(opts ...seminaive.Option) *repl {
 	return r
 }
 
+// isDatalogDirective reports whether text begins with a Datalog schema
+// directive (such as ".lattice ...") rather than a REPL dot-command.
+func isDatalogDirective(text string) bool {
+	return strings.HasPrefix(text, ".lattice ") || strings.HasPrefix(text, ".lattice\t")
+}
+
 // isStatementComplete reports whether the accumulated input is a complete
 // Datalog statement or dot-command — i.e. ready for evaluation.
 func isStatementComplete(text string) bool {
 	text = strings.TrimSpace(text)
-	if text == "" || strings.HasPrefix(text, ".") {
+	if text == "" {
+		return true
+	}
+	if strings.HasPrefix(text, ".") && !isDatalogDirective(text) {
 		return true
 	}
 	return strings.HasSuffix(text, ".") || strings.HasSuffix(text, "?")
@@ -114,7 +123,7 @@ func (r *repl) run() error {
 		buf.Reset()
 		r.rl.SetPrompt("?> ")
 
-		if strings.HasPrefix(full, ".") {
+		if strings.HasPrefix(full, ".") && !isDatalogDirective(full) {
 			if err := r.dispatchCommand(full); err != nil {
 				if err == io.EOF {
 					return nil
@@ -146,9 +155,9 @@ func (r *repl) runPipe() error {
 		}
 		buf.WriteString(text)
 		full := strings.TrimSpace(buf.String())
-		if strings.HasPrefix(full, ".") || strings.HasSuffix(full, ".") || strings.HasSuffix(full, "?") {
+		if (strings.HasPrefix(full, ".") && !isDatalogDirective(full)) || strings.HasSuffix(full, ".") || strings.HasSuffix(full, "?") {
 			buf.Reset()
-			if strings.HasPrefix(full, ".") {
+			if strings.HasPrefix(full, ".") && !isDatalogDirective(full) {
 				if err := r.dispatchCommand(full); err != nil {
 					if err == io.EOF {
 						return nil
@@ -202,7 +211,17 @@ func (r *repl) execStatement(text string) error {
 
 	case *syntax.AggregateRule:
 		r.aggRules = append(r.aggRules, *v)
+		r.derivedDB = nil
+		r.derivedProv = nil
+		r.gen++
 		fmt.Fprintf(r.out, "  aggregate rule: %s\n", v.String())
+
+	case *syntax.LatticeDecl:
+		r.lattices = append(r.lattices, *v)
+		r.derivedDB = nil
+		r.derivedProv = nil
+		r.gen++
+		fmt.Fprintf(r.out, "  lattice: %s\n", v.String())
 
 	case *syntax.Query:
 		return r.execQuery(v)

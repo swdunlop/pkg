@@ -126,19 +126,20 @@ func (s aggStmt) headKey() groupKey {
 	return groupKey{Head: s.Head.Pred, Arity: len(s.Head.Terms)}
 }
 
-// ruleGroup is one group file's parsed content: every Rule/AggregateRule
-// statement whose head is (Head, Arity), in original source order (Stmts),
-// plus Rules/AggRules split out by concrete type for callers that need
-// typed access (session.setRules wants []syntax.Rule/[]syntax.AggregateRule
-// directly), and Text, the exact canonical file content Export concatenates
-// and Load reparses: each statement's String() form (round-trips '%%' docs
-// exactly — see syntax.writeDoc and the package's fuzz tests), one per
-// line in Stmts order, joined by a single '\n', no trailing blank line.
+type latticeStmt struct{ syntax.LatticeDecl }
+
+func (s latticeStmt) headKey() groupKey {
+	return groupKey{Head: s.Pred, Arity: s.Arity()}
+}
+
+// ruleGroup is one group file's parsed content: every Rule/AggregateRule/
+// LatticeDecl statement whose head is (Head, Arity), in original source order.
 type ruleGroup struct {
 	Key      groupKey
 	Stmts    []statement
 	Rules    []syntax.Rule
 	AggRules []syntax.AggregateRule
+	Lattices []syntax.LatticeDecl
 	Text     string
 }
 
@@ -169,6 +170,9 @@ func splitRuleset(rs syntax.Ruleset) (map[groupKey]*ruleGroup, []groupKey, error
 	}
 
 	var stmts []statement
+	for _, l := range rs.Lattices {
+		stmts = append(stmts, latticeStmt{l})
+	}
 	for _, r := range rs.Rules {
 		stmts = append(stmts, ruleStmt{r})
 	}
@@ -188,6 +192,8 @@ func splitRuleset(rs syntax.Ruleset) (map[groupKey]*ruleGroup, []groupKey, error
 		}
 		g.Stmts = append(g.Stmts, s)
 		switch v := s.(type) {
+		case latticeStmt:
+			g.Lattices = append(g.Lattices, v.LatticeDecl)
 		case ruleStmt:
 			g.Rules = append(g.Rules, v.Rule)
 		case aggStmt:

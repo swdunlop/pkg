@@ -230,10 +230,76 @@ type TermExpr struct {
 func (t TermExpr) isExpr()        {}
 func (t TermExpr) String() string { return t.Term.String() }
 
+// LatticeOp specifies the merge mode of a column in a .lattice declaration.
+type LatticeOp int
+
+const (
+	LatticeKey LatticeOp = iota // key column (not merged)
+	LatticeMin                  // scalar min lattice column
+	LatticeMax                  // scalar max lattice column
+)
+
+func (op LatticeOp) String() string {
+	switch op {
+	case LatticeMin:
+		return "min"
+	case LatticeMax:
+		return "max"
+	default:
+		return ""
+	}
+}
+
+// LatticeColumn describes one term position in a .lattice declaration.
+type LatticeColumn struct {
+	Name string
+	Op   LatticeOp
+}
+
+func (c LatticeColumn) String() string {
+	switch c.Op {
+	case LatticeMin:
+		return "min(" + c.Name + ")"
+	case LatticeMax:
+		return "max(" + c.Name + ")"
+	default:
+		return c.Name
+	}
+}
+
+// LatticeDecl represents a scalar min/max lattice predicate declaration:
+//
+//	.lattice pred(key1, min(col2), max(col3)).
+type LatticeDecl struct {
+	Pred    string
+	Columns []LatticeColumn
+	Doc     string
+}
+
+// Arity returns the number of term positions declared on this lattice predicate.
+func (l LatticeDecl) Arity() int { return len(l.Columns) }
+
+func (l LatticeDecl) String() string {
+	var buf strings.Builder
+	writeDoc(&buf, l.Doc)
+	buf.WriteString(".lattice ")
+	buf.WriteString(l.Pred)
+	buf.WriteByte('(')
+	for i, c := range l.Columns {
+		if i > 0 {
+			buf.WriteString(", ")
+		}
+		buf.WriteString(c.String())
+	}
+	buf.WriteString(").")
+	return buf.String()
+}
+
 // Ruleset collects the output of parsing a Datalog program.
 type Ruleset struct {
 	Rules    []Rule
 	AggRules []AggregateRule
+	Lattices []LatticeDecl
 	Queries  []Query
 
 	// Warnings holds non-fatal parse diagnostics -- currently just

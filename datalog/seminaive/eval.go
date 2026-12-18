@@ -973,6 +973,7 @@ type evaluator struct {
 	maxIter       int
 	builtins      map[string]BuiltinFunc
 	multiBuiltins map[string]multiBuiltin
+	lattices      map[latticeKey]syntax.LatticeDecl
 
 	// ctx and steps implement cancellation for the shared body evaluator.
 	// evalBodyRecursiveV is the innermost hot loop of every pipeline (plain
@@ -1078,6 +1079,10 @@ func recoverEvalError(ctx context.Context, err *error) {
 			*err = fle
 			return
 		}
+		if lve, ok := r.(latticeValueError); ok {
+			*err = lve
+			return
+		}
 		panic(r)
 	}
 }
@@ -1097,6 +1102,18 @@ func recoverEvalError(ctx context.Context, err *error) {
 // regrouping. It is unused when ev.rec is nil.
 func (ev *evaluator) evalRules(ctx context.Context, rules []syntax.Rule, ruleIdx []int, existing interned.InternedFactSet, maxIter int) (factCount int, iterations int, err error) {
 	defer recoverEvalError(ctx, &err)
+
+	var latStore *latticeStore
+	if len(ev.lattices) > 0 {
+		stratumHeads := make(map[string]bool, len(rules))
+		for _, r := range rules {
+			stratumHeads[r.Head.Pred] = true
+		}
+		latStore = newLatticeStore(stratumHeads, ev.lattices, ev.dict)
+		if err := latStore.seedFromExisting(existing, ev.dict); err != nil {
+			return 0, 0, err
+		}
+	}
 
 	emitted := interned.NewLightInternedFactSet()
 	delta := interned.NewLightInternedFactSet()
@@ -1191,12 +1208,29 @@ func (ev *evaluator) evalRules(ctx context.Context, rules []syntax.Rule, ruleIdx
 			existing.Merge(emitted)
 			delta = emitted
 			emitted = interned.NewLightInternedFactSet()
+			latStore.flushToExistingAndDelta(existing, delta)
 		}
 
 		for _, cr := range compiled {
+			headLatRel := latStore.relFor(cr.head.Pred, cr.head.Arity)
 			emit := func(sub *interned.VarSub) {
 				fact, fk, ok := interned.HashAndGroundV(cr.head, sub)
 				if !ok {
+					return
+				}
+				if headLatRel != nil {
+					_, winFK, oldFK, improved, uerr := headLatRel.upsert(fact, ev.dict)
+					if uerr != nil {
+						panic(uerr)
+					}
+					if !improved {
+						return
+					}
+					factCount++
+					ev.checkFactLimit()
+					if ev.rec != nil {
+						ev.rec.replace(oldFK, winFK, buildWitness(cr.flatIdx, cr.sourceItems, cr.negativeBody, sub, ev.dict))
+					}
 					return
 				}
 				if _, exists := existing.Index[fk]; exists {
@@ -1245,14 +1279,14 @@ func (ev *evaluator) evalRules(ctx context.Context, rules []syntax.Rule, ruleIdx
 			}
 		}
 
-		if len(emitted.Index) == 0 {
+		if len(emitted.Index) == 0 && !latStore.hasDirty() {
 			break
 		}
 	}
 
-	// The loop only leaves emitted non-empty when it ran out of iterations,
-	// which means the results are incomplete, not converged.
-	if len(emitted.Index) != 0 {
+	// The loop only leaves emitted or latStore dirty when it ran out of
+	// iterations, which means the results are incomplete, not converged.
+	if len(emitted.Index) != 0 || latStore.hasDirty() {
 		return factCount, iterations + 1, fmt.Errorf(
 			"fixpoint not reached after %d iterations; results would be incomplete (raise the limit with seminaive.WithMaxIterations)",
 			maxIter)

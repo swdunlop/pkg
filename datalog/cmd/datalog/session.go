@@ -28,6 +28,7 @@ type session struct {
 	facts    []datalog.Fact
 	rules    []syntax.Rule
 	aggRules []syntax.AggregateRule
+	lattices []syntax.LatticeDecl
 
 	// engineOpts is threaded into every seminaive.Engine this session's
 	// methods build (setRules/setRulesWithQueries's trial Compile,
@@ -198,6 +199,11 @@ func validateNoReservedPred(rs syntax.Ruleset) error {
 			}
 		}
 	}
+	for _, l := range rs.Lattices {
+		if is(l.Pred) {
+			return fmt.Errorf("predicate %q is reserved for internal query evaluation and cannot be used as a lattice name", reservedQueryPred)
+		}
+	}
 	for _, q := range rs.Queries {
 		for _, atom := range q.Body {
 			if is(atom.Pred) {
@@ -222,6 +228,8 @@ func validateStatementNoReservedPred(stmt any) error {
 		return validateNoReservedPred(syntax.Ruleset{Rules: []syntax.Rule{*v}})
 	case *syntax.AggregateRule:
 		return validateNoReservedPred(syntax.Ruleset{AggRules: []syntax.AggregateRule{*v}})
+	case *syntax.LatticeDecl:
+		return validateNoReservedPred(syntax.Ruleset{Lattices: []syntax.LatticeDecl{*v}})
 	case *syntax.Query:
 		return validateNoReservedPred(syntax.Ruleset{Queries: []syntax.Query{*v}})
 	}
@@ -517,6 +525,7 @@ func (s *session) setRules(source string) ([]string, error) {
 
 	s.rules = ruleset.Rules
 	s.aggRules = ruleset.AggRules
+	s.lattices = ruleset.Lattices
 	s.rulesText = source
 	s.derivedDB = nil
 	s.derivedProv = nil
@@ -552,6 +561,7 @@ func (s *session) setRulesWithQueries(source string) ([]syntax.Query, error) {
 
 	s.rules = ruleset.Rules
 	s.aggRules = ruleset.AggRules
+	s.lattices = ruleset.Lattices
 	s.rulesText = source
 	s.derivedDB = nil
 	s.derivedProv = nil
@@ -597,6 +607,7 @@ func (s *session) loadRuleStore(store *ruleStore) error {
 	s.facts = nil
 	s.rules = nil
 	s.aggRules = nil
+	s.lattices = nil
 	for _, k := range store.Order {
 		g := store.Groups[k]
 		if _, err := s.loadProgram(g.Text); err != nil {
@@ -626,6 +637,7 @@ func (s *session) loadProgram(src string) ([]syntax.Query, error) {
 		}
 	}
 	s.aggRules = append(s.aggRules, ruleset.AggRules...)
+	s.lattices = append(s.lattices, ruleset.Lattices...)
 	s.derivedDB = nil
 	s.derivedProv = nil
 	s.gen++
@@ -733,7 +745,7 @@ func (s *session) snapshotForEvaluate() (ruleset syntax.Ruleset, engineOpts []se
 	if err != nil {
 		return syntax.Ruleset{}, nil, nil, 0, err
 	}
-	return syntax.Ruleset{Rules: s.rules, AggRules: s.aggRules}, s.engineOpts, db, s.gen, nil
+	return syntax.Ruleset{Rules: s.rules, AggRules: s.aggRules, Lattices: s.lattices}, s.engineOpts, db, s.gen, nil
 }
 
 // evaluateSnapshot is evaluate's lock-free half: Compile+Transform against
@@ -824,6 +836,7 @@ func (s *session) evaluatedDB() (datalog.Database, error) {
 type querySnapshot struct {
 	rules       []syntax.Rule
 	aggRules    []syntax.AggregateRule
+	lattices    []syntax.LatticeDecl
 	engineOpts  []seminaive.Option
 	db          datalog.Database
 	derived     datalog.Database
@@ -844,6 +857,7 @@ func (s *session) snapshotForQuery() (querySnapshot, error) {
 	return querySnapshot{
 		rules:       s.rules,
 		aggRules:    s.aggRules,
+		lattices:    s.lattices,
 		engineOpts:  s.engineOpts,
 		db:          db,
 		derived:     s.derivedDB,
@@ -924,14 +938,14 @@ func (qs *querySnapshot) runQuery(ctx context.Context, q *syntax.Query) (rows []
 			prov = seminaive.NewProvenance()
 		}
 		switch {
-		case len(qs.rules) == 0 && len(qs.aggRules) == 0 && prov == nil:
+		case len(qs.rules) == 0 && len(qs.aggRules) == 0 && len(qs.lattices) == 0 && prov == nil:
 			// Nothing to derive and no provenance to record: the EDB
 			// snapshot IS the whole fixpoint, so skip the Transform entirely
 			// (the pre-provenance fast path, preserved when provenance is
 			// off).
 			base = qs.db
 		default:
-			baseRuleset := syntax.Ruleset{Rules: qs.rules, AggRules: qs.aggRules}
+			baseRuleset := syntax.Ruleset{Rules: qs.rules, AggRules: qs.aggRules, Lattices: qs.lattices}
 			baseOpts := append(qs.engineOpts[:len(qs.engineOpts):len(qs.engineOpts)],
 				seminaive.WithProfile(func(ss []seminaive.StratumStats) { baseStats = ss }))
 			if prov != nil {

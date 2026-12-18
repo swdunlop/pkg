@@ -264,6 +264,15 @@ func (r *recorder) record(fk uint64, w witness) {
 	r.witnesses[fk] = w
 }
 
+// replace records w as the witness for newFK and removes any superseded oldFK
+// witness (used when a scalar lattice predicate strictly improves a key).
+func (r *recorder) replace(oldFK, newFK uint64, w witness) {
+	if oldFK != 0 && oldFK != newFK {
+		delete(r.witnesses, oldFK)
+	}
+	r.witnesses[newFK] = w
+}
+
 // Provenance is a per-Transform witness recorder. Passing NewProvenance()'s
 // result to WithProvenance enables witness capture: after a successful
 // Transform, Explain and ExplainTree resolve a derived fact back to the rule

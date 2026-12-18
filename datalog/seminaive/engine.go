@@ -298,6 +298,12 @@ func (e *Engine) Compile(ruleset syntax.Ruleset) (datalog.Transformer, error) {
 		}
 	}
 
+	// Validate .lattice declarations before compiling rules.
+	lattices, err := checkLatticeDecls(ruleset.Lattices, ruleset.AggRules, e.externals)
+	if err != nil {
+		return nil, err
+	}
+
 	// Strata depend only on the ruleset, so compute them once here; this
 	// also makes unstratifiable programs fail at compile time like every
 	// other rule error.
@@ -307,12 +313,17 @@ func (e *Engine) Compile(ruleset syntax.Ruleset) (datalog.Transformer, error) {
 		if err != nil {
 			return nil, fmt.Errorf("stratification: %w", err)
 		}
+		if err := checkLatticeStrata(s, lattices, e.builtins, e.multiBuiltins); err != nil {
+			return nil, fmt.Errorf("stratification: %w", err)
+		}
 		strata = s
 	}
 
 	return &transformer{
 		rules:         rules,
 		aggRules:      ruleset.AggRules,
+		lattices:      lattices,
+		latticeList:   ruleset.Lattices,
 		strata:        strata,
 		facts:         facts,
 		maxIter:       e.maxIter,
