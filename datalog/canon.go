@@ -350,7 +350,7 @@ func writeUnicodeEscape(buf *strings.Builder, r rune) {
 // get a one-byte escape, backspace/form-feed/newline/carriage-return/tab get
 // their short escapes, every other byte below 0x20 and the three HTML-unsafe bytes
 // (escaped because escapeHTML is on) get a unicode escape, invalid UTF-8
-// becomes the unicode escape for the replacement character (matching
+// becomes the UTF-8 replacement character U+FFFD (matching
 // json.Marshal's own substitution -- normalizeJSON rejects invalid UTF-8
 // before a string ever reaches here, so this branch is unreached in
 // production, but the differential test in canon_escape_test.go exercises
@@ -413,7 +413,7 @@ func writeJSONString(buf *strings.Builder, s string) {
 			if start < i {
 				buf.WriteString(s[start:i])
 			}
-			writeUnicodeEscape(buf, utf8.RuneError)
+			buf.WriteRune(utf8.RuneError)
 			i += size
 			start = i
 			continue
