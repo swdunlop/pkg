@@ -11,7 +11,6 @@ import (
 	"github.com/swdunlop/html-go/datastar"
 	"swdunlop.dev/pkg/datalog"
 	"swdunlop.dev/pkg/datalog/cmd/datalog/view"
-	"swdunlop.dev/pkg/datalog/memory"
 	"swdunlop.dev/pkg/datalog/seminaive"
 )
 
@@ -80,14 +79,11 @@ func (wb *workbench) handleFacts(w http.ResponseWriter, r *http.Request) {
 	// walk below then counts as it always did.
 	total := 0
 	countedTotal := false
-	if mdb, ok := db.(*memory.Database); ok {
-		for pa, n := range mdb.PredicateCounts() {
-			if pa.Name == name && pa.Arity == arity {
-				total = n
-				break
-			}
+	if cdb, ok := db.(datalog.CountedDatabase); ok {
+		if n := cdb.FactCount(name, arity); n >= 0 {
+			total = n
+			countedTotal = true
 		}
-		countedTotal = true
 	}
 	var page [][]html.Content
 	i := 0
@@ -292,7 +288,7 @@ func factLiteral(name string, row []datalog.Constant) (string, bool) {
 	buf.WriteByte('(')
 	for i, c := range row {
 		switch c.(type) {
-		case datalog.String, datalog.Integer, datalog.Float, datalog.Bool, datalog.Null:
+		case datalog.String, datalog.Integer, datalog.Uint, datalog.Float, datalog.Bool, datalog.Null:
 			// round-trippable
 		default:
 			return "", false
@@ -342,11 +338,7 @@ func declarationForHeader(sess *session, name string, arity int) (*datalog.Decla
 	if err != nil {
 		return nil, ""
 	}
-	mdb, ok := db.(*memory.Database)
-	if !ok {
-		return nil, ""
-	}
-	for d := range mdb.Declarations() {
+	for d := range db.Declarations() {
 		if d.Name == name && len(d.Terms) == arity {
 			d := d
 			return &d, d.Use
@@ -458,8 +450,8 @@ func renderPredicates(sess *session, loading bool) (base, derived html.Content) 
 		// evaluatedDB always yields a *memory.Database under the hood (see
 		// mcp.go's listPredicates); PredicateCounts gives each count in O(1)
 		// instead of scanning every fact of every predicate under wb.h.mu.
-		if mdb, ok := db.(*memory.Database); ok {
-			for pa, n := range mdb.PredicateCounts() {
+		if cdb, ok := db.(datalog.CountedDatabase); ok {
+			for pa, n := range cdb.PredicateCounts() {
 				counts[key{pa.Name, pa.Arity}] = n
 			}
 		}

@@ -5,7 +5,6 @@ import (
 	"sort"
 
 	"swdunlop.dev/pkg/datalog"
-	"swdunlop.dev/pkg/datalog/memory"
 )
 
 // describeRuleRef is one rule's contribution to a describeArity's derivedBy
@@ -73,14 +72,14 @@ func (s *session) describe(name string) (describeResult, error) {
 	if err != nil {
 		return describeResult{}, err
 	}
-	mdb, ok := db.(*memory.Database)
+	cdb, ok := db.(datalog.CountedDatabase)
 	if !ok {
 		return describeResult{}, fmt.Errorf("describe: internal error: unexpected database type %T", db)
 	}
 
 	arities := map[int]bool{}
 	factCounts := map[int]int{}
-	for pa, n := range mdb.PredicateCounts() {
+	for pa, n := range cdb.PredicateCounts() {
 		if pa.Name != name {
 			continue
 		}
@@ -89,7 +88,7 @@ func (s *session) describe(name string) (describeResult, error) {
 	}
 
 	decls := map[int]datalog.Declaration{}
-	for d := range mdb.Declarations() {
+	for d := range db.Declarations() {
 		if d.Name != name {
 			continue
 		}

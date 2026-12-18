@@ -21,7 +21,6 @@ import (
 	"github.com/swdunlop/html-go/datastar"
 	"swdunlop.dev/pkg/datalog"
 	"swdunlop.dev/pkg/datalog/cmd/datalog/view"
-	"swdunlop.dev/pkg/datalog/memory"
 )
 
 // runServe implements the `datalog serve` subcommand: a hypermedia
@@ -450,10 +449,12 @@ func (wb *workbench) runLoadJob(done chan<- struct{}) {
 		// the O(offset)-style full scan workbench-scale.md's design
 		// decision 5 exists to retire. The non-*memory.Database fallback
 		// walks, but no session path produces one (evaluatedDB's contract).
-		if mdb, ok := db.(*memory.Database); ok {
-			for _, c := range mdb.PredicateCounts() {
+		if cdb, ok := db.(datalog.CountedDatabase); ok {
+			for _, c := range cdb.PredicateCounts() {
 				predicates++
-				n += c
+				if c > 0 {
+					n += c
+				}
 			}
 		} else {
 			for name, arity := range db.Predicates() {

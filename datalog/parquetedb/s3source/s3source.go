@@ -1,0 +1,229 @@
+// Package s3source provides a thin AWS SDK v2 GetObject byte-range adapter
+// implementing rangereader.RangeSource and rangereader.BatchReader for
+// swdunlop.dev/pkg/datalog/parquetedb.
+package s3source
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"path"
+	"strings"
+	"sync"
+	"sync/atomic"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"swdunlop.dev/pkg/datalog/parquetedb"
+	"swdunlop.dev/pkg/datalog/parquetedb/rangereader"
+)
+
+// Client is the minimal subset of *s3.Client used by s3source.
+type Client interface {
+	HeadObject(ctx context.Context, params *s3.HeadObjectInput, optFns ...func(*s3.Options)) (*s3.HeadObjectOutput, error)
+	GetObject(ctx context.Context, params *s3.GetObjectInput, optFns ...func(*s3.Options)) (*s3.GetObjectOutput, error)
+}
+
+// Stats records live S3 range GET metrics for observability alongside
+// seminaive.WithProfile stratum stats.
+type Stats struct {
+	Gets      int64
+	Waves     int64
+	BytesRead int64
+}
+
+// Options configures an Object or Opener.
+type Options struct {
+	// MaxConcurrency bounds concurrent GetObject calls within a single wave.
+	// Default: 16.
+	MaxConcurrency int
+	// Prefix is optionally prepended to object keys opened via Opener.
+	Prefix string
+}
+
+func (o Options) withDefaults() Options {
+	if o.MaxConcurrency <= 0 {
+		o.MaxConcurrency = 16
+	}
+	return o
+}
+
+// Object implements rangereader.RangeSource and rangereader.BatchReader over a
+// single S3 object using HTTP byte-range GetObject requests.
+type Object struct {
+	client Client
+	bucket string
+	key    string
+	size   int64
+	etag   string
+	opts   Options
+
+	gets      atomic.Int64
+	waves     atomic.Int64
+	bytesRead atomic.Int64
+}
+
+var (
+	_ rangereader.RangeSource = (*Object)(nil)
+	_ rangereader.BatchReader = (*Object)(nil)
+)
+
+// Open heads bucket/key to learn its size (and optional ETag for consistent
+// reads) and returns an Object ready for rangereader.Cache / parquetedb.
+func Open(ctx context.Context, client Client, bucket, key string, opts Options) (*Object, error) {
+	head, err := client.HeadObject(ctx, &s3.HeadObjectInput{
+		Bucket: aws.String(bucket),
+		Key:    aws.String(key),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("s3source: head s3://%s/%s: %w", bucket, key, err)
+	}
+	var size int64
+	if head.ContentLength != nil {
+		size = *head.ContentLength
+	}
+	var etag string
+	if head.ETag != nil {
+		etag = *head.ETag
+	}
+	return NewWithSize(client, bucket, key, size, etag, opts), nil
+}
+
+// NewWithSize constructs an Object when the size (and optional ETag) are
+// already known (for example, from ListObjectsV2 or a Manifest), avoiding an
+// extra HeadObject round trip.
+func NewWithSize(client Client, bucket, key string, size int64, etag string, opts Options) *Object {
+	return &Object{
+		client: client,
+		bucket: bucket,
+		key:    key,
+		size:   size,
+		etag:   etag,
+		opts:   opts.withDefaults(),
+	}
+}
+
+// Opener returns a parquetedb.SourceOpener rooted at bucket (and opts.Prefix).
+func Opener(client Client, bucket string, opts Options) parquetedb.SourceOpener {
+	opts = opts.withDefaults()
+	return func(ctx context.Context, relKey string) (rangereader.RangeSource, io.Closer, error) {
+		key := relKey
+		if opts.Prefix != "" {
+			key = path.Join(strings.TrimSuffix(opts.Prefix, "/"), strings.TrimPrefix(relKey, "/"))
+		}
+		obj, err := Open(ctx, client, bucket, key, opts)
+		if err != nil {
+			return nil, nil, err
+		}
+		return obj, nil, nil
+	}
+}
+
+// Size implements rangereader.RangeSource.
+func (o *Object) Size() int64 { return o.size }
+
+// Stats returns a snapshot of the S3 requests executed on this object.
+func (o *Object) Stats() Stats {
+	return Stats{
+		Gets:      o.gets.Load(),
+		Waves:     o.waves.Load(),
+		BytesRead: o.bytesRead.Load(),
+	}
+}
+
+// ReadAt implements io.ReaderAt via a single byte-range GetObject call.
+func (o *Object) ReadAt(p []byte, off int64) (int, error) {
+	if off < 0 {
+		return 0, fmt.Errorf("s3source: negative offset %d", off)
+	}
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if off >= o.size {
+		return 0, io.EOF
+	}
+	end := min(off+int64(len(p)), o.size)
+	data, err := o.getRange(context.Background(), rangereader.ByteRange{Offset: off, Length: end - off})
+	if err != nil {
+		return 0, err
+	}
+	o.waves.Add(1)
+	n := copy(p, data)
+	if off+int64(len(p)) > o.size {
+		return n, io.EOF
+	}
+	return n, nil
+}
+
+// ReadRanges implements rangereader.BatchReader by dispatching all ranges in
+// parallel waves bounded by Options.MaxConcurrency.
+func (o *Object) ReadRanges(ctx context.Context, ranges []rangereader.ByteRange) ([][]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if len(ranges) == 0 {
+		return nil, nil
+	}
+
+	out := make([][]byte, len(ranges))
+	for start := 0; start < len(ranges); start += o.opts.MaxConcurrency {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		end := min(start+o.opts.MaxConcurrency, len(ranges))
+		batch := ranges[start:end]
+
+		var wg sync.WaitGroup
+		var errMu sync.Mutex
+		var firstErr error
+		for i, br := range batch {
+			wg.Add(1)
+			go func(idx int, r rangereader.ByteRange) {
+				defer wg.Done()
+				data, err := o.getRange(ctx, r)
+				if err != nil {
+					errMu.Lock()
+					if firstErr == nil {
+						firstErr = err
+					}
+					errMu.Unlock()
+					return
+				}
+				out[idx] = data
+			}(start+i, br)
+		}
+		wg.Wait()
+		o.waves.Add(1)
+		if firstErr != nil {
+			return nil, firstErr
+		}
+	}
+	return out, nil
+}
+
+func (o *Object) getRange(ctx context.Context, r rangereader.ByteRange) ([]byte, error) {
+	if r.Length <= 0 {
+		return nil, nil
+	}
+	rangeHdr := fmt.Sprintf("bytes=%d-%d", r.Offset, r.Offset+r.Length-1)
+	in := &s3.GetObjectInput{
+		Bucket: aws.String(o.bucket),
+		Key:    aws.String(o.key),
+		Range:  aws.String(rangeHdr),
+	}
+	if o.etag != "" {
+		in.IfMatch = aws.String(o.etag)
+	}
+	resp, err := o.client.GetObject(ctx, in)
+	if err != nil {
+		return nil, fmt.Errorf("s3source: get s3://%s/%s (%s): %w", o.bucket, o.key, rangeHdr, err)
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("s3source: read s3://%s/%s (%s): %w", o.bucket, o.key, rangeHdr, err)
+	}
+	o.gets.Add(1)
+	o.bytesRead.Add(int64(len(data)))
+	return data, nil
+}

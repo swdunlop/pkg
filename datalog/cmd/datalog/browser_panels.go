@@ -11,7 +11,6 @@ import (
 	"swdunlop.dev/pkg/datalog"
 	"swdunlop.dev/pkg/datalog/cmd/datalog/view"
 	"swdunlop.dev/pkg/datalog/jsonfacts"
-	"swdunlop.dev/pkg/datalog/memory"
 )
 
 // This file builds the Schema and Rules tab panels (doc/features/
@@ -198,8 +197,8 @@ func predicateFactCounts(sess *session) map[predArity]int {
 	if err != nil {
 		return counts
 	}
-	if mdb, ok := db.(*memory.Database); ok {
-		for pa, n := range mdb.PredicateCounts() {
+	if cdb, ok := db.(datalog.CountedDatabase); ok {
+		for pa, n := range cdb.PredicateCounts() {
 			counts[predArity{pa.Name, pa.Arity}] = n
 		}
 	}

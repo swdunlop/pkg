@@ -1075,6 +1075,8 @@ func constantToJSON(c datalog.Constant) any {
 		return string(v)
 	case datalog.Integer:
 		return int64(v)
+	case datalog.Uint:
+		return uint64(v)
 	case datalog.Float:
 		return float64(v)
 	case datalog.Bool:
@@ -1209,7 +1211,7 @@ func (h *mcpHandlers) listPredicates(_ listPredicatesInput) (listPredicatesOutpu
 	// interned.Memory.Wrap, which also produces one) — asserting here lets
 	// PredicateCounts replace a full scan-and-count with the fact-set's O(1)
 	// per-predicate lengths (doc/features/mcp-server.md review item 7).
-	mdb, ok := db.(*memory.Database)
+	cdb, ok := db.(datalog.CountedDatabase)
 	if !ok {
 		return listPredicatesOutput{}, fmt.Errorf("list_predicates: internal error: unexpected database type %T", db)
 	}
@@ -1219,7 +1221,7 @@ func (h *mcpHandlers) listPredicates(_ listPredicatesInput) (listPredicatesOutpu
 		arity int
 	}
 	counts := map[key]int{}
-	for pa, n := range mdb.PredicateCounts() {
+	for pa, n := range cdb.PredicateCounts() {
 		counts[key{pa.Name, pa.Arity}] = n
 	}
 	// IDB predicates: rule and aggregate-rule heads not already covered by
@@ -1313,18 +1315,20 @@ func (h *mcpHandlers) sampleFacts(in sampleFactsInput) (sampleFactsOutput, error
 	if err != nil {
 		return sampleFactsOutput{}, err
 	}
-	mdb, ok := db.(*memory.Database)
+	cdb, ok := db.(datalog.CountedDatabase)
 	if !ok {
 		return sampleFactsOutput{}, fmt.Errorf("sample_facts: internal error: unexpected database type %T", db)
 	}
-	// FactCount is O(1) (a fact-slice length), so Total no longer requires
-	// scanning past limit just to keep counting; the Facts range below now
-	// stops as soon as it has enough rows instead of exhausting the predicate.
-	total := mdb.FactCount(in.Predicate, in.Arity)
+	// FactCount is O(1) (a fact-slice length or Parquet footer metadata), so
+	// Total no longer requires scanning past limit just to keep counting; the
+	// Facts range below stops as soon as it has enough rows.
+	total := cdb.FactCount(in.Predicate, in.Arity)
 
 	var out [][]any
+	truncated := false
 	for row := range db.Facts(in.Predicate, in.Arity) {
 		if len(out) >= limit {
+			truncated = true
 			break
 		}
 		jsonRow := make([]any, len(row))
@@ -1333,7 +1337,10 @@ func (h *mcpHandlers) sampleFacts(in sampleFactsInput) (sampleFactsOutput, error
 		}
 		out = append(out, jsonRow)
 	}
-	return sampleFactsOutput{Facts: out, Total: total, Truncated: total > len(out)}, nil
+	if total >= 0 {
+		truncated = total > len(out)
+	}
+	return sampleFactsOutput{Facts: out, Total: total, Truncated: truncated}, nil
 }
 
 // -- sample_input ------------------------------------------------------

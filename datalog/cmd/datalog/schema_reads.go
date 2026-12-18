@@ -282,8 +282,8 @@ func sortMatcherRefs(refs []matcherRef) {
 // aggregate head or body)?
 func predicateKnown(s *session, name string, arity int) bool {
 	if s.dataDB != nil {
-		for pa := range s.dataDB.PredicateCounts() {
-			if pa.Name == name && pa.Arity == arity {
+		for pred, ar := range s.dataDB.Predicates() {
+			if pred == name && ar == arity {
 				return true
 			}
 		}

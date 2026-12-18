@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -44,7 +45,8 @@ type session struct {
 	configPath string
 	dataDir    string
 	cfg        jsonfacts.Config
-	dataDB     *memory.Database // facts loaded from data source (replaced on reload)
+	dataDB     datalog.Database // facts loaded from data source (replaced on reload)
+	dataCloser io.Closer        // optional closer for lazy/Parquet EDB handles
 
 	// authoringCfg is the AUTHORING-form config: parsed from the same schema
 	// text as cfg but NOT run through ResolveFromFS, so every matcher's
@@ -242,6 +244,26 @@ func (s *session) loadData() error {
 	if err != nil {
 		return fmt.Errorf("config %s: %w", s.configPath, err)
 	}
+
+	if isParquetConfig(data, s.configPath) {
+		pdb, err := loadParquetData(context.Background(), data, s.configPath, s.dataDir)
+		if err != nil {
+			return fmt.Errorf("loading parquet data from %s: %w", s.dataDir, err)
+		}
+		if s.dataCloser != nil {
+			_ = s.dataCloser.Close()
+		}
+		s.cfg = jsonfacts.Config{}
+		s.authoringCfg = jsonfacts.Config{}
+		s.schemaText = string(data)
+		s.dataDB = pdb
+		s.dataCloser = pdb
+		s.derivedDB = nil
+		s.derivedProv = nil
+		s.gen++
+		return nil
+	}
+
 	cfg, err := parseConfig(data, s.configPath)
 	if err != nil {
 		return fmt.Errorf("config %s: %w", s.configPath, err)
@@ -279,6 +301,10 @@ func (s *session) loadData() error {
 		return fmt.Errorf("loading data from %s: %w", s.dataDir, err)
 	}
 
+	if s.dataCloser != nil {
+		_ = s.dataCloser.Close()
+		s.dataCloser = nil
+	}
 	s.cfg = cfg
 	s.authoringCfg = authoring
 	s.schemaText = string(data)
@@ -608,12 +634,31 @@ func (s *session) loadProgram(src string) ([]syntax.Query, error) {
 
 // buildDB returns the database to evaluate against: the loaded data source
 // extended with interactively asserted facts.
-func (s *session) buildDB() (*memory.Database, error) {
+func (s *session) buildDB() (datalog.Database, error) {
 	if s.dataDB != nil {
 		if len(s.facts) == 0 {
 			return s.dataDB, nil
 		}
-		return s.dataDB.Extend(s.facts...)
+		if mdb, ok := s.dataDB.(*memory.Database); ok {
+			return mdb.Extend(s.facts...)
+		}
+		// For a lazy/PushdownDatabase, layer interactively asserted facts on top
+		// via a zero-rule Transform so the underlying EDB is never scanned eagerly.
+		var factRules []syntax.Rule
+		for _, f := range s.facts {
+			terms := make([]datalog.Term, len(f.Terms))
+			for i, c := range f.Terms {
+				terms[i] = c
+			}
+			factRules = append(factRules, syntax.Rule{
+				Head: syntax.Atom{Pred: f.Name, Terms: terms},
+			})
+		}
+		tr, err := seminaive.New().Compile(syntax.Ruleset{Rules: factRules})
+		if err != nil {
+			return nil, err
+		}
+		return tr.Transform(context.Background(), s.dataDB)
 	}
 	b := memory.NewBuilder()
 	for _, f := range s.facts {
@@ -683,7 +728,7 @@ func (s *session) newEvalProvenance() *seminaive.Provenance {
 // result reflects a ruleset/schema/data that no longer exists (same
 // reasoning as querySnapshot's gen field). Callers that share the session
 // across goroutines must hold their lock around this call only.
-func (s *session) snapshotForEvaluate() (ruleset syntax.Ruleset, engineOpts []seminaive.Option, db *memory.Database, gen uint64, err error) {
+func (s *session) snapshotForEvaluate() (ruleset syntax.Ruleset, engineOpts []seminaive.Option, db datalog.Database, gen uint64, err error) {
 	db, err = s.buildDB()
 	if err != nil {
 		return syntax.Ruleset{}, nil, nil, 0, err
@@ -707,7 +752,7 @@ func (s *session) snapshotForEvaluate() (ruleset syntax.Ruleset, engineOpts []se
 // cached Transform, see newEvalProvenance's doc comment). A caller passing
 // prov == nil gets exactly the pre-provenance behavior: no extra option, no
 // witness recording.
-func evaluateSnapshot(ctx context.Context, ruleset syntax.Ruleset, engineOpts []seminaive.Option, db *memory.Database, prov *seminaive.Provenance) (datalog.Database, error) {
+func evaluateSnapshot(ctx context.Context, ruleset syntax.Ruleset, engineOpts []seminaive.Option, db datalog.Database, prov *seminaive.Provenance) (datalog.Database, error) {
 	opts := engineOpts
 	if prov != nil {
 		opts = append(engineOpts[:len(engineOpts):len(engineOpts)], seminaive.WithProvenance(prov))
@@ -780,7 +825,7 @@ type querySnapshot struct {
 	rules       []syntax.Rule
 	aggRules    []syntax.AggregateRule
 	engineOpts  []seminaive.Option
-	db          *memory.Database
+	db          datalog.Database
 	derived     datalog.Database
 	derivedProv *seminaive.Provenance
 	provEnabled bool
