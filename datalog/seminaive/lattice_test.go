@@ -212,6 +212,7 @@ entity_risk(E, Score) :- direct_risk(E, Score).
 entity_risk(Parent, PropScore) :-
     entity_risk(Child, ChildScore),
     owns(Parent, Child, Pct),
+    Pct >= 0,
     PropScore is ChildScore * Pct.
 
 host_alert(H, Sev, Ts) :- raw_alert(H, Sev, Ts).
@@ -336,6 +337,106 @@ a(N, V) :- b(N, V).
 `,
 			want: "cannot feed max column",
 		},
+		{
+			name: "explicit ?1 bypass on non-lattice peer",
+			src: `
+.lattice d(n, min(v)).
+d(N, 0) :- seed(N).
+d(M, 1) :- peer(M).
+peer(N) :- d(N, ?1), ?1 > 5.
+`,
+			want: "non-lattice predicate peer reads provisional lattice column",
+		},
+		{
+			name: "explicit ?1 bypass on min lower bound",
+			src: `
+.lattice d(n, min(v)).
+d(N, 0) :- seed(N).
+d(M, ?1) :- d(N, ?1), edge(N, M), ?1 > 5.
+`,
+			want: "non-monotone constraint",
+		},
+		{
+			name: "same-atom self-join lat(V, V)",
+			src: `
+.lattice d(n, min(v)).
+d(N, 0) :- seed(N).
+d(V, V) :- d(V, V).
+`,
+			want: "cannot join against d",
+		},
+		{
+			name: "same-atom key matched via is expression lat(K, D), K is D + 1",
+			src: `
+.lattice d(n, min(v)).
+d(N, 0) :- seed(N).
+d(K, D) :- d(K, D), K is D + 1.
+`,
+			want: "cannot join against d",
+		},
+		{
+			name: "mod operator on provisional lattice var",
+			src: `
+.lattice d(n, min(v)).
+d(N, 0) :- seed(N).
+d(M, V2) :- d(N, V), edge(N, M), V2 is V mod 10.
+`,
+			want: "not monotone",
+		},
+		{
+			name: "tainted divisor on provisional lattice var",
+			src: `
+.lattice d(n, min(v)).
+d(N, 1) :- seed(N).
+d(M, V2) :- d(N, V), edge(N, M), V2 is 100 / V.
+`,
+			want: "cannot appear in divisor",
+		},
+		{
+			name: "subtraction c - V flips min to max",
+			src: `
+.lattice d(n, min(v)).
+d(N, 1) :- seed(N).
+d(M, V2) :- d(N, V), edge(N, M), V2 is 100 - V.
+`,
+			want: "cannot feed min column",
+		},
+		{
+			name: "negative constant scale flips min to max",
+			src: `
+.lattice d(n, min(v)).
+d(N, 1) :- seed(N).
+d(M, V2) :- d(N, V), edge(N, M), V2 is V * -2.
+`,
+			want: "cannot feed min column",
+		},
+		{
+			name: "unknown sign multiplier rejected",
+			src: `
+.lattice d(n, max(v)).
+d(N, 1) :- seed(N).
+d(M, V2) :- d(N, V), edge(N, M, W), V2 is V * W.
+`,
+			want: "unknown sign",
+		},
+		{
+			name: "mixing min and max in addition rejected",
+			src: `
+.lattice m(n, min(a), max(b)).
+m(N, 1, 1) :- seed(N).
+m(M, S, 2) :- m(N, A, B), edge(N, M), S is A + B.
+`,
+			want: "cannot combine min and max",
+		},
+		{
+			name: "re-binding tainted var via is rejected",
+			src: `
+.lattice d(n, min(v)).
+d(N, 1) :- seed(N).
+d(M, V) :- d(N, V), edge(N, M), V is 5.
+`,
+			want: "cannot be matched by 'is'",
+		},
 	}
 
 	for _, tc := range cases {
@@ -426,6 +527,172 @@ report(K, V) :- best(K, V).
 		}
 		if len(vals) != 1 || vals[0] != 3 {
 			t.Fatalf("report = %v, want [3]", vals)
+		}
+	})
+}
+
+func TestLatticeProvenanceRetractedWitnessNotReportedAsBase(t *testing.T) {
+	// dist("b", 10) is derived in iteration 0 from direct("b", 10);
+	// reached("b", 1) is derived in iteration 1 from dist("b", 10) (via wildcard);
+	// dist("b", 2) supersedes dist("b", 10) in iteration 1 (from shortcut a->b).
+	// When explaining reached("b", 1), its child dist("b", 10) must NOT be
+	// misreported as a base fact — it must expand to its deriving rule!
+	b := memory.NewBuilder()
+	b.AddFact(datalog.Fact{Name: "direct", Terms: []datalog.Constant{datalog.String("b"), datalog.Integer(10)}})
+	b.AddFact(datalog.Fact{Name: "seed", Terms: []datalog.Constant{datalog.String("a")}})
+	b.AddFact(datalog.Fact{Name: "edge", Terms: []datalog.Constant{datalog.String("a"), datalog.String("b"), datalog.Integer(2)}})
+
+	rs, err := syntax.ParseAll(`
+.lattice dist(node, min(hops)).
+.lattice reached(node, min(flag)).
+
+dist(N, 0) :- seed(N).
+dist(N, D) :- direct(N, D).
+dist(Dst, D2) :- dist(Src, D1), edge(Src, Dst, W), D2 is D1 + W.
+reached(N, 1) :- dist(N, _).
+dist(N, 999) :- reached(N, _), edge(N, N, _).
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr, err := seminaive.New(seminaive.WithProvenance()).Compile(rs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := tr.Transform(context.Background(), b.Build())
+	if err != nil {
+		t.Fatal(err)
+	}
+	prov, ok := seminaive.ProvenanceOf(out)
+	if !ok {
+		t.Fatal("expected provenance on output DB")
+	}
+
+	// Superseded dist("b", 10) must still not be directly explainable.
+	if _, ok := prov.Explain(datalog.Fact{
+		Name:  "dist",
+		Terms: []datalog.Constant{datalog.String("b"), datalog.Integer(10)},
+	}); ok {
+		t.Fatal("superseded dist(b, 10) must not be explainable at top level")
+	}
+
+	// Explaining reached("b", 1) must expand its dist("b", ...) child as a derived rule, never Base: true.
+	tree, ok := prov.ExplainTree(datalog.Fact{
+		Name:  "reached",
+		Terms: []datalog.Constant{datalog.String("b"), datalog.Integer(1)},
+	})
+	if !ok || tree.Base || len(tree.Body) != 1 {
+		t.Fatalf("ExplainTree(reached(b, 1)) = ok:%v %+v", ok, tree)
+	}
+	child := tree.Body[0]
+	if child.Base {
+		t.Fatalf("child %s of reached(b, 1) was falsely reported as Base=true", child.Fact)
+	}
+	if child.Rule == "" || len(child.Body) == 0 {
+		t.Fatalf("expected child %s to expand to its deriving rule, got %+v", child.Fact, child)
+	}
+}
+
+func TestEngineSafetyEdgeCasesAndMaxIterOne(t *testing.T) {
+	t.Run("zero-arg json_get compile error without panic", func(t *testing.T) {
+		rs := syntax.Ruleset{
+			Rules: []syntax.Rule{{
+				Head: syntax.Atom{Pred: "r", Terms: []datalog.Term{datalog.Integer(1)}},
+				Body: []syntax.Atom{{Pred: "@json_get", Terms: nil}},
+			}},
+		}
+		if _, err := seminaive.New().Compile(rs); err == nil {
+			t.Fatal("expected compile error for 0-arg @json_get()")
+		}
+	})
+
+	t.Run("zero-arg custom builtin compile error without panic", func(t *testing.T) {
+		rs := syntax.Ruleset{
+			Rules: []syntax.Rule{{
+				Head: syntax.Atom{Pred: "r", Terms: []datalog.Term{datalog.Integer(1)}},
+				Body: []syntax.Atom{{Pred: "@zero", Terms: nil}},
+			}},
+		}
+		eng := seminaive.New(seminaive.WithBuiltin("@zero", func(in []datalog.Constant) (datalog.Constant, bool) {
+			return datalog.Integer(1), true
+		}))
+		if _, err := eng.Compile(rs); err == nil {
+			t.Fatal("expected compile error for 0-arg custom builtin")
+		}
+	})
+
+	t.Run("negated is and wrong-arity is rejected", func(t *testing.T) {
+		rsNeg := syntax.Ruleset{
+			Rules: []syntax.Rule{{
+				Head: syntax.Atom{Pred: "r", Terms: []datalog.Term{datalog.Variable("X")}},
+				Body: []syntax.Atom{
+					{Pred: "p", Terms: []datalog.Term{datalog.Variable("X")}},
+					{Pred: "is", Negated: true, Terms: []datalog.Term{datalog.Variable("Y")}, Expr: syntax.TermExpr{Term: datalog.Variable("X")}},
+				},
+			}},
+		}
+		if _, err := seminaive.New().Compile(rsNeg); err == nil {
+			t.Fatal("expected compile error for negated is")
+		}
+
+		rsArity := syntax.Ruleset{
+			Rules: []syntax.Rule{{
+				Head: syntax.Atom{Pred: "r", Terms: []datalog.Term{datalog.Variable("X")}},
+				Body: []syntax.Atom{
+					{Pred: "p", Terms: []datalog.Term{datalog.Variable("X")}},
+					{Pred: "is", Terms: nil, Expr: syntax.TermExpr{Term: datalog.Variable("X")}},
+				},
+			}},
+		}
+		if _, err := seminaive.New().Compile(rsArity); err == nil {
+			t.Fatal("expected compile error for 0-term is")
+		}
+	})
+
+	t.Run("unsafe wildcard in constraints rejected", func(t *testing.T) {
+		for _, src := range []string{
+			`r(X) :- p(X), _ > 5.`,
+			`r(X) :- p(X), @contains(_, "foo").`,
+			`r(X) :- p(X), ?0 = 1.`,
+			`r(X) :- p(X), X = _.`,
+		} {
+			rs, err := syntax.ParseAll(src)
+			if err != nil {
+				t.Fatalf("ParseAll(%q): %v", src, err)
+			}
+			if _, err := seminaive.New().Compile(rs); err == nil {
+				t.Fatalf("expected unsafe rule compile error for %q", src)
+			}
+		}
+	})
+
+	t.Run("WithMaxIterations(1) succeeds on non-recursive strata", func(t *testing.T) {
+		b := memory.NewBuilder()
+		b.AddFact(datalog.Fact{Name: "in", Terms: []datalog.Constant{datalog.String("a"), datalog.Integer(10)}})
+		b.AddFact(datalog.Fact{Name: "in", Terms: []datalog.Constant{datalog.String("a"), datalog.Integer(3)}})
+
+		rs, err := syntax.ParseAll(`
+.lattice best(k, min(v)).
+out(K, V) :- in(K, V).
+best(K, V) :- out(K, V).
+`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tr, err := seminaive.New(seminaive.WithMaxIterations(1)).Compile(rs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := tr.Transform(context.Background(), b.Build())
+		if err != nil {
+			t.Fatalf("WithMaxIterations(1) failed on non-recursive strata: %v", err)
+		}
+		var got []int64
+		for row, _ := range out.Facts(context.Background(), "best", 2) {
+			got = append(got, int64(row[1].(datalog.Integer)))
+		}
+		if len(got) != 1 || got[0] != 3 {
+			t.Fatalf("best = %v, want [3]", got)
 		}
 	})
 }

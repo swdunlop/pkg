@@ -277,10 +277,10 @@ func (e *Engine) Compile(ruleset syntax.Ruleset) (datalog.Transformer, error) {
 		if fact, ok := r.ToFact(); ok {
 			facts = append(facts, fact)
 		} else {
-			if err := checkRuleSafety(r, e.builtins, e.multiBuiltins, e.externals); err != nil {
+			if err := checkBodyBuiltins(r.Body, e.builtins, e.multiBuiltins, e.externals); err != nil {
 				return nil, err
 			}
-			if err := checkBodyBuiltins(r.Body, e.builtins, e.multiBuiltins, e.externals); err != nil {
+			if err := checkRuleSafety(r, e.builtins, e.multiBuiltins, e.externals); err != nil {
 				return nil, err
 			}
 			if err := checkRuleVarLimit(r.Head, r.Body); err != nil {
@@ -298,10 +298,10 @@ func (e *Engine) Compile(ruleset syntax.Ruleset) (datalog.Transformer, error) {
 		if err := checkRuleArity(ar.Head, ar.Body); err != nil {
 			return nil, err
 		}
-		if err := checkAggRuleSafety(ar, e.builtins, e.multiBuiltins, e.externals); err != nil {
+		if err := checkBodyBuiltins(ar.Body, e.builtins, e.multiBuiltins, e.externals); err != nil {
 			return nil, err
 		}
-		if err := checkBodyBuiltins(ar.Body, e.builtins, e.multiBuiltins, e.externals); err != nil {
+		if err := checkAggRuleSafety(ar, e.builtins, e.multiBuiltins, e.externals); err != nil {
 			return nil, err
 		}
 		if err := checkRuleVarLimit(ar.Head, ar.Body); err != nil {
@@ -458,7 +458,12 @@ func checkBodySafety(body []syntax.Atom, builtins map[string]BuiltinFunc, multiB
 			// (unification against an unbound V fails). Reject instead of
 			// letting safety analysis and evaluation disagree.
 			return nil, fmt.Errorf("unsafe rule: cannot negate builtin %s; negated atoms test membership in a relation, they cannot bind variables", a.Pred)
+		case a.Negated && a.Pred == "is":
+			return nil, fmt.Errorf("unsafe rule: cannot negate 'is' expression; negated atoms test membership in a relation")
 		case a.Pred == "is":
+			if len(a.Terms) != 1 {
+				return nil, fmt.Errorf("invalid 'is' atom: expected 1 target term, got %d", len(a.Terms))
+			}
 			if a.Expr != nil {
 				if err := checkExprSafety(a.Expr, bound); err != nil {
 					return nil, err
@@ -468,6 +473,9 @@ func checkBodySafety(body []syntax.Atom, builtins map[string]BuiltinFunc, multiB
 				bound[string(v)] = true
 			}
 		case isBindBuiltin(a, builtins):
+			if len(a.Terms) < 1 {
+				return nil, fmt.Errorf("builtin %s: expected at least 1 argument, got 0", a.Pred)
+			}
 			// Input args (all except last) must be bound.
 			for _, t := range a.Terms[:len(a.Terms)-1] {
 				if v, ok := t.(datalog.Variable); ok {
@@ -528,7 +536,7 @@ func checkBodySafety(body []syntax.Atom, builtins map[string]BuiltinFunc, multiB
 		for _, t := range a.Terms {
 			if v, ok := t.(datalog.Variable); ok {
 				name := string(v)
-				if isAnonymousVar(name) {
+				if a.Negated && isAnonymousVar(name) {
 					continue
 				}
 				if !bound[name] {

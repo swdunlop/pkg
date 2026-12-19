@@ -79,7 +79,216 @@ type latVarInfo struct {
 	op      syntax.LatticeOp
 	srcPred string
 	srcCol  string
-	atomIdx int
+	atomIdx int // -1 for variables derived via is-expressions
+	colPos  int // -1 for variables derived via is-expressions
+}
+
+func flipLatticeOp(op syntax.LatticeOp) syntax.LatticeOp {
+	if op == syntax.LatticeMin {
+		return syntax.LatticeMax
+	}
+	return syntax.LatticeMin
+}
+
+func countRuleVars(r syntax.Rule) map[string]int {
+	counts := make(map[string]int)
+	addTerms := func(terms []datalog.Term) {
+		for _, t := range terms {
+			if v, ok := t.(datalog.Variable); ok {
+				counts[string(v)]++
+			}
+		}
+	}
+	var addExpr func(syntax.Expr)
+	addExpr = func(e syntax.Expr) {
+		switch ex := e.(type) {
+		case syntax.TermExpr:
+			if v, ok := ex.Term.(datalog.Variable); ok {
+				counts[string(v)]++
+			}
+		case syntax.BinExpr:
+			addExpr(ex.Left)
+			addExpr(ex.Right)
+		}
+	}
+	addTerms(r.Head.Terms)
+	for _, a := range r.Body {
+		addTerms(a.Terms)
+		if a.Expr != nil {
+			addExpr(a.Expr)
+		}
+	}
+	return counts
+}
+
+type exprSignKind uint8
+
+const (
+	signUnknown exprSignKind = iota
+	signZero
+	signNonNeg
+	signNonPos
+)
+
+func constSign(c datalog.Constant) exprSignKind {
+	switch tv := c.(type) {
+	case datalog.Integer:
+		switch {
+		case tv > 0:
+			return signNonNeg
+		case tv < 0:
+			return signNonPos
+		default:
+			return signZero
+		}
+	case datalog.Uint:
+		if tv == 0 {
+			return signZero
+		}
+		return signNonNeg
+	case datalog.Float:
+		f := float64(tv)
+		if math.IsNaN(f) {
+			return signUnknown
+		}
+		switch {
+		case f > 0:
+			return signNonNeg
+		case f < 0:
+			return signNonPos
+		default:
+			return signZero
+		}
+	default:
+		return signUnknown
+	}
+}
+
+func collectSignBounds(body []syntax.Atom, latVars map[string]latVarInfo) (nonNeg, nonPos map[string]bool) {
+	nonNeg = make(map[string]bool)
+	nonPos = make(map[string]bool)
+	record := func(v string, op string, c datalog.Constant) {
+		if _, tainted := latVars[v]; tainted {
+			return
+		}
+		cs := constSign(c)
+		if cs == signUnknown {
+			return
+		}
+		switch op {
+		case ">=", ">":
+			if cs == signZero || cs == signNonNeg {
+				nonNeg[v] = true
+			}
+		case "<=", "<":
+			if cs == signZero || cs == signNonPos {
+				nonPos[v] = true
+			}
+		case "=":
+			if cs == signZero || cs == signNonNeg {
+				nonNeg[v] = true
+			}
+			if cs == signZero || cs == signNonPos {
+				nonPos[v] = true
+			}
+		}
+	}
+	for _, a := range body {
+		if a.Negated || !isConstraint(a) || len(a.Terms) < 2 {
+			continue
+		}
+		v0, isV0 := a.Terms[0].(datalog.Variable)
+		c0, isC0 := a.Terms[0].(datalog.Constant)
+		v1, isV1 := a.Terms[1].(datalog.Variable)
+		c1, isC1 := a.Terms[1].(datalog.Constant)
+		if isV0 && isC1 {
+			record(string(v0), a.Pred, c1)
+		} else if isC0 && isV1 {
+			inv := a.Pred
+			switch a.Pred {
+			case "<":
+				inv = ">"
+			case "<=":
+				inv = ">="
+			case ">":
+				inv = "<"
+			case ">=":
+				inv = "<="
+			}
+			record(string(v1), inv, c0)
+		}
+	}
+	return nonNeg, nonPos
+}
+
+func exprSign(expr syntax.Expr, nonNeg, nonPos map[string]bool) exprSignKind {
+	switch e := expr.(type) {
+	case syntax.TermExpr:
+		switch tv := e.Term.(type) {
+		case datalog.Constant:
+			return constSign(tv)
+		case datalog.Variable:
+			name := string(tv)
+			nn := nonNeg[name]
+			np := nonPos[name]
+			if nn && np {
+				return signZero
+			}
+			if nn {
+				return signNonNeg
+			}
+			if np {
+				return signNonPos
+			}
+			return signUnknown
+		}
+	case syntax.BinExpr:
+		ls := exprSign(e.Left, nonNeg, nonPos)
+		rs := exprSign(e.Right, nonNeg, nonPos)
+		switch e.Op {
+		case "+":
+			if ls == signZero && rs == signZero {
+				return signZero
+			}
+			if (ls == signNonNeg || ls == signZero) && (rs == signNonNeg || rs == signZero) {
+				return signNonNeg
+			}
+			if (ls == signNonPos || ls == signZero) && (rs == signNonPos || rs == signZero) {
+				return signNonPos
+			}
+		case "-":
+			if ls == signZero && rs == signZero {
+				return signZero
+			}
+			if (ls == signNonNeg || ls == signZero) && (rs == signNonPos || rs == signZero) {
+				return signNonNeg
+			}
+			if (ls == signNonPos || ls == signZero) && (rs == signNonNeg || rs == signZero) {
+				return signNonPos
+			}
+		case "*":
+			if ls == signZero || rs == signZero {
+				return signZero
+			}
+			if (ls == signNonNeg && rs == signNonNeg) || (ls == signNonPos && rs == signNonPos) {
+				return signNonNeg
+			}
+			if (ls == signNonNeg && rs == signNonPos) || (ls == signNonPos && rs == signNonNeg) {
+				return signNonPos
+			}
+		case "/":
+			if ls == signZero && (rs == signNonNeg || rs == signNonPos) {
+				return signZero
+			}
+			if (ls == signNonNeg && rs == signNonNeg) || (ls == signNonPos && rs == signNonPos) {
+				return signNonNeg
+			}
+			if (ls == signNonNeg && rs == signNonPos) || (ls == signNonPos && rs == signNonNeg) {
+				return signNonPos
+			}
+		}
+	}
+	return signUnknown
 }
 
 // checkLatticeStrata enforces compile-time soundness for lattice predicates
@@ -96,7 +305,7 @@ type latVarInfo struct {
 //     - no =, !=, or string builtins (@contains/@starts_with/@ends_with/@regex_match)
 //     - for min: forbid L > X / L >= X (allow L < X / L <= X, e.g. LoginTime >= SrcTime)
 //     - for max: forbid L < X / L <= X (allow L > X / L >= X)
-//     - no joining L as an equality key in another positive atom
+//     - no joining L as an equality key in another positive atom or position
 //     - no binding L into a key column of a rule head
 func checkLatticeStrata(
 	strata []stratum,
@@ -116,6 +325,7 @@ func checkLatticeStrata(
 		for _, r := range s.rules {
 			headKey := latticeKey{pred: r.Head.Pred, arity: len(r.Head.Terms)}
 			headLat, headIsLat := lattices[headKey]
+			varCounts := countRuleVars(r)
 
 			// Collect lattice-tainted variables read from lattice predicates
 			// belonging to THIS stratum (provisional values!).
@@ -146,7 +356,10 @@ func checkLatticeStrata(
 						)
 					case datalog.Variable:
 						name := string(tv)
-						if isAnonymousVar(name) {
+						if varCounts[name] == 1 {
+							// True singleton wildcard: never referenced anywhere
+							// else in the rule (not even via explicit ?N), so the
+							// atom only checks key membership, which is monotone.
 							continue
 						}
 						if !headIsLat {
@@ -166,6 +379,7 @@ func checkLatticeStrata(
 							srcPred: a.Pred,
 							srcCol:  col.Name,
 							atomIdx: ai,
+							colPos:  pos,
 						}
 					}
 				}
@@ -175,22 +389,52 @@ func checkLatticeStrata(
 				continue
 			}
 
-			// Propagate lattice taint through is-expressions (`W is expr(V)`).
-			// Note: subtraction with V on the right (c - V) reverses direction,
-			// while standard monotone steps (V + c, V * pct, etc.) keep direction.
+			nonNegVars, nonPosVars := collectSignBounds(r.Body, latVars)
+
+			// Propagate lattice taint algebraically through is-expressions
+			// (`W is expr(V)`). Re-assigning an already-bound variable when
+			// either side is tainted acts as an equality check and is rejected.
+			isBound := make(map[string]bool)
 			for _, a := range r.Body {
 				if a.Pred != "is" || a.Expr == nil || len(a.Terms) == 0 {
 					continue
 				}
 				outVar, ok := a.Terms[0].(datalog.Variable)
 				if !ok {
+					// Constant LHS on `is` (e.g. `5 is V + 1`): equality check!
+					if info, tainted, err := exprLatticeInfo(r.Head.Pred, a.Expr, latVars, nonNegVars, nonPosVars); err != nil {
+						return err
+					} else if tainted {
+						return fmt.Errorf(
+							"non-monotone lattice use in rule %s: constant equality test against provisional lattice column %s(%s) in 'is' expression",
+							r.Head.Pred, info.srcPred, info.srcCol,
+						)
+					}
 					continue
 				}
 				outName := string(outVar)
-				if info, tainted := exprLatticeInfo(a.Expr, latVars); tainted {
-					if _, already := latVars[outName]; !already {
-						latVars[outName] = info
+				info, tainted, err := exprLatticeInfo(r.Head.Pred, a.Expr, latVars, nonNegVars, nonPosVars)
+				if err != nil {
+					return err
+				}
+				if _, alreadyTainted := latVars[outName]; alreadyTainted {
+					return fmt.Errorf(
+						"non-monotone lattice use in rule %s: provisional lattice variable %s cannot be matched by 'is' expression in the same stratum",
+						r.Head.Pred, outName,
+					)
+				}
+				if tainted {
+					if isBound[outName] {
+						return fmt.Errorf(
+							"non-monotone lattice use in rule %s: variable %s cannot be matched by 'is' expression against provisional lattice column %s(%s) in the same stratum",
+							r.Head.Pred, outName, info.srcPred, info.srcCol,
+						)
 					}
+					info.atomIdx = -1
+					info.colPos = -1
+					latVars[outName] = info
+				} else {
+					isBound[outName] = true
 				}
 			}
 
@@ -219,13 +463,14 @@ func checkLatticeStrata(
 					continue
 				}
 				// Positive or negated relational atom: a lattice variable cannot
-				// appear in any other atom (implicit equality join!).
-				for _, t := range a.Terms {
+				// appear in any other atom OR any other position of its own atom
+				// (implicit equality join, e.g. lat(V, V) or lat(K, D), K is D + 1).
+				for pos, t := range a.Terms {
 					v, ok := t.(datalog.Variable)
 					if !ok {
 						continue
 					}
-					if info, tainted := latVars[string(v)]; tainted && ai != info.atomIdx {
+					if info, tainted := latVars[string(v)]; tainted && !(ai == info.atomIdx && pos == info.colPos) {
 						return fmt.Errorf(
 							"non-monotone lattice use in rule %s: provisional lattice variable %s from %s(%s) cannot join against %s in the same stratum",
 							r.Head.Pred, string(v), info.srcPred, info.srcCol, a.Pred,
@@ -266,24 +511,117 @@ func checkLatticeStrata(
 	return nil
 }
 
-func exprLatticeInfo(expr syntax.Expr, latVars map[string]latVarInfo) (latVarInfo, bool) {
+func exprLatticeInfo(
+	headPred string,
+	expr syntax.Expr,
+	latVars map[string]latVarInfo,
+	nonNegVars, nonPosVars map[string]bool,
+) (latVarInfo, bool, error) {
 	var zero latVarInfo
 	switch e := expr.(type) {
 	case syntax.TermExpr:
 		if v, ok := e.Term.(datalog.Variable); ok {
 			if info, exists := latVars[string(v)]; exists {
-				return info, true
+				return info, true, nil
 			}
 		}
+		return zero, false, nil
 	case syntax.BinExpr:
-		if info, ok := exprLatticeInfo(e.Left, latVars); ok {
-			return info, true
+		lInfo, lTainted, err := exprLatticeInfo(headPred, e.Left, latVars, nonNegVars, nonPosVars)
+		if err != nil {
+			return zero, false, err
 		}
-		if info, ok := exprLatticeInfo(e.Right, latVars); ok {
-			return info, true
+		rInfo, rTainted, err := exprLatticeInfo(headPred, e.Right, latVars, nonNegVars, nonPosVars)
+		if err != nil {
+			return zero, false, err
+		}
+		if !lTainted && !rTainted {
+			return zero, false, nil
+		}
+		switch e.Op {
+		case "+":
+			if lTainted && rTainted {
+				if lInfo.op != rInfo.op {
+					return zero, false, fmt.Errorf(
+						"non-monotone lattice expression in rule %s: cannot combine min and max provisional lattice values in %s",
+						headPred, e.String(),
+					)
+				}
+				return lInfo, true, nil
+			}
+			if lTainted {
+				return lInfo, true, nil
+			}
+			return rInfo, true, nil
+		case "-":
+			if rTainted {
+				rInfo.op = flipLatticeOp(rInfo.op)
+			}
+			if lTainted && rTainted {
+				if lInfo.op != rInfo.op {
+					return zero, false, fmt.Errorf(
+						"non-monotone lattice expression in rule %s: cannot combine opposing provisional lattice directions in %s",
+						headPred, e.String(),
+					)
+				}
+				return lInfo, true, nil
+			}
+			if lTainted {
+				return lInfo, true, nil
+			}
+			return rInfo, true, nil
+		case "*":
+			if lTainted && rTainted {
+				return zero, false, fmt.Errorf(
+					"non-monotone lattice expression in rule %s: cannot multiply two provisional lattice values in %s",
+					headPred, e.String(),
+				)
+			}
+			tInfo := lInfo
+			other := e.Right
+			if rTainted {
+				tInfo = rInfo
+				other = e.Left
+			}
+			switch exprSign(other, nonNegVars, nonPosVars) {
+			case signZero, signNonNeg:
+				return tInfo, true, nil
+			case signNonPos:
+				tInfo.op = flipLatticeOp(tInfo.op)
+				return tInfo, true, nil
+			default:
+				return zero, false, fmt.Errorf(
+					"non-monotone lattice expression in rule %s: multiplication by %s with unknown sign in %s; constrain %s >= 0 (or <= 0) or use a constant factor",
+					headPred, other.String(), e.String(), other.String(),
+				)
+			}
+		case "/":
+			if rTainted {
+				return zero, false, fmt.Errorf(
+					"non-monotone lattice expression in rule %s: provisional lattice value cannot appear in divisor of %s",
+					headPred, e.String(),
+				)
+			}
+			switch exprSign(e.Right, nonNegVars, nonPosVars) {
+			case signNonNeg:
+				return lInfo, true, nil
+			case signNonPos:
+				lInfo.op = flipLatticeOp(lInfo.op)
+				return lInfo, true, nil
+			default:
+				return zero, false, fmt.Errorf(
+					"non-monotone lattice expression in rule %s: division by %s with unknown sign in %s; constrain %s > 0 (or < 0) or use a constant divisor",
+					headPred, e.Right.String(), e.String(), e.Right.String(),
+				)
+			}
+		default:
+			return zero, false, fmt.Errorf(
+				"non-monotone lattice expression in rule %s: operator %q is not monotone on provisional lattice values in %s",
+				headPred, e.Op, e.String(),
+			)
 		}
 	}
-	return zero, false
+	return zero, false, nil
 }
 
 func checkConstraintMonotonicity(headPred string, a syntax.Atom, latVars map[string]latVarInfo) error {

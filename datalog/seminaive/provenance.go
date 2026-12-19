@@ -266,12 +266,14 @@ func (r *recorder) record(fk uint64, w witness) {
 	r.witnesses[fk] = w
 }
 
-// replace records w as the witness for newFK and removes any superseded oldFK
-// witness (used when a scalar lattice predicate strictly improves a key).
-func (r *recorder) replace(oldFK, newFK uint64, w witness) {
-	if oldFK != 0 && oldFK != newFK {
-		delete(r.witnesses, oldFK)
-	}
+// replace records w as the witness for newFK when a scalar lattice predicate
+// strictly improves a key. Earlier superseded witnesses for oldFK are retained
+// in r.witnesses so that if any surviving fact derived during an earlier
+// iteration cites oldFK in its body witness, ExplainTree still expands oldFK's
+// true derivation rather than misreporting it as a base fact. Top-level
+// Explain/ExplainTree calls on oldFK itself still return ok=false because
+// resolveKey checks p.present (which holds only the surviving final facts).
+func (r *recorder) replace(_, newFK uint64, w witness) {
 	r.witnesses[newFK] = w
 }
 

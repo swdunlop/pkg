@@ -544,8 +544,14 @@ func (t *transformer) loadFromGeneric(ctx context.Context, input datalog.Databas
 	}
 	for pred, arities := range predArities {
 		for arity := range arities {
+			if err := ctx.Err(); err != nil {
+				return nil, interned.InternedFactSet{}, nil, err
+			}
 			for row, err := range input.Facts(ctx, pred, arity) {
 				if err != nil {
+					return nil, interned.InternedFactSet{}, nil, err
+				}
+				if err := ctx.Err(); err != nil {
 					return nil, interned.InternedFactSet{}, nil, err
 				}
 				if err := internFact(datalog.Fact{Name: pred, Terms: row}); err != nil {
@@ -567,6 +573,9 @@ func (t *transformer) loadFromGeneric(ctx context.Context, input datalog.Databas
 		}
 		for row, err := range input.Facts(ctx, a.Pred, arity) {
 			if err != nil {
+				return err
+			}
+			if err := ctx.Err(); err != nil {
 				return err
 			}
 			if err := internFact(datalog.Fact{Name: a.Pred, Terms: row}); err != nil {
@@ -596,6 +605,9 @@ func (t *transformer) loadFromGeneric(ctx context.Context, input datalog.Databas
 
 	// Intern ground facts from the ruleset.
 	for _, f := range t.facts {
+		if err := ctx.Err(); err != nil {
+			return nil, interned.InternedFactSet{}, nil, err
+		}
 		if err := internFact(f); err != nil {
 			return nil, interned.InternedFactSet{}, nil, err
 		}

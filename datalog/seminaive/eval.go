@@ -1200,6 +1200,27 @@ func (ev *evaluator) evalRules(ctx context.Context, rules []syntax.Rule, ruleIdx
 		compiled = append(compiled, cr)
 	}
 
+	// A stratum is recursive only if some body join atom references a head
+	// (pred, arity) produced by a rule in this stratum. Non-recursive strata
+	// converge completely on iteration 0 and need not run a second confirmation
+	// pass (allowing WithMaxIterations(1) on non-recursive programs).
+	stratumHeadPA := make(map[interned.PredArityI]bool, len(compiled))
+	for _, cr := range compiled {
+		stratumHeadPA[interned.PredArityI{Pred: cr.head.Pred, Arity: cr.head.Arity}] = true
+	}
+	recursive := false
+	for _, cr := range compiled {
+		for _, ja := range cr.joinAtoms {
+			if stratumHeadPA[interned.PredArityI{Pred: ja.Pred, Arity: ja.Arity}] {
+				recursive = true
+				break
+			}
+		}
+		if recursive {
+			break
+		}
+	}
+
 	for iterations = range maxIter {
 		if err := ctx.Err(); err != nil {
 			return factCount, iterations, err
@@ -1277,6 +1298,15 @@ func (ev *evaluator) evalRules(ctx context.Context, rules []syntax.Rule, ruleIdx
 						&sub, 0, emit)
 				}
 			}
+		}
+
+		if !recursive {
+			if err := ctx.Err(); err != nil {
+				return factCount, 1, err
+			}
+			existing.Merge(emitted)
+			latStore.flushToExistingAndDelta(existing, delta)
+			return factCount, 1, nil
 		}
 
 		if len(emitted.Index) == 0 && !latStore.hasDirty() {
