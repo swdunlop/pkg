@@ -123,7 +123,7 @@ func toolBrowserLink(name, args string) html.Content {
 	case "put_source", "delete_source", "put_matcher", "delete_matcher",
 		"put_declaration", "delete_declaration":
 		return linkRow("schema", []html.Content{view.SchemaLink("view schema")})
-	case "sample_facts", "describe", "predicate_deps":
+	case "sample_facts", "predicate_deps":
 		var in struct {
 			Predicate string `json:"predicate"`
 			Arity     int    `json:"arity"`
@@ -134,6 +134,10 @@ func toolBrowserLink(name, args string) html.Content {
 		return linkRow("predicate", []html.Content{
 			view.FactsLink(in.Predicate, in.Arity, ruleGroupLabel(in.Predicate, in.Arity)),
 		})
+	case "describe":
+		// describeInput has no arity field (it describes every arity of a
+		// predicate), so do not link to a bogus pred/0 Facts tab entry.
+		return html.Group{}
 	case "sample_input":
 		var in struct {
 			File string `json:"file"`

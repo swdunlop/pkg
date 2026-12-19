@@ -52,17 +52,14 @@ func (wb *workbench) handleFacts(w http.ResponseWriter, r *http.Request) {
 
 	wb.h.mu.Lock()
 	db, dbErr := wb.h.sess.evaluatedDB()
-	closer := wb.h.sess.dataCloser
-	if closer != nil {
-		closer.acquire()
-	}
+	release := wb.h.sess.dataCloser.acquire()
 	derived := isDerivedPredicate(wb.h.sess, name, arity)
 	provOK := wb.h.sess.provenanceEnabled
 	prov := wb.h.sess.derivedProv
 	decl, use := declarationForHeader(wb.h.sess, name, arity)
 	wb.h.mu.Unlock()
-	if closer != nil {
-		defer closer.release()
+	if release != nil {
+		defer release()
 	}
 	if dbErr != nil {
 		_ = stream.Emit(datastar.Elements(view.FactsTable(name, arity, nil, nil, offset, 0, false, "")))

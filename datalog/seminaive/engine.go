@@ -239,9 +239,18 @@ func (e *Engine) Compile(ruleset syntax.Ruleset) (datalog.Transformer, error) {
 	}
 
 	for name, ep := range e.externals {
+		if ep.fn == nil {
+			return nil, fmt.Errorf("external predicate %s: nil function", name)
+		}
 		if ep.arity < 1 || ep.arity > interned.MaxFactArity {
 			return nil, fmt.Errorf("external predicate %s: arity %d out of range [1, %d]",
 				name, ep.arity, interned.MaxFactArity)
+		}
+	}
+
+	for name, fn := range e.builtins {
+		if fn == nil {
+			return nil, fmt.Errorf("builtin %s: nil function", name)
 		}
 	}
 
@@ -254,6 +263,9 @@ func (e *Engine) Compile(ruleset syntax.Ruleset) (datalog.Transformer, error) {
 	// bound exceed len(a.Terms)) and panics with a slice-bounds-out-of-range
 	// instead of failing cleanly.
 	for name, mb := range e.multiBuiltins {
+		if mb.fn == nil {
+			return nil, fmt.Errorf("multi-builtin %s: nil function", name)
+		}
 		if mb.outputs < 0 || mb.outputs > interned.MaxFactArity {
 			return nil, fmt.Errorf("multi-builtin %s: outputs %d out of range [0, %d]",
 				name, mb.outputs, interned.MaxFactArity)

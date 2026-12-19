@@ -98,8 +98,8 @@
 //
 // String literals are double-quoted with standard escape sequences (\n, \t, \\, \").
 // Integer literals include negative numbers (-42). Float literals support
-// scientific notation (1.5e3). The parser normalizes floats that represent
-// exact integers to integer type.
+// scientific notation (1.5e3) and parse as [datalog.Float] (the semi-naive
+// engine normalizes whole-number floats during evaluation).
 //
 // The bare identifiers 'true', 'false', and 'null' are reserved constant
 // literals ([datalog.Bool], [datalog.Null]), not variable names, in every

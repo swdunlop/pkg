@@ -1,5 +1,5 @@
-// Package s3sim wraps a local *os.File (or any RangeSource) to model Amazon S3
-// byte-range GET physics in deterministic unit tests and benchmarks.
+// Package s3sim wraps a local *os.File (or any [io.ReaderAt]) to model Amazon S3
+// byte-range GET physics in deterministic unit tests, benchmarks, and demos.
 package s3sim
 
 import (
@@ -52,8 +52,12 @@ type Stats struct {
 	SimulatedDuration time.Duration // sum over waves of TTFB + max-chunk transfer time
 }
 
-// ReaderAt wraps a backing RangeSource (typically *os.File) and implements
-// rangereader.RangeSource and rangereader.BatchReader while tracking S3 metrics.
+// ReaderAt wraps a backing [io.ReaderAt] (typically *os.File) and implements
+// [rangereader.Source] and [rangereader.BatchReader] while tracking S3 metrics.
+//
+// Lifecycle: ReaderAt retains src for its lifetime, invokes src.ReadAt
+// concurrently from [ReaderAt.ReadRanges], and takes closing ownership of src
+// when [ReaderAt.Close] is called (if src implements [io.Closer]).
 type ReaderAt struct {
 	src  io.ReaderAt
 	size int64
@@ -69,8 +73,12 @@ var (
 	_ rangereader.BatchReader = (*ReaderAt)(nil)
 )
 
-// NewFile wraps an *os.File with S3 physics accounting.
+// NewFile wraps an *os.File with S3 physics accounting. The returned ReaderAt
+// retains f and closes it when [ReaderAt.Close] is called.
 func NewFile(f *os.File, cfg Config) (*ReaderAt, error) {
+	if f == nil {
+		return nil, fmt.Errorf("s3sim: nil file")
+	}
 	info, err := f.Stat()
 	if err != nil {
 		return nil, fmt.Errorf("s3sim: stat file: %w", err)
@@ -78,8 +86,13 @@ func NewFile(f *os.File, cfg Config) (*ReaderAt, error) {
 	return New(f, info.Size(), cfg), nil
 }
 
-// New wraps any io.ReaderAt with known byte size.
+// New wraps any [io.ReaderAt] with known byte size. ReaderAt retains src,
+// invokes src.ReadAt concurrently from [ReaderAt.ReadRanges], and closes src
+// on [ReaderAt.Close] if src implements [io.Closer].
 func New(src io.ReaderAt, size int64, cfg Config) *ReaderAt {
+	if size < 0 {
+		size = 0
+	}
 	return &ReaderAt{
 		src:  src,
 		size: size,
@@ -115,6 +128,9 @@ func (r *ReaderAt) ResetStats() {
 
 // ReadAt implements io.ReaderAt as a single 1-GET, 1-wave S3 request.
 func (r *ReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	if r.src == nil {
+		return 0, fmt.Errorf("s3sim: nil underlying ReaderAt")
+	}
 	if off < 0 {
 		return 0, fmt.Errorf("s3sim: negative offset %d", off)
 	}
@@ -140,6 +156,14 @@ func (r *ReaderAt) ReadRanges(ctx context.Context, ranges []rangereader.ByteRang
 	if len(ranges) == 0 {
 		return nil, nil
 	}
+	if r.src == nil {
+		return nil, fmt.Errorf("s3sim: nil underlying ReaderAt")
+	}
+	for i, br := range ranges {
+		if br.Offset < 0 || br.Length < 0 {
+			return nil, fmt.Errorf("s3sim: invalid byte range [%d, +%d) at index %d", br.Offset, br.Length, i)
+		}
+	}
 
 	out := make([][]byte, len(ranges))
 	var actuals []rangereader.ByteRange
@@ -157,6 +181,9 @@ func (r *ReaderAt) ReadRanges(ctx context.Context, ranges []rangereader.ByteRang
 		batchActuals := make([]rangereader.ByteRange, len(batch))
 
 		for i, br := range batch {
+			if br.Length == 0 {
+				continue
+			}
 			wg.Add(1)
 			go func(bi, gi int, rng rangereader.ByteRange) {
 				defer wg.Done()
@@ -222,7 +249,8 @@ func (r *ReaderAt) recordWave(ranges []rangereader.ByteRange) time.Duration {
 	}
 
 	r.stats.Waves++
-	transferNs := (maxLen * int64(time.Second)) / r.cfg.BytesPerSecond
+	bps := r.cfg.BytesPerSecond
+	transferNs := (maxLen/bps)*int64(time.Second) + ((maxLen%bps)*int64(time.Second))/bps
 	waveDur := r.cfg.TTFB + time.Duration(transferNs)
 	r.stats.SimulatedDuration += waveDur
 	return waveDur

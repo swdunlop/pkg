@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -87,6 +88,10 @@ var (
 
 // Open heads bucket/key to learn its size (and optional ETag for consistent
 // reads) and returns an Object ready for rangereader.Cache / parquetedb.
+//
+// Lifecycle: the returned Object retains client and invokes client.GetObject
+// concurrently across range reads. client must remain valid for the lifetime
+// of the Object (and any parquetedb.Database that opened it).
 func Open(ctx context.Context, client Client, bucket, key string, opts Options) (*Object, error) {
 	head, err := client.HeadObject(ctx, &s3.HeadObjectInput{
 		Bucket: aws.String(bucket),
@@ -108,7 +113,8 @@ func Open(ctx context.Context, client Client, bucket, key string, opts Options) 
 
 // NewWithSize constructs an Object when the size (and optional ETag) are
 // already known (for example, from ListObjectsV2 or a Manifest), avoiding an
-// extra HeadObject round trip.
+// extra HeadObject round trip. The returned Object retains client and calls
+// client.GetObject concurrently.
 func NewWithSize(client Client, bucket, key string, size int64, etag string, opts Options) *Object {
 	return &Object{
 		client: client,
@@ -134,11 +140,15 @@ type Opener struct {
 }
 
 // NewOpener creates a reusable S3 Opener for bucket with opts.
+// Opener retains client and invokes it concurrently across Open and GetObject
+// calls; opts.Meta is cloned so caller mutations after NewOpener are safe.
 func NewOpener(client Client, bucket string, opts Options) *Opener {
+	opts = opts.withDefaults()
+	opts.Meta = maps.Clone(opts.Meta)
 	return &Opener{
 		client: client,
 		bucket: bucket,
-		opts:   opts.withDefaults(),
+		opts:   opts,
 	}
 }
 
@@ -201,7 +211,10 @@ func (o *Object) Stats() Stats {
 	}
 }
 
-// ReadAt implements io.ReaderAt via a single byte-range GetObject call.
+// ReadAt implements io.ReaderAt via a single byte-range GetObject call using
+// context.Background(). Because io.ReaderAt carries no context, ReadAt cannot
+// be canceled; prefer [Object.ReadRanges] or [rangereader.Cache.ReadAtContext]
+// for cancellable reads.
 func (o *Object) ReadAt(p []byte, off int64) (int, error) {
 	if off < 0 {
 		return 0, fmt.Errorf("s3source: negative offset %d", off)
@@ -243,6 +256,11 @@ func (o *Object) ReadRanges(ctx context.Context, ranges []rangereader.ByteRange)
 	defer cancel()
 
 	out := make([][]byte, len(ranges))
+	for i, br := range ranges {
+		if br.Offset < 0 || br.Length < 0 {
+			return nil, fmt.Errorf("s3source: invalid byte range [%d, +%d) at index %d", br.Offset, br.Length, i)
+		}
+	}
 	sem := make(chan struct{}, o.opts.MaxConcurrency)
 	var wg sync.WaitGroup
 	var errMu sync.Mutex
@@ -281,12 +299,12 @@ func (o *Object) ReadRanges(ctx context.Context, ranges []rangereader.ByteRange)
 	}
 wait:
 	wg.Wait()
+	if firstErr != nil {
+		return nil, firstErr
+	}
 	o.waves.Add(1)
 	if o.parent != nil {
 		o.parent.waves.Add(1)
-	}
-	if firstErr != nil {
-		return nil, firstErr
 	}
 	return out, nil
 }
@@ -304,7 +322,10 @@ func isPreconditionFailed(err error) bool {
 }
 
 func (o *Object) getRange(ctx context.Context, r rangereader.ByteRange) ([]byte, error) {
-	if r.Length <= 0 {
+	if r.Offset < 0 || r.Length < 0 {
+		return nil, fmt.Errorf("s3source: invalid byte range [%d, +%d)", r.Offset, r.Length)
+	}
+	if r.Length == 0 {
 		return nil, nil
 	}
 	rangeHdr := fmt.Sprintf("bytes=%d-%d", r.Offset, r.Offset+r.Length-1)

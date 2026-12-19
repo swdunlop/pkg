@@ -241,7 +241,27 @@ func (wb *workbench) renderRulesPanel() html.Content {
 			HasLattice: len(g.Lattices) > 0,
 		})
 	}
-	return view.RulesPanel(items)
+	panel := view.RulesPanel(items)
+	// Also show read-only layered rules (positional base rule files and
+	// non-<head>_<arity>.dl Extra files inside --rules) when present so the
+	// Workbench Rules tab never hides active rules.
+	var roParts []html.Content
+	if wb.h.sess.baseRulesText != "" {
+		roParts = append(roParts,
+			tag.New("h4.rule-section-heading", html.Text("Base rules (read-only)")),
+			tag.New("pre.doc", view.HighlightDatalog(wb.h.sess.baseRulesText)),
+		)
+	}
+	for _, ex := range wb.h.rules.Extras {
+		roParts = append(roParts,
+			tag.New("h4.rule-section-heading", html.Text(ex.File+" (read-only)")),
+			tag.New("pre.doc", view.HighlightDatalog(ex.Text)),
+		)
+	}
+	if len(roParts) == 0 {
+		return panel
+	}
+	return tag.New("div#rules-panel-wrap", panel, tag.New("div.rules-readonly", roParts...))
 }
 
 // predArity keys predicateFactCounts.
@@ -367,12 +387,12 @@ func (wb *workbench) ruleGroupUses(g *ruleStoreGroup) []view.RuleDepLink {
 	}
 	for _, rule := range g.Rules {
 		for _, atom := range rule.Body {
-			add(atom.Pred, len(atom.Terms), atom.Expr != nil)
+			add(atom.Pred, wb.h.sess.atomArity(atom), atom.Expr != nil)
 		}
 	}
 	for _, ar := range g.AggRules {
 		for _, atom := range ar.Body {
-			add(atom.Pred, len(atom.Terms), atom.Expr != nil)
+			add(atom.Pred, wb.h.sess.atomArity(atom), atom.Expr != nil)
 		}
 	}
 	return out

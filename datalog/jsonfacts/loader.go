@@ -169,7 +169,9 @@ type compiledMapping struct {
 // or scans a source file (the workbench's Data Browser, sample_input, the
 // loader itself) must open through it, or a .gz source renders as raw
 // compressed bytes on that surface. Errors are returned unwrapped; callers
-// add their own "opening <file>" context.
+// add their own "opening <file>" context. The caller owns the returned
+// [io.ReadCloser] and must Close it when done (for .gz files, Close closes
+// both the gzip reader and the underlying fs.File).
 func OpenSource(fsys fs.FS, name string) (io.ReadCloser, error) {
 	f, err := fsys.Open(name)
 	if err != nil {

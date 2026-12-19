@@ -572,6 +572,10 @@ func pruneRowGroupTier2(
 			if bf != nil {
 				anyHit := false
 				for _, bv := range f.boundVals {
+					if err := ctx.Err(); err != nil {
+						closeOpened()
+						return nil, nil, err
+					}
 					if isNaNConstant(bv) {
 						anyHit = true
 						break

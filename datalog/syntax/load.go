@@ -14,8 +14,13 @@ const maxIncludeDepth = 32
 // LoadFile reads and parses a Datalog file from the local filesystem,
 // recursively resolving any `.include "relative/path.dl".` directives relative
 // to the directory of the including file. Diamond includes are deduplicated
-// (each canonical path is loaded once in depth-first order); cyclic includes
-// return an error.
+// (each canonical symlink-resolved path is loaded once in depth-first order);
+// cyclic includes return an error.
+//
+// LoadFile reads from the host filesystem without directory confinement and is
+// intended for trusted local rulesets. To confine `.include` resolution to a
+// directory tree, open the directory with [os.OpenRoot] and call [LoadFS] on
+// root.FS().
 func LoadFile(filePath string) (Ruleset, error) {
 	abs, err := filepath.Abs(filePath)
 	if err != nil {
@@ -29,10 +34,14 @@ func LoadFile(filePath string) (Ruleset, error) {
 	var load func(cur string, depth int) error
 	load = func(cur string, depth int) error {
 		clean := filepath.Clean(cur)
-		if active[clean] {
+		canon := clean
+		if resolved, rerr := filepath.EvalSymlinks(clean); rerr == nil {
+			canon = resolved
+		}
+		if active[canon] {
 			return fmt.Errorf("include cycle detected: %s -> %s", strings.Join(stack, " -> "), clean)
 		}
-		if visited[clean] {
+		if visited[canon] {
 			return nil
 		}
 		if depth > maxIncludeDepth {
@@ -49,12 +58,12 @@ func LoadFile(filePath string) (Ruleset, error) {
 		}
 		tagRulesetSource(&rs, clean)
 
-		active[clean] = true
+		active[canon] = true
 		stack = append(stack, clean)
 		defer func() {
-			delete(active, clean)
+			delete(active, canon)
 			stack = stack[:len(stack)-1]
-			visited[clean] = true
+			visited[canon] = true
 		}()
 
 		dir := filepath.Dir(clean)
@@ -163,6 +172,9 @@ func tagRulesetSource(rs *Ruleset, source string) {
 	}
 	for i := range rs.Lattices {
 		rs.Lattices[i].Source = source
+	}
+	for i, w := range rs.Warnings {
+		rs.Warnings[i] = source + ": " + w
 	}
 }
 

@@ -27,7 +27,10 @@
 // The [Database.Query] method matches facts using a pattern of constants and variables.
 // Constants must match exactly; variables act as wildcards:
 //
-//	for row := range db.Query("parent", datalog.String("tom"), datalog.Variable("Child")) {
+//	for row, err := range db.Query(ctx, "parent", datalog.String("tom"), datalog.Variable("Child")) {
+//	    if err != nil {
+//	        return err
+//	    }
 //	    fmt.Println(row[1]) // prints each child of tom
 //	}
 //

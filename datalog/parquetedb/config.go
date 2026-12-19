@@ -1,6 +1,3 @@
-// Package parquetedb implements a lazy, S3-first Parquet extensional database
-// (EDB) for swdunlop.dev/pkg/datalog with 4-tier pruning (partition, row-group
-// stats, page index / dictionary / Bloom filter, and column projection).
 package parquetedb
 
 import (

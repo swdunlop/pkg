@@ -95,6 +95,7 @@ type acpDriver struct {
 	toolState map[acp.ToolCallId]toolCallState
 
 	nextReqID uint64
+	sessionMu sync.Mutex // serializes ensureSession RPC without holding mu across I/O
 }
 
 // toolCallState is one tool call's accumulated title/rawInput, built up
@@ -130,9 +131,11 @@ func newACPDriver(cfg agentConfig) (*acpDriver, error) {
 	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
+		_ = stdin.Close()
 		return nil, fmt.Errorf("agent stdout pipe: %w", err)
 	}
 	if err := cmd.Start(); err != nil {
+		_ = stdin.Close()
 		return nil, fmt.Errorf("starting agent %q: %w", cfg.AgentCommand, err)
 	}
 
@@ -210,27 +213,38 @@ func (d *acpDriver) DropConversation(convID string) {
 
 // ensureSession creates an ACP session for the active conversation on first
 // use, keeping separate conversations isolated in d.sessions.
+// Serializes session creation via d.sessionMu rather than holding d.mu across
+// the blocking NewSession RPC so SDK callbacks (SessionUpdate,
+// RequestPermission) on the connection read loop can acquire d.mu without
+// deadlocking.
 func (d *acpDriver) ensureSession(ctx context.Context) error {
+	d.sessionMu.Lock()
+	defer d.sessionMu.Unlock()
+
 	d.mu.Lock()
-	defer d.mu.Unlock()
 	if d.sessions == nil {
 		d.sessions = map[string]acp.SessionId{}
 	}
-	if sid, ok := d.sessions[d.convID]; ok {
+	convID := d.convID
+	if sid, ok := d.sessions[convID]; ok {
 		d.sessionID = sid
 		d.haveSess = true
+		d.mu.Unlock()
 		return nil
 	}
-	if d.haveSess && d.convID == "" {
+	if d.haveSess && convID == "" {
+		d.mu.Unlock()
 		return nil
 	}
+	mcpServer, err := d.mcpServerConfig()
+	d.mu.Unlock()
+	if err != nil {
+		return err
+	}
+
 	cwd, err := os.Getwd()
 	if err != nil {
 		return fmt.Errorf("resolving cwd for agent session: %w", err)
-	}
-	mcpServer, err := d.mcpServerConfig()
-	if err != nil {
-		return err
 	}
 	resp, err := d.conn.NewSession(ctx, acp.NewSessionRequest{
 		Cwd:        cwd,
@@ -239,9 +253,12 @@ func (d *acpDriver) ensureSession(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("agent session/new: %w", err)
 	}
+
+	d.mu.Lock()
 	d.sessionID = resp.SessionId
-	d.sessions[d.convID] = resp.SessionId
+	d.sessions[convID] = resp.SessionId
 	d.haveSess = true
+	d.mu.Unlock()
 	return nil
 }
 
@@ -529,6 +546,7 @@ func (d *acpDriver) Answer(requestID, optionID string) error {
 func (d *acpDriver) NeedsModePreamble() bool { return true }
 
 func (d *acpDriver) Close() error {
+	d.cancelPending()
 	if d.cmd.Process == nil {
 		return nil
 	}

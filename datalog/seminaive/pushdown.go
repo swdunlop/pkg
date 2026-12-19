@@ -1029,7 +1029,29 @@ func (l *layeredDatabase) QueryPushdown(ctx context.Context, q datalog.PushdownQ
 				return
 			}
 			if matchPushdownRow(row, q) {
-				if !emit(row) {
+				out := row
+				if len(q.Projected) == q.Arity {
+					needMask := false
+					for i, keep := range q.Projected {
+						if !keep && i < len(row) {
+							if _, isNull := row[i].(datalog.Null); !isNull {
+								needMask = true
+								break
+							}
+						}
+					}
+					if needMask {
+						masked := make([]datalog.Constant, len(row))
+						copy(masked, row)
+						for i, keep := range q.Projected {
+							if !keep && i < len(masked) {
+								masked[i] = datalog.Null{}
+							}
+						}
+						out = masked
+					}
+				}
+				if !emit(out) {
 					return
 				}
 			}
@@ -1103,6 +1125,23 @@ func (l *layeredDatabase) EstimateRows(pred string, arity int) (int64, bool) {
 			return est.EstimateRows(pred, arity)
 		}
 		return 0, false
+	}
+	if l.mixedPreds[pa] {
+		est, ok := l.edb.(datalog.RowEstimator)
+		if !ok {
+			return 0, false
+		}
+		edbN, ok := est.EstimateRows(pred, arity)
+		if !ok {
+			return 0, false
+		}
+		var memN int64
+		if cd, ok := l.mem.(datalog.CountedDatabase); ok {
+			if n := cd.FactCount(pred, arity); n >= 0 {
+				memN = int64(n)
+			}
+		}
+		return edbN + memN, true
 	}
 	if cd, ok := l.mem.(datalog.CountedDatabase); ok {
 		if n := cd.FactCount(pred, arity); n >= 0 {

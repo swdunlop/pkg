@@ -315,8 +315,15 @@ func (t *transformer) Transform(ctx context.Context, input datalog.Database) (da
 
 			var ss StratumStats
 			if stats != nil {
-				preds := make([]string, 0, len(s.predicates))
-				for p := range s.predicates {
+				predSet := make(map[string]struct{}, len(s.rules)+len(s.aggRules))
+				for _, r := range s.rules {
+					predSet[r.Head.Pred] = struct{}{}
+				}
+				for _, ar := range s.aggRules {
+					predSet[ar.Head.Pred] = struct{}{}
+				}
+				preds := make([]string, 0, len(predSet))
+				for p := range predSet {
 					preds = append(preds, p)
 				}
 				sort.Strings(preds)
@@ -471,14 +478,17 @@ func (t *transformer) loadInput(ctx context.Context, input datalog.Database) (*i
 	}
 	// Fast path: reuse internals from a memory database.
 	if srcDict, srcFacts, _, ok := interned.Memory.Unwrap(input); ok {
-		return t.loadFromInterned(srcDict, srcFacts, input)
+		return t.loadFromInterned(ctx, srcDict, srcFacts, input)
 	}
 	return t.loadFromGeneric(ctx, input)
 }
 
 // loadFromInterned clones the dict and facts from an interned database, then adds
 // ruleset facts and constants. Avoids re-interning existing facts entirely.
-func (t *transformer) loadFromInterned(srcDict *interned.Dict, srcFacts interned.InternedFactSet, input datalog.Database) (*interned.Dict, interned.InternedFactSet, []datalog.Declaration, error) {
+func (t *transformer) loadFromInterned(ctx context.Context, srcDict *interned.Dict, srcFacts interned.InternedFactSet, input datalog.Database) (*interned.Dict, interned.InternedFactSet, []datalog.Declaration, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, interned.InternedFactSet{}, nil, err
+	}
 	dict := srcDict.Clone()
 	existing := srcFacts.Clone()
 
@@ -489,7 +499,12 @@ func (t *transformer) loadFromInterned(srcDict *interned.Dict, srcFacts interned
 	}
 
 	// Intern ground facts from the ruleset.
-	for _, f := range t.facts {
+	for i, f := range t.facts {
+		if i&1023 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, interned.InternedFactSet{}, nil, err
+			}
+		}
 		ifact, err := dict.InternFact(f)
 		if err != nil {
 			return nil, interned.InternedFactSet{}, nil, fmt.Errorf("intern fact: %w", err)

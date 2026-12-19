@@ -95,7 +95,10 @@
 //
 //  4. Query results:
 //
-//     for row := range output.Query("verdict", datalog.Variable("File"), datalog.Variable("Risk")) {
+//     for row, err := range output.Query(ctx, "verdict", datalog.Variable("File"), datalog.Variable("Risk")) {
+//         if err != nil {
+//             return err
+//         }
 //         fmt.Println(row[0], row[1])
 //     }
 //
@@ -105,4 +108,5 @@
 //   - [swdunlop.dev/pkg/datalog/memory] -- dictionary-encoded in-memory database
 //   - [swdunlop.dev/pkg/datalog/seminaive] -- semi-naive evaluation engine
 //   - [swdunlop.dev/pkg/datalog/jsonfacts] -- JSONL schema loading and encoding
+//   - [swdunlop.dev/pkg/datalog/parquetedb] -- lazy Parquet-backed PushdownDatabase
 package datalog

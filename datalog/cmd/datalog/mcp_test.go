@@ -1471,7 +1471,7 @@ func TestConcurrentHandlerCalls(t *testing.T) {
 			_, err := h.listPredicates(listPredicatesInput{})
 			return err
 		})
-		go call(func() error {
+		go callUnlocked(func() error {
 			_, err := h.sampleFacts(sampleFactsInput{Predicate: "event", Arity: 3})
 			return err
 		})

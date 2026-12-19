@@ -65,18 +65,24 @@ func (g *consentGate) Request(ctx context.Context, action, oldText, newText stri
 	ch := make(chan bool, 1)
 	g.pending[requestID] = ch
 	g.mu.Unlock()
+	cancelled := false
 	defer func() {
 		g.mu.Lock()
 		delete(g.pending, requestID)
 		g.mu.Unlock()
 		// Drop the workbench's pending entry too: handleAnswer already
-		// deletes it on the click path, but a request resolved another way
-		// (turn context cancelled, a driver Answer that bypassed the HTTP
-		// handler) must not leave a stale requestID for the turn-end sweep
-		// to misreport as "cancelled before the agent received an answer."
+		// deletes it on the click path. When exiting via ctx cancellation,
+		// morph the card directly if it is still pending so Approve/Deny
+		// buttons are never left stranded in the transcript.
 		g.wb.permMu.Lock()
+		pending, stillPending := g.wb.pendingPerm[requestID]
 		delete(g.wb.pendingPerm, requestID)
 		g.wb.permMu.Unlock()
+		if cancelled && stillPending {
+			ev := pending.event
+			g.wb.consoleUpdate(pending.entryID, "permission",
+				permissionResolvedEntryWithDiff(&ev, "cancelled: turn ended before the agent received an answer", pending.diff, pending.link))
+		}
 		g.wb.publishApprovalState()
 	}()
 
@@ -108,8 +114,7 @@ func (g *consentGate) Request(ctx context.Context, action, oldText, newText stri
 		}
 		return nil
 	case <-ctx.Done():
-		// runAgentTurn's turn-end cleanup (or handleAnswer racing it) owns
-		// the entry morph; this side just stops waiting.
+		cancelled = true
 		return ctx.Err()
 	}
 }

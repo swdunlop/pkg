@@ -88,10 +88,12 @@ const reloadJobKey = "reload"
 // rename dance and reports the new file under the same name.
 func (wb *workbench) startWatcher() (func(), error) {
 	schemaFile := wb.h.configPath
+	wb.h.mu.Lock()
 	rulesDir := ""
 	if wb.h.rules != nil {
 		rulesDir = wb.h.rules.Dir
 	}
+	wb.h.mu.Unlock()
 	if schemaFile == "" && rulesDir == "" {
 		return func() {}, nil
 	}
@@ -192,13 +194,18 @@ func (wb *workbench) reloadFromDisk(reloadSchema, reloadRules bool) {
 	var errs []string
 	swapped := false
 
-	if reloadRules && wb.h.rules != nil {
-		changed, err := wb.reloadRules()
-		if err != nil {
-			errs = append(errs, err.Error())
-		} else if len(changed) > 0 {
-			status.Changed = append(status.Changed, changed...)
-			swapped = true
+	if reloadRules {
+		wb.h.mu.Lock()
+		hasRules := wb.h.rules != nil
+		wb.h.mu.Unlock()
+		if hasRules {
+			changed, err := wb.reloadRules()
+			if err != nil {
+				errs = append(errs, err.Error())
+			} else if len(changed) > 0 {
+				status.Changed = append(status.Changed, changed...)
+				swapped = true
+			}
 		}
 	}
 
@@ -344,9 +351,10 @@ func (wb *workbench) reloadSchema() (changed []string, swapped bool, err error) 
 
 	oldCfg := wb.h.sess.authoringCfg
 	oldRevs := wb.h.schemaRev
-	if _, err := wb.h.applySchemaLocked(text, authoring, runtime, db); err != nil {
-		return nil, false, fmt.Errorf("applying %s: %w", path, err)
-	}
+	// Commit directly via commitSchemaLocked (not applySchemaLocked) so
+	// reloadFromDisk runs a single synchronous autoReevaluate() instead of
+	// racing a second background re-evaluation via h.onChange().
+	wb.h.commitSchemaLocked(text, authoring, runtime, db)
 	newRevs, changed := reconcileSchemaRevisions(oldRevs, oldCfg, authoring)
 	wb.h.schemaRev = newRevs
 	return changed, true, nil
@@ -378,9 +386,10 @@ func (wb *workbench) autoReevaluate() error {
 	defer cancel()
 
 	wb.h.mu.Lock()
-	ruleset, engineOpts, db, snapGen, buildErr := wb.h.sess.snapshotForEvaluate()
+	snap, buildErr := wb.h.sess.snapshotForEvaluate()
 	withProv := wb.h.sess.provenanceEnabled
 	wb.h.mu.Unlock()
+	defer snap.close()
 
 	var evaluated datalog.Database
 	var prov *seminaive.Provenance
@@ -388,17 +397,17 @@ func (wb *workbench) autoReevaluate() error {
 	if buildErr == nil {
 		evalErr = <-runRecovered(func() error {
 			var err error
-			evaluated, prov, err = evaluateSnapshot(ctx, ruleset, engineOpts, db, withProv)
+			evaluated, prov, err = evaluateSnapshot(ctx, snap.ruleset, snap.engineOpts, snap.db, withProv)
 			return err
 		})
 	}
 	var capErr error
 	if evalErr == nil {
-		capErr = wb.h.checkFactCap(evaluated)
+		capErr = wb.h.checkFactCapContext(ctx, evaluated)
 	}
 
 	wb.h.mu.Lock()
-	if ctx.Err() == nil && evalErr == nil && capErr == nil && wb.h.sess.gen == snapGen {
+	if ctx.Err() == nil && evalErr == nil && capErr == nil && wb.h.sess.gen == snap.gen {
 		wb.h.sess.derivedDB = evaluated
 		wb.h.sess.derivedProv = prov
 	}

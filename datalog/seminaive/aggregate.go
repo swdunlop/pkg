@@ -187,7 +187,7 @@ func (ev *evaluator) evalAggregates(ctx context.Context, aggRules []syntax.Aggre
 			ev.countStep()
 
 			aggResultID, hasResult, err := computeGroupAggregate(
-				ar.Kind, aggVarName, aggIsConst, g.values, g.count, ev.dict,
+				ev, ar.Kind, aggVarName, aggIsConst, g.values, g.count, ev.dict,
 			)
 			if err != nil {
 				return result, fmt.Errorf("aggregate %s: %w", ar.Kind, err)
@@ -302,6 +302,7 @@ func groupKeyVal(sub *interned.VarSub, idx int8) uint64 {
 // join solutions into groups (evalAggregates), not once per aggregate kind
 // dispatch.
 func computeGroupAggregate(
+	ev *evaluator,
 	kind syntax.AggregateKind,
 	aggVarName string, aggIsConst bool,
 	values []uint64, count int, dict *interned.Dict,
@@ -325,6 +326,7 @@ func computeGroupAggregate(
 		var usedBig, hasUint, hasFloat bool
 
 		for _, id := range values {
+			ev.countStep()
 			val, err := resolveInternedAggValue(id, dict, "sum", aggVarName, aggIsConst)
 			if err != nil {
 				return 0, false, err
@@ -380,10 +382,10 @@ func computeGroupAggregate(
 		return 0, false, fmt.Errorf("sum: %w: %s", errInt64Overflow, bigSum.String())
 
 	case syntax.AggMin:
-		return computeExtremum("min", -1, aggVarName, aggIsConst, values, dict)
+		return computeExtremum(ev, "min", -1, aggVarName, aggIsConst, values, dict)
 
 	case syntax.AggMax:
-		return computeExtremum("max", 1, aggVarName, aggIsConst, values, dict)
+		return computeExtremum(ev, "max", 1, aggVarName, aggIsConst, values, dict)
 
 	default:
 		return 0, false, fmt.Errorf("unknown aggregate kind: %v", kind)
@@ -396,12 +398,14 @@ func computeGroupAggregate(
 // unsupported types like bool/composite), and skips Null rows cleanly (if every
 // row in a group is Null, returns hasResult=false so the group emits no fact).
 func computeExtremum(
+	ev *evaluator,
 	name string, sign int,
 	aggVarName string, aggIsConst bool,
 	values []uint64, dict *interned.Dict,
 ) (uint64, bool, error) {
 	var best any
 	for _, id := range values {
+		ev.countStep()
 		val, err := resolveInternedAggValue(id, dict, name, aggVarName, aggIsConst)
 		if err != nil {
 			return 0, false, err

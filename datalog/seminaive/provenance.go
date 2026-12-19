@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"iter"
+	"slices"
 	"strings"
 	"sync"
 
@@ -293,6 +294,12 @@ func (r *recorder) replace(_, newFK uint64, w witness) {
 // (or the [ProvenanceDatabase] interface). Because each Transform attaches a
 // fresh *Provenance to its own output database, compiled Transformers remain
 // stateless and safe for concurrent Transform calls.
+//
+// Lifecycle: when Transform runs against a [datalog.PushdownDatabase] input,
+// Provenance retains that input to verify untouched base EDB facts on demand.
+// Callers must keep the input database open until all Explain/ExplainTree
+// calls on this Provenance have finished, and should prefer [ExplainContext] /
+// [ExplainTreeContext] when propagating cancellation or surfacing EDB errors.
 type Provenance struct {
 	mu sync.RWMutex
 
@@ -400,6 +407,10 @@ func (p *provenanceDB) PredicateCounts() iter.Seq2[datalog.PredArity, int64] {
 // WithProvenance enables derivation witness capture on the Engine. Each
 // successful Transform attaches an immutable [*Provenance] to its returned
 // output database, retrievable via [ProvenanceOf].
+//
+// Lifecycle: when Transform's input implements [datalog.PushdownDatabase], the
+// returned Provenance retains input for lazy base-fact verification; callers
+// must keep input open until all Explain/ExplainTree calls complete.
 //
 // When WithProvenance is not enabled, the disabled path costs a single nil
 // check at the emit seam — no allocation, no extra bookkeeping.
@@ -630,22 +641,45 @@ type Derivation struct {
 // Base set, not as a failed lookup, since "no witness" is itself a
 // meaningful answer.
 func (p *Provenance) Explain(fact datalog.Fact) (Derivation, bool) {
+	d, ok, _ := p.ExplainContext(context.Background(), fact)
+	return d, ok
+}
+
+// ExplainContext is the context-aware form of [Explain]. When a fact is not in
+// the in-memory witness snapshot and Transform ran over a
+// [datalog.PushdownDatabase], it queries the retained input database with ctx
+// (without holding p.mu) and surfaces any I/O, cancellation, or closed-DB error
+// instead of silently returning ok=false.
+func (p *Provenance) ExplainContext(ctx context.Context, fact datalog.Fact) (Derivation, bool, error) {
 	if p == nil {
-		return Derivation{}, false
+		return Derivation{}, false, nil
 	}
 	p.mu.RLock()
-	defer p.mu.RUnlock()
 	if p.dict == nil {
-		return Derivation{}, false
+		p.mu.RUnlock()
+		return Derivation{}, false, nil
 	}
 	fk, ok := p.resolveKey(fact)
-	if !ok {
-		if p.hasBaseFactInEDB(fact) {
-			return Derivation{Fact: fact, Base: true, RuleIndex: -1}, true
-		}
-		return Derivation{}, false
+	if ok {
+		d := p.explainLocked(fk, fact)
+		p.mu.RUnlock()
+		return d, true, nil
 	}
-	return p.explainLocked(fk, fact), true
+	_, isLattice := p.lattices[latticeKey{pred: fact.Name, arity: len(fact.Terms)}]
+	edb := p.edbFallback
+	p.mu.RUnlock()
+
+	if isLattice || edb == nil {
+		return Derivation{}, false, nil
+	}
+	found, err := hasBaseFactInEDB(ctx, edb, fact)
+	if err != nil {
+		return Derivation{}, false, err
+	}
+	if found {
+		return Derivation{Fact: fact, Base: true, RuleIndex: -1}, true, nil
+	}
+	return Derivation{}, false, nil
 }
 
 // FactKey returns the opaque interned key identifying fact within p, or
@@ -713,21 +747,24 @@ func (p *Provenance) ExplainTreeByKey(key uint64, opts ...TreeOption) (Derivatio
 	return p.explainTreeLocked(key, p.dict.DeInternFact(ifact), 0, &cfg, &nodes, seen), true
 }
 
-func (p *Provenance) hasBaseFactInEDB(fact datalog.Fact) bool {
-	if p.edbFallback == nil {
-		return false
+func hasBaseFactInEDB(ctx context.Context, edb datalog.Database, fact datalog.Fact) (bool, error) {
+	if edb == nil {
+		return false, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
 	}
 	terms := make([]datalog.Term, len(fact.Terms))
 	for i, c := range fact.Terms {
 		terms[i] = c
 	}
-	for _, err := range p.edbFallback.Query(context.Background(), fact.Name, terms...) {
+	for _, err := range edb.Query(ctx, fact.Name, terms...) {
 		if err != nil {
-			return false
+			return false, err
 		}
-		return true
+		return true, nil
 	}
-	return false
+	return false, nil
 }
 
 // resolveKey interns fact's key under p's dict and confirms the fact was
@@ -808,7 +845,7 @@ func (p *Provenance) explainLocked(fk uint64, fact datalog.Fact) Derivation {
 		RuleIndex:  ruleIdx,
 		RuleSource: ruleSrc,
 		RuleLine:   ruleLine,
-		Detail:     w.detail,
+		Detail:     slices.Clone(w.detail),
 		Body:       body,
 	}
 }
@@ -832,7 +869,7 @@ func (p *Provenance) explainAggLocked(w witness, fact datalog.Fact, bodyDerive f
 		for j, bw := range s.body {
 			sb[j] = bodyDerive(bw)
 		}
-		samples[i] = Derivation{Fact: fact, RuleIndex: -1, Detail: s.detail, Body: sb}
+		samples[i] = Derivation{Fact: fact, RuleIndex: -1, Detail: slices.Clone(s.detail), Body: sb}
 	}
 	ruleIdx, ruleSrc, ruleLine := p.aggRuleIdentity(w.rule)
 	return Derivation{
@@ -891,8 +928,15 @@ func WithMaxNodes(n int) TreeOption {
 // offending node is returned with Truncated set and an empty Body instead of
 // continuing to recurse.
 func (p *Provenance) ExplainTree(fact datalog.Fact, opts ...TreeOption) (Derivation, bool) {
+	d, ok, _ := p.ExplainTreeContext(context.Background(), fact, opts...)
+	return d, ok
+}
+
+// ExplainTreeContext is the context-aware form of [ExplainTree]. See
+// [ExplainContext] for how ctx and EDB fallback errors are handled.
+func (p *Provenance) ExplainTreeContext(ctx context.Context, fact datalog.Fact, opts ...TreeOption) (Derivation, bool, error) {
 	if p == nil {
-		return Derivation{}, false
+		return Derivation{}, false, nil
 	}
 	cfg := treeConfig{maxDepth: defaultMaxDepth, maxNodes: defaultMaxNodes}
 	for _, o := range opts {
@@ -900,21 +944,33 @@ func (p *Provenance) ExplainTree(fact datalog.Fact, opts ...TreeOption) (Derivat
 	}
 
 	p.mu.RLock()
-	defer p.mu.RUnlock()
 	if p.dict == nil {
-		return Derivation{}, false
+		p.mu.RUnlock()
+		return Derivation{}, false, nil
 	}
 	fk, ok := p.resolveKey(fact)
-	if !ok {
-		if p.hasBaseFactInEDB(fact) {
-			return Derivation{Fact: fact, Base: true, RuleIndex: -1}, true
-		}
-		return Derivation{}, false
+	if ok {
+		nodes := 1
+		seen := map[uint64]bool{}
+		d := p.explainTreeLocked(fk, fact, 0, &cfg, &nodes, seen)
+		p.mu.RUnlock()
+		return d, true, nil
 	}
+	_, isLattice := p.lattices[latticeKey{pred: fact.Name, arity: len(fact.Terms)}]
+	edb := p.edbFallback
+	p.mu.RUnlock()
 
-	nodes := 1
-	seen := map[uint64]bool{}
-	return p.explainTreeLocked(fk, fact, 0, &cfg, &nodes, seen), true
+	if isLattice || edb == nil {
+		return Derivation{}, false, nil
+	}
+	found, err := hasBaseFactInEDB(ctx, edb, fact)
+	if err != nil {
+		return Derivation{}, false, err
+	}
+	if found {
+		return Derivation{Fact: fact, Base: true, RuleIndex: -1}, true, nil
+	}
+	return Derivation{}, false, nil
 }
 
 // explainTreeLocked is ExplainTree's recursive worker. Callers must hold
@@ -952,7 +1008,7 @@ func (p *Provenance) explainTreeLocked(fk uint64, fact datalog.Fact, depth int, 
 		RuleIndex:  ruleIdx,
 		RuleSource: ruleSrc,
 		RuleLine:   ruleLine,
-		Detail:     w.detail,
+		Detail:     slices.Clone(w.detail),
 	}
 
 	if depth >= cfg.maxDepth || *nodes >= cfg.maxNodes {
@@ -1023,7 +1079,7 @@ func (p *Provenance) explainTreeAggLocked(w witness, fact datalog.Fact, depth in
 			bfact := p.dict.DeInternFact(bw.fact)
 			sb = append(sb, p.explainTreeLocked(bw.key, bfact, depth+1, cfg, nodes, seen))
 		}
-		d.Body = append(d.Body, Derivation{Fact: fact, RuleIndex: -1, Detail: s.detail, Body: sb})
+		d.Body = append(d.Body, Derivation{Fact: fact, RuleIndex: -1, Detail: slices.Clone(s.detail), Body: sb})
 	}
 	return d
 }

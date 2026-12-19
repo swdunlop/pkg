@@ -66,6 +66,11 @@ type Transformer interface {
 	Declarations(ctx context.Context, input Database) iter.Seq[Declaration]
 
 	// Transform derives information from the input database to produce an output database.
+	//
+	// Lifecycle: when input implements [PushdownDatabase], the returned output
+	// database (and any attached provenance recorder) may retain input for lazy
+	// reads. Callers must keep input open until all queries and provenance
+	// lookups against the returned output database have finished.
 	Transform(ctx context.Context, input Database) (output Database, err error)
 }
 

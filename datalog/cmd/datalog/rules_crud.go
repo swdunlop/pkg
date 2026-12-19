@@ -69,7 +69,7 @@ func (h *mcpHandlers) listRuleGroups(_ listRuleGroupsInput) (listRuleGroupsOutpu
 			Arity:      k.Arity,
 			File:       g.File,
 			Revision:   g.Revision,
-			Statements: len(g.Rules) + len(g.AggRules),
+			Statements: len(g.Lattices) + len(g.Rules) + len(g.AggRules),
 		})
 	}
 	return listRuleGroupsOutput{Groups: out}, nil

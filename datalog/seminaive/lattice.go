@@ -615,10 +615,9 @@ func checkConstraintMonotonicity(headPred string, a syntax.Atom, latVars map[str
 		return nil
 	}
 
-	// Equality, inequality, and string constraints are never monotone on a
-	// provisional lattice value.
-	switch a.Pred {
-	case "=", "!=", "@contains", "@starts_with", "@ends_with", "@regex_match":
+	// Equality, inequality, and string constraints (including @ci_*) are never
+	// monotone on a provisional lattice value.
+	if a.Pred == "=" || a.Pred == "!=" || constraintBuiltinNames[a.Pred] {
 		src := info0
 		if !t0 {
 			src = info1

@@ -25,6 +25,10 @@ type declKey struct {
 // NewEncoder creates an Encoder that writes to w. The optional declarations
 // iterator (e.g. db.Declarations(), or nil) provides term names for encoding
 // facts as named JSON fields.
+//
+// Lifecycle: Encoder retains w for its lifetime and never flushes or closes w;
+// the caller retains ownership of w and is responsible for flushing/closing it
+// after all Encode calls finish.
 func NewEncoder(w io.Writer, decls iter.Seq[datalog.Declaration]) *Encoder {
 	m := make(map[declKey][]string)
 	if decls != nil {

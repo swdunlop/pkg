@@ -102,6 +102,11 @@ func (e *Engine) CheckUndefinedFor(target, full syntax.Ruleset, db datalog.Datab
 	}
 	for _, l := range full.Lattices {
 		addKnown(l.Pred, l.Arity())
+		terms := make([]datalog.TermDeclaration, len(l.Columns))
+		for i, c := range l.Columns {
+			terms[i] = datalog.TermDeclaration{Name: c.Name}
+		}
+		declList = append(declList, datalog.Declaration{Name: l.Pred, Terms: terms})
 	}
 
 	mergedDecls := datalog.NewDeclarationSet(func(yield func(datalog.Declaration) bool) {
@@ -111,15 +116,6 @@ func (e *Engine) CheckUndefinedFor(target, full syntax.Ruleset, db datalog.Datab
 			}
 		}
 	})
-
-	// Best-effort resolve named arguments on target so declared named-column
-	// atoms check against their full declared arity rather than len(NamedArgs).
-	checkTarget := target
-	if syntax.HasNamedArgs(target) {
-		if resolved, err := syntax.ResolveNamedArgs(target, mergedDecls); err == nil {
-			checkTarget = resolved
-		}
-	}
 
 	type dedupKey struct {
 		head, pred, src string
@@ -140,13 +136,14 @@ func (e *Engine) CheckUndefinedFor(target, full syntax.Ruleset, db datalog.Datab
 			}
 			arity := len(a.Terms)
 			if len(a.NamedArgs) > 0 {
-				// Unresolved named-column atom: if the predicate has a unique
-				// declared arity, assume it was intended for that predicate;
-				// otherwise report the named-arg count as the missing arity.
-				if arities := byName[a.Pred]; len(arities) > 0 {
-					continue
+				// Best-effort resolve this single named-column atom against
+				// mergedDecls so one bad named atom never masks others.
+				single := syntax.Query{Body: []syntax.Atom{a}}
+				if rq, err := syntax.ResolveQueryNamedArgs(single, mergedDecls); err == nil && len(rq.Body) == 1 {
+					arity = len(rq.Body[0].Terms)
+				} else {
+					arity = len(a.NamedArgs)
 				}
-				arity = len(a.NamedArgs)
 			}
 			if known[datalog.PredArity{Name: a.Pred, Arity: arity}] {
 				continue
@@ -175,16 +172,16 @@ func (e *Engine) CheckUndefinedFor(target, full syntax.Ruleset, db datalog.Datab
 		}
 	}
 
-	for _, r := range checkTarget.Rules {
+	for _, r := range target.Rules {
 		if len(r.Body) == 0 {
 			continue
 		}
 		checkBody(r.Head.Pred, len(r.Head.Terms), r.Source, r.Line, r.Body)
 	}
-	for _, ar := range checkTarget.AggRules {
+	for _, ar := range target.AggRules {
 		checkBody(ar.Head.Pred, len(ar.Head.Terms), ar.Source, ar.Line, ar.Body)
 	}
-	for _, q := range checkTarget.Queries {
+	for _, q := range target.Queries {
 		checkBody("", 0, "", 0, q.Body)
 	}
 	return out

@@ -110,7 +110,7 @@ func (s *session) describe(name string) (describeResult, error) {
 			if atom.Pred != name {
 				continue
 			}
-			arity := len(atom.Terms)
+			arity := s.atomArity(atom)
 			arities[arity] = true
 			consumedBy[arity] = append(consumedBy[arity], describeRuleRef{RuleText: r.String(), Doc: r.Doc})
 		}
@@ -125,7 +125,7 @@ func (s *session) describe(name string) (describeResult, error) {
 			if atom.Pred != name {
 				continue
 			}
-			arity := len(atom.Terms)
+			arity := s.atomArity(atom)
 			arities[arity] = true
 			consumedBy[arity] = append(consumedBy[arity], describeRuleRef{RuleText: ar.String(), Doc: ar.Doc})
 		}

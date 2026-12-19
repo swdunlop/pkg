@@ -24,6 +24,7 @@ import (
 	"swdunlop.dev/pkg/datalog"
 	"swdunlop.dev/pkg/datalog/cmd/datalog/internal/view"
 	"swdunlop.dev/pkg/datalog/seminaive"
+	"swdunlop.dev/pkg/datalog/syntax"
 )
 
 // runServe implements the `datalog serve` subcommand: a hypermedia
@@ -39,7 +40,7 @@ func runServe(args []string) {
 	flags := stdflag.NewFlagSet("serve", stdflag.ExitOnError)
 	dataDir := flags.String("d", "", "data directory or .zip file (required; the security boundary for all file access)")
 	configPath := flags.String("c", "", "path to a JSON or YAML jsonfacts or parquetedb config file to preload")
-	rulesDir := flags.String("rules", "", "path to a rules/ directory store (one <head>_<arity>.dl file per rule group); mutually exclusive with positional rule files")
+	rulesDir := flags.String("rules", "", "path to an editable rules/ directory store (one <head>_<arity>.dl file per rule group); positional rule files layer beneath it as read-only base rules")
 	listen := flags.String("listen", "127.0.0.1:8080", "address to listen on")
 	mcpToken := flags.String("mcp-token", "", "bearer token required on /mcp (default: generate one and print it to stderr)")
 	model := flags.String("model", "", "embedded agent model, kit-style (e.g. anthropic/claude-sonnet-5, openai/<alias>); empty defers to KIT_MODEL / ~/.kit.yml")
@@ -114,7 +115,11 @@ func runServe(args []string) {
 	var stopWatcher func() = func() {}
 	watcherReady := make(chan struct{})
 	go func() {
+		defer close(watcherReady)
 		<-loadDone
+		if wb.closing.Load() {
+			return
+		}
 		sw, err := wb.startWatcher()
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "datalog serve: %v\n", err)
@@ -122,19 +127,22 @@ func runServe(args []string) {
 			wb.watcherErr = err.Error()
 			wb.reloadMu.Unlock()
 			wb.publishStatusBar()
-			close(watcherReady)
+			return
+		}
+		if wb.closing.Load() {
+			sw()
 			return
 		}
 		stopWatcher = sw
-		close(watcherReady)
 	}()
 	defer func() {
-		select {
-		case <-watcherReady:
-			stopWatcher()
-		default:
-			// Shutdown raced the load itself; nothing to stop yet.
-		}
+		// Wait for loadDone/watcher startup to settle (closeFn cancels loadJob
+		// first when it runs on the outer defer? Wait: register watcher stop
+		// cleanly by cancelling jobs first, waiting for watcherReady, then stopping).
+		wb.closing.Store(true)
+		wb.jobs.CancelAll()
+		<-watcherReady
+		stopWatcher()
 	}()
 
 	fmt.Fprintf(os.Stderr, "datalog serve: /mcp bearer token: %s\n", wb.mcpToken)
@@ -287,12 +295,26 @@ func newWorkbenchAsync(dataDir, configPath string, ruleFiles []string, rulesDir 
 
 	wb.setLoading(true)
 	done := make(chan struct{})
-	go wb.runLoadJob(done)
+	wb.bgWG.Add(1)
+	go func() {
+		defer wb.bgWG.Done()
+		wb.runLoadJob(done)
+	}()
 
 	wrappedClose := func() error {
+		wb.reevalMu.Lock()
 		wb.closing.Store(true)
+		wb.reevalMu.Unlock()
 		wb.jobs.CancelAll()
 		wb.bgWG.Wait()
+		wb.agentMu.Lock()
+		agent := wb.agent
+		wb.agent = nil
+		wb.agentConvID = ""
+		wb.agentMu.Unlock()
+		if agent != nil {
+			_ = agent.Close()
+		}
 		return closeFn()
 	}
 
@@ -374,7 +396,7 @@ func (wb *workbench) runLoadJob(done chan<- struct{}) {
 
 	var loadErr error
 	if wb.h.configPath != "" {
-		loadErr = wb.h.loadDeferredSchema()
+		loadErr = wb.h.loadDeferredSchemaContext(jobCtx)
 	}
 
 	// The rules-present check takes h.mu: an agent's put_rule_group over
@@ -385,20 +407,20 @@ func (wb *workbench) runLoadJob(done chan<- struct{}) {
 	if loadErr == nil {
 		wb.h.mu.Lock()
 		haveRules = len(wb.h.sess.rules)+len(wb.h.sess.aggRules) > 0
+		if haveRules {
+			if db, err := wb.h.sess.buildDB(); err == nil {
+				rs := syntax.Ruleset{Rules: wb.h.sess.rules, AggRules: wb.h.sess.aggRules, Lattices: wb.h.sess.lattices}
+				for _, u := range seminaive.New(defaultEngineOpts(wb.h.sess.engineOpts...)...).CheckUndefined(rs, db) {
+					fmt.Fprintf(os.Stderr, "datalog: warning: %s\n", u.String())
+				}
+			}
+		}
 		wb.h.mu.Unlock()
 	}
 	if haveRules {
-		// Mirrors autoReevaluate (watch.go): h.mu is held only to snapshot
-		// and to commit — the Transform itself runs lock-free. Holding h.mu
-		// across a multi-minute evaluation would block every pane render and
-		// tool call for the duration, exactly the dead-listener symptom the
-		// background load exists to prevent. The write-back is gen-guarded
-		// like Run's: if anything mutated the session while the Transform
-		// ran (the listener is up — an agent write can land), the result is
-		// discarded and the mutator's own invalidation stands.
 		ctx, cancel := wb.h.evalContext(jobCtx)
 		wb.h.mu.Lock()
-		ruleset, engineOpts, db, snapGen, buildErr := wb.h.sess.snapshotForEvaluate()
+		snap, buildErr := wb.h.sess.snapshotForEvaluate()
 		withProv := wb.h.sess.provenanceEnabled
 		wb.h.mu.Unlock()
 
@@ -408,21 +430,22 @@ func (wb *workbench) runLoadJob(done chan<- struct{}) {
 		if buildErr == nil {
 			evalErr = <-runRecovered(func() error {
 				var err error
-				evaluated, prov, err = evaluateSnapshot(ctx, ruleset, engineOpts, db, withProv)
+				evaluated, prov, err = evaluateSnapshot(ctx, snap.ruleset, snap.engineOpts, snap.db, withProv)
 				return err
 			})
 		}
 		if evalErr == nil {
-			evalErr = wb.h.checkFactCap(evaluated)
+			evalErr = wb.h.checkFactCapContext(ctx, evaluated)
 		}
 		if evalErr == nil {
 			wb.h.mu.Lock()
-			if ctx.Err() == nil && wb.h.sess.gen == snapGen {
+			if ctx.Err() == nil && wb.h.sess.gen == snap.gen {
 				wb.h.sess.derivedDB = evaluated
 				wb.h.sess.derivedProv = prov
 			}
 			wb.h.mu.Unlock()
 		}
+		snap.close()
 		cancel()
 		loadErr = evalErr
 	}
@@ -937,15 +960,19 @@ func (wb *workbench) onSessionMutated() {
 
 func (wb *workbench) triggerAutoReevaluate() {
 	wb.reevalMu.Lock()
+	if wb.closing.Load() {
+		wb.reevalMu.Unlock()
+		return
+	}
 	if wb.reevalRunning {
 		wb.reevalPending = true
 		wb.reevalMu.Unlock()
 		return
 	}
 	wb.reevalRunning = true
+	wb.bgWG.Add(1)
 	wb.reevalMu.Unlock()
 
-	wb.bgWG.Add(1)
 	go func() {
 		defer wb.bgWG.Done()
 		for {
@@ -1002,8 +1029,10 @@ func (wb *workbench) renderHeaderInfo() view.HeaderInfo {
 
 	agent := "solo (no agent)"
 	switch {
-	case wb.agentCfg.AgentCommand != "":
-		agent = "acp: " + filepath.Base(strings.Fields(wb.agentCfg.AgentCommand)[0])
+	case strings.TrimSpace(wb.agentCfg.AgentCommand) != "":
+		if fields := strings.Fields(wb.agentCfg.AgentCommand); len(fields) > 0 {
+			agent = "acp: " + filepath.Base(fields[0])
+		}
 	case wb.agentCfg.Model != "":
 		agent = "kit: " + wb.agentCfg.Model
 	case os.Getenv("KIT_MODEL") != "":

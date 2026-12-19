@@ -143,7 +143,7 @@ func (r Rule) String() string {
 }
 
 // Statement is a single parsed Datalog statement: [*Rule], [*Query],
-// [*AggregateRule], or [*LatticeDecl]. This interface is sealed.
+// [*AggregateRule], [*LatticeDecl], or [*IncludeDecl]. This interface is sealed.
 type Statement interface {
 	isStatement()
 	String() string

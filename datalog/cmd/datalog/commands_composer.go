@@ -174,8 +174,9 @@ func (wb *workbench) runComposerQuery(convID, convName, input string) (html.Cont
 				return err
 			}
 			defer snap.close()
+			cold := snap.derived == nil
 			rows, vars, _, err := snap.runQuery(ctx, &q)
-			if snap.derived != nil {
+			if cold && snap.derived != nil {
 				wb.h.cacheDerivedQuery(snap.derived, snap.derivedProv, snap.gen)
 			}
 			if err == nil {
@@ -339,7 +340,11 @@ func (wb *workbench) persistCommand(convID string, rec commandRecord) {
 	if wb.conversations == nil {
 		return
 	}
-	tm, err := kit.OpenTreeSession(wb.conversations.sessionPath(convID))
+	sessPath, err := wb.conversations.sessionPath(convID)
+	if err != nil {
+		return
+	}
+	tm, err := kit.OpenTreeSession(sessPath)
 	if err != nil {
 		return
 	}

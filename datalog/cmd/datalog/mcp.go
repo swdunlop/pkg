@@ -40,7 +40,7 @@ func runMCP(args []string) {
 	flags := stdflag.NewFlagSet("mcp", stdflag.ExitOnError)
 	dataDir := flags.String("d", "", "data directory or .zip file (required unless --proxy is given; the security boundary for all file access)")
 	configPath := flags.String("c", "", "path to a JSON or YAML jsonfacts or parquetedb config file to preload")
-	rulesDir := flags.String("rules", "", "path to a rules/ directory store (one <head>_<arity>.dl file per rule group); mutually exclusive with positional rule files")
+	rulesDir := flags.String("rules", "", "path to an editable rules/ directory store (one <head>_<arity>.dl file per rule group); positional rule files layer beneath it as read-only base rules")
 	timeout := flags.Duration("timeout", 60*time.Second, "per-query evaluation timeout; 0 disables the deadline")
 	maxFacts := flags.Int("max-facts", defaultMaxFacts, "cap on total facts (base + derived) per evaluation; 0 disables the cap")
 	provenance := flags.Bool("provenance", true, "record derivation provenance for explain (disable for lower memory use on large datasets)")
@@ -126,16 +126,10 @@ type mcpHandlers struct {
 	// byte-identical to before this field existed.
 	onChange func()
 
-	// rules is the loaded rules/ directory store (rulestore.go), set only
-	// when newMCPHandlers was given --rules instead of positional rule
-	// files. nil means this session's rules came from the legacy monolithic
-	// file(s) (or no rules at all) — h.sess.rulesText/rules/aggRules are the
-	// only source of truth in that case. This is deliberately a thin seam:
-	// a later task adds per-group revision counters and CRUD tool methods
-	// on top of it (doc/features/workbench-v2.md work item 1's "leave a
-	// small, obvious seam, not speculative machinery"); this task only
-	// needs it to keep the loaded groups available for that follow-up and
-	// to know, at load time, which file a parse error belongs to.
+	// rules is the loaded rules/ directory store (rulestore.go), set when
+	// newMCPHandlers was given --rules (with or without read-only positional
+	// base rule files layered beneath it). nil means no editable store was
+	// configured — only positional rule files (or no rules at all).
 	rules *ruleStore
 
 	// configPath is the -c flag's value (schema_crud.go's write path's ONE
@@ -231,18 +225,11 @@ func (h *mcpHandlers) cacheDerivedQuery(base datalog.Database, prov *seminaive.P
 // set_schema's data loading and sample_input's file listing/reading, so
 // the two data-source kinds behave identically to callers.
 //
-// ruleFiles and rulesDir are mutually exclusive (both runMCP and
-// newWorkbench refuse to call this with both non-empty — "use --rules or
-// positional rule files, not both"): ruleFiles is the legacy monolithic-
-// file(s) path (loaded via session.loadProgram, unchanged from before this
-// function grew a rules-directory argument), and rulesDir is the
-// doc/features/workbench-v2.md canonical rules/ directory store
-// (rulestore.go's loadRuleStore), loaded per-file so a parse error names
-// its file, with h.sess.rulesText set to the store's Export-style
-// concatenation so every existing surface (REPL echo, workbench Rules
-// pane, etc.) keeps seeing one document exactly as it did for a monolithic
-// file. The loaded *ruleStore itself is kept on the returned handlers (see
-// mcpHandlers.rules's doc comment) for a later CRUD task to build on.
+// ruleFiles and rulesDir may be used independently or together: positional
+// ruleFiles load as read-only rules (frozen as an immutable base layer when
+// rulesDir is also set), and rulesDir is the editable rules/ directory store
+// (rulestore.go's loadRuleStore), supporting both managed <head>_<arity>.dl
+// group files and read-only technique-named extra .dl files.
 //
 // maxFacts is the resolved --max-facts / -max-facts budget (see
 // mcpHandlers.maxFacts's doc comment): <= 0 means no cap, in which case
@@ -410,7 +397,7 @@ func newMCPHandlers(dataDir, configPath string, ruleFiles []string, rulesDir str
 		}
 	}
 
-	if len(sess.rules) > 0 || len(sess.aggRules) > 0 {
+	if (len(sess.rules) > 0 || len(sess.aggRules) > 0) && !(configPath != "" && deferConfigLoad) {
 		if db, err := sess.buildDB(); err == nil {
 			rs := syntax.Ruleset{Rules: sess.rules, AggRules: sess.aggRules, Lattices: sess.lattices}
 			for _, u := range seminaive.New(defaultEngineOpts(sess.engineOpts...)...).CheckUndefined(rs, db) {
@@ -428,12 +415,23 @@ func newMCPHandlers(dataDir, configPath string, ruleFiles []string, rulesDir str
 	// schema-less session. When deferConfigLoad is true, loadDeferredSchema
 	// rebuilds schemaRev from the real authoringCfg once the load completes —
 	// this empty one is a placeholder for the loading window only.
-	return &mcpHandlers{
+	h := &mcpHandlers{
 		sess: sess, fsys: fsys, confine: confine, timeout: timeout, maxFacts: maxFacts, rules: store,
 		configPath: configPath,
 		dataDir:    dataDir,
 		schemaRev:  newSchemaRevisions(sess.authoringCfg),
-	}, closeFn, nil
+	}
+	lockedClose := func() error {
+		h.mu.Lock()
+		err1 := h.sess.close()
+		h.mu.Unlock()
+		err2 := baseClose()
+		if err1 != nil {
+			return err1
+		}
+		return err2
+	}
+	return h, lockedClose, nil
 }
 
 // loadConfigSchema reads configPath and applies it to sess via setSchema —
@@ -494,13 +492,20 @@ func loadConfigSchema(sess *session, configPath, dataDir string, fsys fs.FS, con
 // and fires h.onChange under the same lock, exactly like applySchemaLocked
 // does for every other schema write. Callers must NOT hold h.mu.
 func (h *mcpHandlers) loadDeferredSchema() error {
+	return h.loadDeferredSchemaContext(context.Background())
+}
+
+func (h *mcpHandlers) loadDeferredSchemaContext(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	data, err := os.ReadFile(h.configPath)
 	if err != nil {
 		return fmt.Errorf("reading config %s: %w", h.configPath, err)
 	}
 	text := string(data)
 	if isParquetConfig(data, h.configPath) {
-		pdb, pcfg, err := loadParquetData(context.Background(), data, h.configPath, h.dataDir)
+		pdb, pcfg, err := loadParquetData(ctx, data, h.configPath, h.dataDir)
 		if err != nil {
 			return fmt.Errorf("loading parquet config %s: %w", h.configPath, err)
 		}
@@ -521,7 +526,7 @@ func (h *mcpHandlers) loadDeferredSchema() error {
 	if filepath.Ext(h.configPath) == ".json" {
 		format = "json"
 	}
-	authoring, runtime, db, err := prepareSchema(text, format, h.fsys, h.confine)
+	authoring, runtime, db, err := prepareSchemaContext(ctx, text, format, h.fsys, h.confine)
 	if err != nil {
 		return fmt.Errorf("loading config %s: %w", h.configPath, err)
 	}
@@ -661,10 +666,10 @@ func (h *mcpHandlers) registerFactsReadSet(srv *server.MCPServer) {
 			mcp.WithDescription(mcpSampleFactsDescription),
 			mcp.WithInputSchema[sampleFactsInput](),
 		),
-		mcp.NewStructuredToolHandler(func(_ context.Context, _ mcp.CallToolRequest, in sampleFactsInput) (sampleFactsOutput, error) {
-			h.mu.Lock()
-			defer h.mu.Unlock()
-			return h.sampleFacts(in)
+		// sampleFactsContext locks h.mu only to snapshot db + dataCloser, then
+		// scans lock-free under ctx so slow Parquet/S3 scans do not stall the server.
+		mcp.NewStructuredToolHandler(func(ctx context.Context, _ mcp.CallToolRequest, in sampleFactsInput) (sampleFactsOutput, error) {
+			return h.sampleFactsContext(ctx, in)
 		}),
 	)
 	srv.AddTool(
@@ -924,20 +929,27 @@ func (h *mcpHandlers) applySchemaLocked(schemaText string, authoring, runtime js
 }
 
 // countPredicates enumerates every predicate/arity pair in db and counts
-// its facts, mirroring commands.go's cmdList (.list in the REPL).
+// its facts, using CountedDatabase in O(1) when available so Parquet-backed
+// sessions do not trigger full table scans under h.mu.Lock().
 func countPredicates(db datalog.Database) []predicateCount {
 	type key struct {
 		name  string
 		arity int
 	}
 	counts := map[key]int{}
-	for name, arity := range db.Predicates() {
-		k := key{name, arity}
-		for _, err := range db.Facts(context.Background(), name, arity) {
-			if err != nil {
-				break
+	if cdb, ok := db.(datalog.CountedDatabase); ok {
+		for pa, n := range cdb.PredicateCounts() {
+			counts[key{pa.Name, pa.Arity}] = int(n)
+		}
+	} else {
+		for name, arity := range db.Predicates() {
+			k := key{name, arity}
+			for _, err := range db.Facts(context.Background(), name, arity) {
+				if err != nil {
+					break
+				}
+				counts[k]++
 			}
-			counts[k]++
 		}
 	}
 	out := make([]predicateCount, 0, len(counts))
@@ -1084,14 +1096,57 @@ func (h *mcpHandlers) query(ctx context.Context, in queryInput) (queryOutput, er
 // `not remote_logon(H, ?, ?, ?)` is the only way to write not-exists. The
 // parser renames both literals to ?N before we see them, so detection
 // matches the generated prefix.
+func walkExprVars(expr syntax.Expr, fn func(string)) {
+	switch e := expr.(type) {
+	case syntax.BinExpr:
+		walkExprVars(e.Left, fn)
+		walkExprVars(e.Right, fn)
+	case syntax.TermExpr:
+		if v, ok := e.Term.(datalog.Variable); ok {
+			fn(string(v))
+		}
+	}
+}
+
+func countQueryAnonVars(q *syntax.Query) map[string]int {
+	counts := make(map[string]int)
+	bump := func(name string) {
+		if strings.HasPrefix(name, "?") {
+			counts[name]++
+		}
+	}
+	for _, atom := range q.Body {
+		for _, term := range atom.Terms {
+			if v, ok := term.(datalog.Variable); ok {
+				bump(string(v))
+			}
+		}
+		for _, na := range atom.NamedArgs {
+			if v, ok := na.Term.(datalog.Variable); ok {
+				bump(string(v))
+			}
+		}
+		if atom.Expr != nil {
+			walkExprVars(atom.Expr, bump)
+		}
+	}
+	return counts
+}
+
 func rejectAnonQueryVars(q *syntax.Query) error {
+	// Count occurrences across the entire query: destructuring patterns
+	// ({field: V}, [elem]) desugar to multi-occurrence ?N intermediates
+	// (e.g. event(?0), @json_get(?0, "field", V)), which are legitimate join
+	// intermediates rather than bare user wildcards. Only reject single-
+	// occurrence ?N wildcards inside positive atoms.
+	anonCounts := countQueryAnonVars(q)
 	for _, atom := range q.Body {
 		if atom.Negated {
 			continue
 		}
 		for _, term := range atom.Terms {
 			v, ok := term.(datalog.Variable)
-			if !ok || !strings.HasPrefix(string(v), "?") {
+			if !ok || !strings.HasPrefix(string(v), "?") || anonCounts[string(v)] > 1 {
 				continue
 			}
 			return fmt.Errorf("query: anonymous variables ('?' or bare '_') are not allowed outside negated atoms: "+
@@ -1100,7 +1155,7 @@ func rejectAnonQueryVars(q *syntax.Query) error {
 		}
 		for _, na := range atom.NamedArgs {
 			v, ok := na.Term.(datalog.Variable)
-			if !ok || !strings.HasPrefix(string(v), "?") {
+			if !ok || !strings.HasPrefix(string(v), "?") || anonCounts[string(v)] > 1 {
 				continue
 			}
 			return fmt.Errorf("query: anonymous variables ('?' or bare '_') are not allowed outside negated atoms: "+
@@ -1112,21 +1167,30 @@ func rejectAnonQueryVars(q *syntax.Query) error {
 }
 
 // exampleNamedQuery rewrites the offending query with fresh variable names
-// (A..Z, then V1, V2, ...) in place of its anonymous variables, skipping any
-// variable names already present in q, so the error shows a valid query with
-// the fix applied rather than leaving ?8/?9 behind.
+// (A..Z, then V1, V2, ...) in place of anonymous variables in positive atoms,
+// skipping any variable names already present in q (including arithmetic Exprs),
+// leaving negated atoms' anonymous wildcards intact (so negated safety is not
+// broken), and preserving consistent naming for repeated ?N intermediates.
 func exampleNamedQuery(q *syntax.Query) string {
 	used := make(map[string]bool)
+	recordUsed := func(name string) {
+		if !strings.HasPrefix(name, "?") {
+			used[name] = true
+		}
+	}
 	for _, atom := range q.Body {
 		for _, term := range atom.Terms {
-			if v, ok := term.(datalog.Variable); ok && !strings.HasPrefix(string(v), "?") {
-				used[string(v)] = true
+			if v, ok := term.(datalog.Variable); ok {
+				recordUsed(string(v))
 			}
 		}
 		for _, na := range atom.NamedArgs {
-			if v, ok := na.Term.(datalog.Variable); ok && !strings.HasPrefix(string(v), "?") {
-				used[string(v)] = true
+			if v, ok := na.Term.(datalog.Variable); ok {
+				recordUsed(string(v))
 			}
+		}
+		if atom.Expr != nil {
+			walkExprVars(atom.Expr, recordUsed)
 		}
 	}
 
@@ -1151,6 +1215,16 @@ func exampleNamedQuery(q *syntax.Query) string {
 		}
 	}
 
+	anonMap := make(map[string]datalog.Variable)
+	mapAnon := func(name string) datalog.Variable {
+		if mapped, ok := anonMap[name]; ok {
+			return mapped
+		}
+		v := nextName()
+		anonMap[name] = v
+		return v
+	}
+
 	fixed := syntax.Query{Body: make([]syntax.Atom, len(q.Body))}
 	for i, atom := range q.Body {
 		var terms []datalog.Term
@@ -1158,7 +1232,11 @@ func exampleNamedQuery(q *syntax.Query) string {
 			terms = make([]datalog.Term, len(atom.Terms))
 			for j, term := range atom.Terms {
 				if v, ok := term.(datalog.Variable); ok && strings.HasPrefix(string(v), "?") {
-					terms[j] = nextName()
+					if atom.Negated {
+						terms[j] = datalog.Variable("?")
+					} else {
+						terms[j] = mapAnon(string(v))
+					}
 					continue
 				}
 				terms[j] = term
@@ -1169,7 +1247,11 @@ func exampleNamedQuery(q *syntax.Query) string {
 			named = make([]syntax.NamedArg, len(atom.NamedArgs))
 			for j, na := range atom.NamedArgs {
 				if v, ok := na.Term.(datalog.Variable); ok && strings.HasPrefix(string(v), "?") {
-					named[j] = syntax.NamedArg{Name: na.Name, Term: nextName()}
+					if atom.Negated {
+						named[j] = syntax.NamedArg{Name: na.Name, Term: datalog.Variable("?")}
+					} else {
+						named[j] = syntax.NamedArg{Name: na.Name, Term: mapAnon(string(v))}
+					}
 					continue
 				}
 				named[j] = na
@@ -1272,10 +1354,11 @@ func (h *mcpHandlers) explainDerivation(ctx context.Context, in explainInput) (s
 
 	h.mu.Lock()
 	provEnabled := h.sess.provenanceEnabled
-	ruleset, engineOpts, db, snapGen, buildErr := h.sess.snapshotForEvaluate()
+	snap, buildErr := h.sess.snapshotForEvaluate()
 	cachedProv := h.sess.derivedProv
 	cachedDB := h.sess.derivedDB
 	h.mu.Unlock()
+	defer snap.close()
 	if !provEnabled {
 		return seminaive.Derivation{}, fmt.Errorf("explain: this session was not started with provenance enabled")
 	}
@@ -1287,14 +1370,14 @@ func (h *mcpHandlers) explainDerivation(ctx context.Context, in explainInput) (s
 	if cachedDB == nil || cachedProv == nil {
 		// Cold path, mirroring query's: no cached base fixpoint (or session
 		// provenance was only just enabled), so compute one.
-		out, fresh, err := evaluateSnapshot(ctx, ruleset, engineOpts, db, true)
+		out, fresh, err := evaluateSnapshot(ctx, snap.ruleset, snap.engineOpts, snap.db, true)
 		if err != nil {
 			return seminaive.Derivation{}, err
 		}
 		prov = fresh
-		if err := h.checkFactCap(out); err == nil {
+		if err := h.checkFactCapContext(ctx, out); err == nil {
 			h.mu.Lock()
-			if h.sess.gen == snapGen {
+			if h.sess.gen == snap.gen {
 				h.sess.derivedDB = out
 				h.sess.derivedProv = fresh
 			}
@@ -1314,7 +1397,11 @@ func (h *mcpHandlers) explainDerivation(ctx context.Context, in explainInput) (s
 	if useKey {
 		d, found = prov.ExplainTreeByKey(key, opts...)
 	} else {
-		d, found = prov.ExplainTree(fact, opts...)
+		var expErr error
+		d, found, expErr = prov.ExplainTreeContext(ctx, fact, opts...)
+		if expErr != nil {
+			return seminaive.Derivation{}, fmt.Errorf("explain: %w", expErr)
+		}
 	}
 	if !found {
 		label := in.Fact
@@ -1387,14 +1474,35 @@ func (h *mcpHandlers) listPredicates(_ listPredicatesInput) (listPredicatesOutpu
 		}
 	}
 
-	uses := map[string]string{}
+	uses := map[key]string{}
+	fallbackUses := map[string]string{}
 	for _, d := range h.sess.cfg.Declarations {
-		uses[d.Name] = d.Use
+		if d.Use != "" {
+			uses[key{d.Name, len(d.Terms)}] = d.Use
+			if fallbackUses[d.Name] == "" {
+				fallbackUses[d.Name] = d.Use
+			}
+		}
+	}
+	for d := range db.Declarations() {
+		if d.Use != "" {
+			k := key{d.Name, len(d.Terms)}
+			if uses[k] == "" {
+				uses[k] = d.Use
+			}
+			if fallbackUses[d.Name] == "" {
+				fallbackUses[d.Name] = d.Use
+			}
+		}
 	}
 
 	out := make([]predicateInfo, 0, len(counts))
 	for k, n := range counts {
-		out = append(out, predicateInfo{Name: k.name, Arity: k.arity, Facts: n, Use: uses[k.name]})
+		u := uses[k]
+		if u == "" {
+			u = fallbackUses[k.name]
+		}
+		out = append(out, predicateInfo{Name: k.name, Arity: k.arity, Facts: n, Use: u})
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Name != out[j].Name {
@@ -1450,14 +1558,28 @@ type sampleFactsOutput struct {
 }
 
 func (h *mcpHandlers) sampleFacts(in sampleFactsInput) (sampleFactsOutput, error) {
+	return h.sampleFactsContext(context.Background(), in)
+}
+
+func (h *mcpHandlers) sampleFactsContext(ctx context.Context, in sampleFactsInput) (sampleFactsOutput, error) {
 	limit := in.Limit
 	if limit <= 0 {
 		limit = defaultSampleFactsLimit
 	}
 
+	ctx, cancel := h.evalContext(ctx)
+	defer cancel()
+
 	// evaluatedDB, not buildDB — same reasoning as listPredicates: derived
 	// facts the Fact Browser shows must be sampleable, not report as 0.
+	// Snapshot db and acquire dataCloser under h.mu, then scan lock-free.
+	h.mu.Lock()
 	db, err := h.sess.evaluatedDB()
+	release := h.sess.dataCloser.acquire()
+	h.mu.Unlock()
+	if release != nil {
+		defer release()
+	}
 	if err != nil {
 		return sampleFactsOutput{}, err
 	}
@@ -1472,7 +1594,7 @@ func (h *mcpHandlers) sampleFacts(in sampleFactsInput) (sampleFactsOutput, error
 
 	var out [][]any
 	truncated := false
-	for row, err := range db.Facts(context.Background(), in.Predicate, in.Arity) {
+	for row, err := range db.Facts(ctx, in.Predicate, in.Arity) {
 		if err != nil {
 			return sampleFactsOutput{}, err
 		}

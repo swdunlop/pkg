@@ -7,6 +7,8 @@ import (
 	"os"
 	"sort"
 	"strings"
+
+	"swdunlop.dev/pkg/datalog/syntax"
 )
 
 // runRules implements the `datalog rules` subcommand namespace: Import
@@ -60,29 +62,25 @@ func runRulesImport(args []string) {
 		os.Exit(1)
 	}
 
-	// Import is an explicit human action operating on trusted local files,
-	// so the same reserved-predicate/detached-doc/query checks setRules
-	// applies to an agent's document apply here too — parseUserProgram is
-	// the one shared gate (session.go's doc comment on it), not
-	// syntax.ParseAll directly, so a monolith that happens to use the
-	// reserved query predicate is refused before it can be split at all.
-	var concatenated strings.Builder
-	for i, in := range inputs {
-		data, err := os.ReadFile(in)
+	// Load each input via syntax.LoadFile so .include directives are resolved
+	// into the imported ruleset instead of being dropped, then validate
+	// against the reserved _q_ predicate.
+	var ruleset syntax.Ruleset
+	for _, in := range inputs {
+		rs, err := syntax.LoadFile(in)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "datalog rules import: reading %s: %v\n", in, err)
+			fmt.Fprintf(os.Stderr, "datalog rules import: %v\n", err)
 			os.Exit(1)
 		}
-		if i > 0 {
-			concatenated.WriteString("\n\n")
+		if err := validateNoReservedPred(rs); err != nil {
+			fmt.Fprintf(os.Stderr, "datalog rules import: %s: %v\n", in, err)
+			os.Exit(1)
 		}
-		concatenated.Write(data)
-	}
-
-	ruleset, err := parseUserProgram(concatenated.String())
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "datalog rules import: %v\n", err)
-		os.Exit(1)
+		ruleset.Rules = append(ruleset.Rules, rs.Rules...)
+		ruleset.AggRules = append(ruleset.AggRules, rs.AggRules...)
+		ruleset.Lattices = append(ruleset.Lattices, rs.Lattices...)
+		ruleset.Queries = append(ruleset.Queries, rs.Queries...)
+		ruleset.Warnings = append(ruleset.Warnings, rs.Warnings...)
 	}
 
 	empty, err := dirIsEmpty(*rulesDir)

@@ -799,7 +799,8 @@ func kindName(k tokenKind) string {
 }
 
 // ParseStatement parses a single datalog statement and rejects trailing tokens.
-// Returns one of: [*Rule] (fact or rule), [*Query], [*AggregateRule], [*LatticeDecl].
+// Returns one of: [*Rule] (fact or rule), [*Query], [*AggregateRule],
+// [*LatticeDecl], or [*IncludeDecl].
 func ParseStatement(input string) (Statement, error) {
 	p := newParser(input)
 	stmt, err := p.parseStatement()

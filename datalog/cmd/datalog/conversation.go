@@ -170,10 +170,29 @@ func conversationSessionsDir(configPath, rulesDir string) (string, error) {
 	return filepath.Join(root, ".datalog", "sessions"), nil
 }
 
-// sessionPath is the literal on-disk path for conversation id — the one
-// naming rule every method in this file agrees on.
-func (cm *conversationManager) sessionPath(id string) string {
-	return filepath.Join(cm.dir, id+".jsonl")
+// validConversationID reports whether id is a safe single-segment filename
+// stem ([A-Za-z0-9_-]+) that cannot traverse out of cm.dir.
+func validConversationID(id string) bool {
+	if id == "" {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		b := id[i]
+		ok := (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// sessionPath validates id and returns the literal on-disk path for
+// conversation id — the one naming rule every method in this file agrees on.
+func (cm *conversationManager) sessionPath(id string) (string, error) {
+	if !validConversationID(id) {
+		return "", fmt.Errorf("invalid conversation id %q", id)
+	}
+	return filepath.Join(cm.dir, id+".jsonl"), nil
 }
 
 // seedSessionFile writes the minimal valid kit session-header line kit's
@@ -208,7 +227,10 @@ func (cm *conversationManager) Create(mode conversationMode) (*conversationInfo,
 		return nil, fmt.Errorf("creating conversation directory %s: %w", cm.dir, err)
 	}
 	id := newSessionID()
-	path := cm.sessionPath(id)
+	path, err := cm.sessionPath(id)
+	if err != nil {
+		return nil, err
+	}
 	if err := seedSessionFile(path, id, cm.dir); err != nil {
 		return nil, fmt.Errorf("creating conversation %s: %w", id, err)
 	}
@@ -279,7 +301,11 @@ func (cm *conversationManager) List() ([]conversationInfo, error) {
 
 // Delete removes a conversation's session file entirely.
 func (cm *conversationManager) Delete(id string) error {
-	return kit.DeleteSession(cm.sessionPath(id))
+	path, err := cm.sessionPath(id)
+	if err != nil {
+		return err
+	}
+	return kit.DeleteSession(path)
 }
 
 // Get returns one conversation's metadata directly by id, without scanning
@@ -287,7 +313,10 @@ func (cm *conversationManager) Delete(id string) error {
 // path. Used by tests (and any future single-conversation UI fetch) that
 // don't need the full rail.
 func (cm *conversationManager) Get(id string) (*conversationInfo, error) {
-	path := cm.sessionPath(id)
+	path, err := cm.sessionPath(id)
+	if err != nil {
+		return nil, err
+	}
 	tm, err := kit.OpenTreeSession(path)
 	if err != nil {
 		return nil, fmt.Errorf("opening conversation %s: %w", id, err)
@@ -300,7 +329,10 @@ func (cm *conversationManager) Get(id string) (*conversationInfo, error) {
 // *kit.Kit (no LLM/provider config touched at all) — Resume's first step,
 // and useful on its own for any caller that only needs the mode.
 func (cm *conversationManager) ModeOf(id string) (conversationMode, error) {
-	path := cm.sessionPath(id)
+	path, err := cm.sessionPath(id)
+	if err != nil {
+		return "", err
+	}
 	tm, err := kit.OpenTreeSession(path)
 	if err != nil {
 		return "", fmt.Errorf("opening conversation %s: %w", id, err)
@@ -318,11 +350,15 @@ func (cm *conversationManager) ModeOf(id string) (conversationMode, error) {
 // kit itself rebuilds the message history from the session tree — Resume
 // does not touch messages at all, only mode.
 func (cm *conversationManager) Resume(ctx context.Context, cfg agentConfig, h *mcpHandlers, id string, consent *consentGate) (*kit.Kit, conversationMode, error) {
+	path, err := cm.sessionPath(id)
+	if err != nil {
+		return nil, "", err
+	}
 	mode, err := cm.ModeOf(id)
 	if err != nil {
 		return nil, "", fmt.Errorf("resuming conversation %s: %w", id, err)
 	}
-	k, err := newConversationKit(ctx, cfg, h, cm.sessionPath(id), mode, consent)
+	k, err := newConversationKit(ctx, cfg, h, path, mode, consent)
 	if err != nil {
 		return nil, "", err
 	}
@@ -409,7 +445,10 @@ func firstTextPart(msg kit.LLMMessage) string {
 // theoretical today, but the one-call contract is the seam that keeps it
 // theoretical).
 func (cm *conversationManager) AutoTitle(id, firstMessage string) error {
-	path := cm.sessionPath(id)
+	path, err := cm.sessionPath(id)
+	if err != nil {
+		return err
+	}
 	tm, err := kit.OpenTreeSession(path)
 	if err != nil {
 		return fmt.Errorf("opening conversation %s: %w", id, err)

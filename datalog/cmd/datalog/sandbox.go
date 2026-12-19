@@ -68,29 +68,32 @@ func (h *mcpHandlers) evalContext(parent context.Context) (context.Context, cont
 // every db passes, matching --max-facts 0's "no cap, rely on Stop + OOM"
 // contract.
 func (h *mcpHandlers) checkFactCap(db datalog.Database) error {
+	return h.checkFactCapContext(context.Background(), db)
+}
+
+func (h *mcpHandlers) checkFactCapContext(ctx context.Context, db datalog.Database) error {
 	if h.maxFacts <= 0 {
 		return nil
 	}
 	if cdb, ok := db.(datalog.CountedDatabase); ok {
 		var total int64
-		allKnown := true
 		for _, n := range cdb.PredicateCounts() {
 			if n < 0 {
-				allKnown = false
-				break
+				// Lazy PushdownDatabase predicate (e.g. Parquet omit_null,
+				// unnest, or un-opened partitions): skip eager full scans;
+				// seminaive.WithFactLimit already bounds derived facts.
+				continue
 			}
 			total += n
 			if total > int64(h.maxFacts) {
 				return fmt.Errorf(capExceededMsg, h.maxFacts)
 			}
 		}
-		if allKnown {
-			return nil
-		}
+		return nil
 	}
 	total := 0
 	for name, arity := range db.Predicates() {
-		for _, err := range db.Facts(context.Background(), name, arity) {
+		for _, err := range db.Facts(ctx, name, arity) {
 			if err != nil {
 				return err
 			}

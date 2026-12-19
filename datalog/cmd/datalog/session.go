@@ -524,6 +524,10 @@ type confineRef func(ref string) (string, error)
 // otherwise violate — with no clone helper to keep in sync as Config grows
 // fields.
 func prepareSchema(text string, format string, fsys fs.FS, confine confineRef) (authoring, runtime jsonfacts.Config, db *memory.Database, err error) {
+	return prepareSchemaContext(context.Background(), text, format, fsys, confine)
+}
+
+func prepareSchemaContext(ctx context.Context, text string, format string, fsys fs.FS, confine confineRef) (authoring, runtime jsonfacts.Config, db *memory.Database, err error) {
 	authoring, err = parseConfigFormat([]byte(text), format)
 	if err != nil {
 		return jsonfacts.Config{}, jsonfacts.Config{}, nil, err
@@ -565,7 +569,7 @@ func prepareSchema(text string, format string, fsys fs.FS, confine confineRef) (
 		return jsonfacts.Config{}, jsonfacts.Config{}, nil, err
 	}
 
-	db, err = runtime.LoadFS(context.Background(), fsys)
+	db, err = runtime.LoadFS(ctx, fsys)
 	if err != nil {
 		return jsonfacts.Config{}, jsonfacts.Config{}, nil, fmt.Errorf("loading data: %w", err)
 	}
@@ -587,6 +591,11 @@ func (s *session) setSchema(text string, format string, fsys fs.FS, confine conf
 	if err != nil {
 		return err
 	}
+	if s.dataCloser != nil {
+		_ = s.dataCloser.Close()
+		s.dataCloser = nil
+	}
+	s.parquetCfg = nil
 	s.cfg = runtime
 	s.authoringCfg = authoring
 	s.schemaText = text
@@ -828,6 +837,27 @@ func resolveNamedArgsForDB(rs syntax.Ruleset, db datalog.Database) (syntax.Rules
 	return syntax.ResolveNamedArgs(rs, datalog.NewDeclarationSet(db.Declarations()))
 }
 
+// atomArity returns a's effective arity: len(a.Terms) for positional atoms, or
+// the declared arity (from dataDB declarations or session .lattice decls) when
+// a uses named-column syntax. Falls back to a.Arity() if undeclared.
+func (s *session) atomArity(a syntax.Atom) int {
+	if len(a.NamedArgs) == 0 {
+		return len(a.Terms)
+	}
+	var decls datalog.DeclarationSet
+	if s.dataDB != nil {
+		decls = datalog.NewDeclarationSet(s.dataDB.Declarations())
+	}
+	resolved, err := syntax.ResolveNamedArgs(syntax.Ruleset{
+		Queries:  []syntax.Query{{Body: []syntax.Atom{a}}},
+		Lattices: s.lattices,
+	}, decls)
+	if err == nil && len(resolved.Queries) == 1 && len(resolved.Queries[0].Body) == 1 {
+		return len(resolved.Queries[0].Body[0].Terms)
+	}
+	return a.Arity()
+}
+
 // buildDB returns the database to evaluate against: the loaded data source
 // extended with interactively asserted facts.
 func (s *session) buildDB() (datalog.Database, error) {
@@ -884,35 +914,49 @@ func (s *session) buildDB() (datalog.Database, error) {
 // method itself does not touch derivedDB/derivedProv, matching
 // evaluateSnapshot's lock-free contract.
 func (s *session) evaluate(ctx context.Context) (db datalog.Database, prov *seminaive.Provenance, err error) {
-	ruleset, engineOpts, edb, _, err := s.snapshotForEvaluate()
+	snap, err := s.snapshotForEvaluate()
 	if err != nil {
 		return nil, nil, err
 	}
-	return evaluateSnapshot(ctx, ruleset, engineOpts, edb, s.provenanceEnabled)
+	defer snap.close()
+	return evaluateSnapshot(ctx, snap.ruleset, snap.engineOpts, snap.db, s.provenanceEnabled)
 }
 
-// snapshotForEvaluate captures the state evaluate() needs — the ruleset,
-// engine options, the EDB snapshot, and the generation counter — so a caller
-// can run the expensive Compile+Transform (evaluateSnapshot) with no lock
-// held, mirroring prepareSchema/setSchema's split (mcp.go's setSchema: the
-// fix for set_schema previously holding h.mu across a full data reload).
-// Run (rules_editor.go's handleRulesRun) is this pattern's other caller: it
-// previously held wb.h.mu across evaluate's entire Transform, freezing every
-// page load, SSE connect, and MCP call for up to the resolved --eval-timeout
-// (mcpHandlers.evalContext, sandbox.go). gen is
-// session.gen as of this snapshot; a caller that wants to write a freshly
-// computed result back into derivedDB should only do so if the session's
-// CURRENT gen still equals the gen returned here — otherwise a set_schema/
-// set_rules/loadData landed while the Transform ran lock-free, and the
-// result reflects a ruleset/schema/data that no longer exists (same
-// reasoning as querySnapshot's gen field). Callers that share the session
-// across goroutines must hold their lock around this call only.
-func (s *session) snapshotForEvaluate() (ruleset syntax.Ruleset, engineOpts []seminaive.Option, db datalog.Database, gen uint64, err error) {
-	db, err = s.buildDB()
-	if err != nil {
-		return syntax.Ruleset{}, nil, nil, 0, err
+// evalSnapshot pins the session state and refCountedCloser for one lock-free
+// evaluation or explain pass, ensuring a concurrent Parquet reload or shutdown
+// cannot close the backing database while evaluation or Provenance.Explain* is
+// still in flight. Callers must call close() when finished.
+type evalSnapshot struct {
+	ruleset    syntax.Ruleset
+	engineOpts []seminaive.Option
+	db         datalog.Database
+	gen        uint64
+	release    func()
+}
+
+func (es *evalSnapshot) close() {
+	if es.release != nil {
+		es.release()
+		es.release = nil
 	}
-	return syntax.Ruleset{Rules: s.rules, AggRules: s.aggRules, Lattices: s.lattices}, s.engineOpts, db, s.gen, nil
+}
+
+func (s *session) snapshotForEvaluate() (evalSnapshot, error) {
+	db, err := s.buildDB()
+	if err != nil {
+		return evalSnapshot{}, err
+	}
+	return evalSnapshot{
+		ruleset: syntax.Ruleset{
+			Rules:    append([]syntax.Rule(nil), s.rules...),
+			AggRules: append([]syntax.AggregateRule(nil), s.aggRules...),
+			Lattices: append([]syntax.LatticeDecl(nil), s.lattices...),
+		},
+		engineOpts: s.engineOpts,
+		db:         db,
+		gen:        s.gen,
+		release:    s.dataCloser.acquire(),
+	}, nil
 }
 
 // evaluateSnapshot is evaluate's lock-free half: Compile+Transform against
@@ -1035,9 +1079,9 @@ func (s *session) snapshotForQuery() (querySnapshot, error) {
 		return querySnapshot{}, err
 	}
 	return querySnapshot{
-		rules:       s.rules,
-		aggRules:    s.aggRules,
-		lattices:    s.lattices,
+		rules:       append([]syntax.Rule(nil), s.rules...),
+		aggRules:    append([]syntax.AggregateRule(nil), s.aggRules...),
+		lattices:    append([]syntax.LatticeDecl(nil), s.lattices...),
 		engineOpts:  s.engineOpts,
 		db:          db,
 		derived:     s.derivedDB,
@@ -1091,12 +1135,19 @@ func (s *session) runQuery(ctx context.Context, q *syntax.Query) (rows [][]datal
 // (stage one skipped, base = qs.db verbatim) left the query's own cross
 // product completely uncapped.
 func (qs *querySnapshot) runQuery(ctx context.Context, q *syntax.Query) (rows [][]datalog.Constant, vars []string, stats []seminaive.StratumStats, err error) {
-	if qs.db != nil {
-		rq, rerr := syntax.ResolveQueryNamedArgs(*q, datalog.NewDeclarationSet(qs.db.Declarations()))
+	if qs.db != nil || len(qs.lattices) > 0 {
+		var decls datalog.DeclarationSet
+		if qs.db != nil {
+			decls = datalog.NewDeclarationSet(qs.db.Declarations())
+		}
+		resolved, rerr := syntax.ResolveNamedArgs(syntax.Ruleset{
+			Queries:  []syntax.Query{*q},
+			Lattices: qs.lattices,
+		}, decls)
 		if rerr != nil {
 			return nil, nil, nil, rerr
 		}
-		q = &rq
+		q = &resolved.Queries[0]
 	}
 	vars = extractNamedVars(q.Body)
 
@@ -1220,18 +1271,19 @@ func (s *session) explainProvenance(ctx context.Context) (*seminaive.Provenance,
 		return s.derivedProv, true, nil
 	}
 
-	ruleset, engineOpts, db, snapGen, err := s.snapshotForEvaluate()
+	snap, err := s.snapshotForEvaluate()
 	if err != nil {
 		return nil, false, err
 	}
-	out, prov, err := evaluateSnapshot(ctx, ruleset, engineOpts, db, true)
+	defer snap.close()
+	out, prov, err := evaluateSnapshot(ctx, snap.ruleset, snap.engineOpts, snap.db, true)
 	if err != nil {
 		return nil, false, err
 	}
 	// Cache beside the generation it was computed against, exactly like
 	// Run/query's cold path — a mutation landing while this Transform ran
 	// must not resurrect a stale ruleset's derivedDB/derivedProv pair.
-	if s.gen == snapGen {
+	if s.gen == snap.gen {
 		s.derivedDB = out
 		s.derivedProv = prov
 	}

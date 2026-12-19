@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strconv"
@@ -221,11 +222,11 @@ func (h *mcpHandlers) predicateDeps(in predicateDepsInput) (predicateDepsOutput,
 	}
 
 	// What depends on this predicate: every rule/aggregate-rule group whose
-	// BODY references (name, arity) in any position.
+	// BODY references (name, arity) in any position (including named-column atoms).
 	seenBodyGroups := map[groupKey]bool{}
 	for _, r := range h.sess.rules {
 		for _, atom := range r.Body {
-			if atom.Pred == name && len(atom.Terms) == arity {
+			if atom.Pred == name && h.sess.atomArity(atom) == arity {
 				k := groupKey{Head: r.Head.Pred, Arity: len(r.Head.Terms)}
 				if !seenBodyGroups[k] {
 					seenBodyGroups[k] = true
@@ -237,7 +238,7 @@ func (h *mcpHandlers) predicateDeps(in predicateDepsInput) (predicateDepsOutput,
 	}
 	for _, ar := range h.sess.aggRules {
 		for _, atom := range ar.Body {
-			if atom.Pred == name && len(atom.Terms) == arity {
+			if atom.Pred == name && h.sess.atomArity(atom) == arity {
 				k := groupKey{Head: ar.Head.Pred, Arity: len(ar.Head.Terms)}
 				if !seenBodyGroups[k] {
 					seenBodyGroups[k] = true
@@ -322,7 +323,7 @@ func predicateKnown(s *session, name string, arity int) bool {
 			return true
 		}
 		for _, atom := range r.Body {
-			if atom.Pred == name && len(atom.Terms) == arity {
+			if atom.Pred == name && s.atomArity(atom) == arity {
 				return true
 			}
 		}
@@ -332,7 +333,7 @@ func predicateKnown(s *session, name string, arity int) bool {
 			return true
 		}
 		for _, atom := range ar.Body {
-			if atom.Pred == name && len(atom.Terms) == arity {
+			if atom.Pred == name && s.atomArity(atom) == arity {
 				return true
 			}
 		}
@@ -388,6 +389,11 @@ type explainFactOutput struct {
 	// -- Kind == "derived" --
 	Rule        string               `json:"rule,omitempty"`         // the deriving rule's source text
 	Doc         string               `json:"doc,omitempty"`          // the rule's %% doc text, if any
+	RuleSource  string               `json:"rule_source,omitempty"`  // file path of the deriving rule, when loaded from disk
+	RuleLine    int                  `json:"rule_line,omitempty"`    // 1-based line number of the deriving rule, when known
+	Aggregate   bool                 `json:"aggregate,omitempty"`    // true when derived by an aggregate rule
+	GroupCount  int                  `json:"group_count,omitempty"`  // total contributing solutions when Aggregate is true
+	Sampled     bool                 `json:"sampled,omitempty"`      // true when premises represent a capped sample of GroupCount
 	RuleAddress *ruleGroupAddress    `json:"rule_address,omitempty"` // the editable address of the group that defines Rule
 	Premises    []explainFactPremise `json:"premises,omitempty"`     // body facts one level down (not recursively explained)
 
@@ -442,10 +448,11 @@ func (h *mcpHandlers) explainFact(ctx context.Context, in explainFactInput) (exp
 
 	h.mu.Lock()
 	provEnabled := h.sess.provenanceEnabled
-	ruleset, engineOpts, db, snapGen, buildErr := h.sess.snapshotForEvaluate()
+	snap, buildErr := h.sess.snapshotForEvaluate()
 	cachedProv := h.sess.derivedProv
 	cachedDB := h.sess.derivedDB
 	h.mu.Unlock()
+	defer snap.close()
 	if !provEnabled {
 		return explainFactOutput{}, fmt.Errorf("explain_fact: this session was not started with provenance enabled")
 	}
@@ -457,14 +464,14 @@ func (h *mcpHandlers) explainFact(ctx context.Context, in explainFactInput) (exp
 	if cachedDB == nil || cachedProv == nil {
 		// Cold path, mirroring explain's (mcp.go): no cached base fixpoint yet,
 		// so compute one and cache it back under the same gen guard.
-		out, fresh, err := evaluateSnapshot(ctx, ruleset, engineOpts, db, true)
+		out, fresh, err := evaluateSnapshot(ctx, snap.ruleset, snap.engineOpts, snap.db, true)
 		if err != nil {
 			return explainFactOutput{}, err
 		}
 		prov = fresh
-		if err := h.checkFactCap(out); err == nil {
+		if err := h.checkFactCapContext(ctx, out); err == nil {
 			h.mu.Lock()
-			if h.sess.gen == snapGen {
+			if h.sess.gen == snap.gen {
 				h.sess.derivedDB = out
 				h.sess.derivedProv = fresh
 			}
@@ -482,7 +489,11 @@ func (h *mcpHandlers) explainFact(ctx context.Context, in explainFactInput) (exp
 			fact = d.Fact
 		}
 	} else {
-		d, found = prov.Explain(fact)
+		var expErr error
+		d, found, expErr = prov.ExplainContext(ctx, fact)
+		if expErr != nil {
+			return explainFactOutput{}, fmt.Errorf("explain_fact: %w", expErr)
+		}
 	}
 	if !found {
 		return explainFactOutput{Exists: false}, nil
@@ -501,19 +512,56 @@ func (h *mcpHandlers) explainFact(ctx context.Context, in explainFactInput) (exp
 // one-step Derivation. Callers must hold h.mu.
 func (h *mcpHandlers) explainDerivedFactLocked(prov *seminaive.Provenance, d seminaive.Derivation) explainFactOutput {
 	addr := h.ruleGroupAddressFor(groupKey{Head: d.Fact.Name, Arity: len(d.Fact.Terms)})
-	premises := make([]explainFactPremise, len(d.Body))
-	for i, b := range d.Body {
+	// If the deriving rule came from a known file outside the editable group
+	// file (e.g. a read-only base rule file or store Extra), do not falsely
+	// claim the editable group file owns it.
+	if d.RuleSource != "" && addr.File != "" && h.rules != nil {
+		if filepath.Clean(d.RuleSource) != filepath.Clean(filepath.Join(h.rules.Dir, addr.File)) {
+			addr.File = ""
+		}
+	}
+	addPremise := func(b seminaive.Derivation, seen map[string]bool, out *[]explainFactPremise) {
 		var fkStr string
 		if fk, ok := prov.FactKey(b.Fact); ok {
 			fkStr = strconv.FormatUint(fk, 16)
 		}
-		premises[i] = explainFactPremise{Fact: formatFactLiteral(b.Fact), FactKey: fkStr, Base: b.Base}
+		lit := formatFactLiteral(b.Fact)
+		dedupKey := fkStr
+		if dedupKey == "" {
+			dedupKey = lit
+		}
+		if seen[dedupKey] {
+			return
+		}
+		seen[dedupKey] = true
+		*out = append(*out, explainFactPremise{Fact: lit, FactKey: fkStr, Base: b.Base})
+	}
+	var premises []explainFactPremise
+	seen := make(map[string]bool)
+	if d.Aggregate {
+		// For aggregate derivations, d.Body holds synthetic sample container
+		// nodes whose own Fact repeats the aggregate head; the actual body
+		// premises live one level deeper in sample.Body.
+		for _, sample := range d.Body {
+			for _, b := range sample.Body {
+				addPremise(b, seen, &premises)
+			}
+		}
+	} else {
+		for _, b := range d.Body {
+			addPremise(b, seen, &premises)
+		}
 	}
 	return explainFactOutput{
 		Exists:      true,
 		Kind:        "derived",
 		Rule:        d.Rule,
 		Doc:         d.Doc,
+		RuleSource:  d.RuleSource,
+		RuleLine:    d.RuleLine,
+		Aggregate:   d.Aggregate,
+		GroupCount:  d.GroupCount,
+		Sampled:     d.Sampled,
 		RuleAddress: &addr,
 		Premises:    premises,
 	}

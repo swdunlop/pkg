@@ -53,10 +53,11 @@ func newREPL(opts ...seminaive.Option) *repl {
 	return r
 }
 
-// isDatalogDirective reports whether text begins with a Datalog schema
-// directive (such as ".lattice ...") rather than a REPL dot-command.
+// isDatalogDirective reports whether text begins with a Datalog schema/file
+// directive (such as ".lattice ..." or ".include ...") rather than a REPL dot-command.
 func isDatalogDirective(text string) bool {
-	return strings.HasPrefix(text, ".lattice ") || strings.HasPrefix(text, ".lattice\t")
+	return strings.HasPrefix(text, ".lattice ") || strings.HasPrefix(text, ".lattice\t") ||
+		strings.HasPrefix(text, ".include ") || strings.HasPrefix(text, ".include\t")
 }
 
 // isStatementComplete reports whether the accumulated input is a complete
@@ -267,6 +268,9 @@ func (r *repl) execStatement(text string) error {
 		r.derivedProv = nil
 		r.gen++
 		fmt.Fprintf(r.out, "  lattice: %s\n", v.String())
+
+	case *syntax.IncludeDecl:
+		return cmdLoad(r, v.Path)
 
 	case *syntax.Query:
 		return r.execQuery(v)

@@ -8,6 +8,7 @@ import (
 	"io"
 	"sort"
 	"sync"
+	"sync/atomic"
 )
 
 // ByteRange identifies a half-open byte interval [Offset, Offset+Length).
@@ -98,6 +99,7 @@ type Budget struct {
 	limit  int64
 	total  int64
 	caches map[*Cache]struct{}
+	clock  atomic.Uint64
 }
 
 // NewBudget creates a shared byte budget. Values <= 0 default to 64 MiB.
@@ -121,19 +123,45 @@ func (b *Budget) Bytes() int64 {
 	return b.total
 }
 
-func (b *Budget) account(c *Cache, added int64) {
+// Remove detaches c from b and subtracts any bytes c was contributing to b.
+// Called by [Cache.Close] so closed caches do not remain pinned in b.
+func (b *Budget) Remove(c *Cache) {
+	if b == nil || c == nil {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if _, ok := b.caches[c]; !ok {
+		return
+	}
+	freed := c.clearAll()
+	delete(b.caches, c)
+	b.total -= freed
+	if b.total < 0 {
+		b.total = 0
+	}
+}
+
+func (b *Budget) account(caller *Cache, added int64) {
 	if added == 0 {
 		return
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.caches[c] = struct{}{}
+	b.caches[caller] = struct{}{}
 	b.total += added
 	for b.total > b.limit {
 		var victim *Cache
 		var oldestUse uint64
 		for cand := range b.caches {
-			use, ok := cand.peekOldest()
+			// Protect the caller's own last remaining extent (the range it
+			// just inserted), while allowing idle sibling caches to be evicted
+			// down to zero extents so N-file fleets cannot bypass b.limit.
+			minKeep := 0
+			if cand == caller {
+				minKeep = 1
+			}
+			use, ok := cand.peekOldest(minKeep)
 			if !ok {
 				continue
 			}
@@ -145,7 +173,11 @@ func (b *Budget) account(c *Cache, added int64) {
 		if victim == nil {
 			break
 		}
-		freed := victim.evictOldest()
+		minKeep := 0
+		if victim == caller {
+			minKeep = 1
+		}
+		freed := victim.evictOldest(minKeep)
 		if freed == 0 {
 			break
 		}
@@ -170,12 +202,50 @@ type Cache struct {
 var _ Source = (*Cache)(nil)
 
 // NewCache creates a Cache over src.
+//
+// Lifecycle: Cache retains src for its lifetime, invokes src.ReadAt (and
+// [BatchReader.ReadRanges] when implemented) concurrently, and NEVER closes
+// src. The caller retains closing ownership of src and should call [Cache.Close]
+// when discarding a Cache participating in a shared [Budget] so its cached
+// extents and budget registration are released.
 func NewCache(src Source, opts Options) *Cache {
 	return &Cache{
 		src:  src,
 		size: src.Size(),
 		opts: opts.withDefaults(),
 	}
+}
+
+// Close releases all cached extents held by c and unregisters c from any
+// shared [Budget]. Close does not close the underlying [Source]; the caller
+// owns closing src.
+func (c *Cache) Close() error {
+	if c == nil {
+		return nil
+	}
+	if c.opts.Budget != nil {
+		c.opts.Budget.Remove(c)
+		return nil
+	}
+	c.clearAll()
+	return nil
+}
+
+func (c *Cache) clearAll() int64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	freed := c.cachedBytes
+	c.extents = nil
+	c.cachedBytes = 0
+	return freed
+}
+
+func (c *Cache) nextClockLocked() uint64 {
+	if c.opts.Budget != nil {
+		return c.opts.Budget.clock.Add(1)
+	}
+	c.clock++
+	return c.clock
 }
 
 // Size implements Source.
@@ -314,6 +384,7 @@ func (c *Cache) ReadAtContext(ctx context.Context, p []byte, off int64) (int, er
 	}
 	c.mu.Unlock()
 
+	var copied int
 	if len(coalesced) > 0 {
 		chunks, err := c.fetchBatch(ctx, coalesced)
 		if err != nil {
@@ -324,6 +395,9 @@ func (c *Cache) ReadAtContext(ctx context.Context, p []byte, off int64) (int, er
 		for i, r := range coalesced {
 			added += c.insertExtentLocked(r.Offset, chunks[i])
 		}
+		// Copy into caller's buffer BEFORE eviction/Budget.account can evict
+		// the freshly inserted extents under a tight cache budget.
+		copied = c.copyFromCacheLocked(p[:want], off)
 		if c.opts.Budget == nil {
 			c.evictLocked()
 		}
@@ -331,21 +405,24 @@ func (c *Cache) ReadAtContext(ctx context.Context, p []byte, off int64) (int, er
 		if c.opts.Budget != nil {
 			c.opts.Budget.account(c, added)
 		}
+	} else {
+		c.mu.Lock()
+		copied = c.copyFromCacheLocked(p[:want], off)
+		c.mu.Unlock()
 	}
 
-	c.mu.Lock()
-	copied := c.copyFromCacheLocked(p[:want], off)
-	c.mu.Unlock()
-
 	if int64(copied) < want {
-		// Rare case: an extent was evicted immediately because MaxCacheBytes < want.
+		// Rare case: an extent was evicted concurrently before copyFromCacheLocked.
+		// Route through fetchBatch(ctx, ...) so ctx cancellation and BatchReader
+		// semantics are preserved (unlike raw c.src.ReadAt).
 		if err := ctx.Err(); err != nil {
 			return 0, err
 		}
-		n, err := c.src.ReadAt(p[:want], off)
-		if err != nil && err != io.EOF {
-			return n, err
+		chunks, err := c.fetchBatch(ctx, []ByteRange{{Offset: off, Length: want}})
+		if err != nil {
+			return 0, err
 		}
+		n := copy(p[:want], chunks[0])
 		if int64(n) < want {
 			return n, io.ErrUnexpectedEOF
 		}
@@ -574,7 +651,7 @@ func (c *Cache) insertExtentLocked(offset int64, data []byte) int64 {
 	if len(data) == 0 {
 		return 0
 	}
-	c.clock++
+	tick := c.nextClockLocked()
 	// Trim any overlap against existing extents (defensive against concurrent
 	// Prefetch/ReadAt races).
 	segs := c.subtractCachedLocked([]ByteRange{{Offset: offset, Length: int64(len(data))}})
@@ -589,7 +666,7 @@ func (c *Cache) insertExtentLocked(offset int64, data []byte) int64 {
 			segBytes = make([]byte, seg.Length)
 			copy(segBytes, data[sliceStart:sliceStart+seg.Length])
 		}
-		ext := cachedExtent{offset: seg.Offset, data: segBytes, lastUse: c.clock}
+		ext := cachedExtent{offset: seg.Offset, data: segBytes, lastUse: tick}
 		idx := sort.Search(len(c.extents), func(i int) bool {
 			return c.extents[i].offset >= ext.offset
 		})
@@ -602,10 +679,10 @@ func (c *Cache) insertExtentLocked(offset int64, data []byte) int64 {
 	return added
 }
 
-func (c *Cache) peekOldest() (uint64, bool) {
+func (c *Cache) peekOldest(minKeep int) (uint64, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if len(c.extents) <= 1 {
+	if len(c.extents) <= minKeep {
 		return 0, false
 	}
 	oldest := c.extents[0].lastUse
@@ -617,10 +694,10 @@ func (c *Cache) peekOldest() (uint64, bool) {
 	return oldest, true
 }
 
-func (c *Cache) evictOldest() int64 {
+func (c *Cache) evictOldest(minKeep int) int64 {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if len(c.extents) <= 1 {
+	if len(c.extents) <= minKeep {
 		return 0
 	}
 	victim := 0
@@ -649,7 +726,7 @@ func (c *Cache) evictLocked() {
 }
 
 func (c *Cache) copyFromCacheLocked(dst []byte, off int64) int {
-	c.clock++
+	tick := c.nextClockLocked()
 	wantEnd := off + int64(len(dst))
 	idx := sort.Search(len(c.extents), func(i int) bool {
 		return c.extents[i].end() > off
@@ -661,7 +738,7 @@ func (c *Cache) copyFromCacheLocked(dst []byte, off int64) int {
 		if ext.offset > cur {
 			break // gap: incomplete cache coverage
 		}
-		ext.lastUse = c.clock
+		ext.lastUse = tick
 		srcStart := cur - ext.offset
 		take := min(wantEnd, ext.end()) - cur
 		copy(dst[copied:copied+int(take)], ext.data[srcStart:srcStart+take])

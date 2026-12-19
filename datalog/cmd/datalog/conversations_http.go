@@ -40,6 +40,10 @@ func (wb *workbench) handleRoot(w http.ResponseWriter, r *http.Request) {
 // rail is the recovery affordance.
 func (wb *workbench) handleConversationPage(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	if !validConversationID(id) {
+		http.Error(w, "invalid conversation id", http.StatusBadRequest)
+		return
+	}
 	if wb.conversations == nil {
 		http.Error(w, "conversations unavailable (see server log)", http.StatusServiceUnavailable)
 		return
@@ -164,6 +168,10 @@ func (wb *workbench) handleConversationCreate(w http.ResponseWriter, r *http.Req
 // in the rail's delete form.
 func (wb *workbench) handleConversationDelete(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	if !validConversationID(id) {
+		http.Error(w, "invalid conversation id", http.StatusBadRequest)
+		return
+	}
 	if wb.conversations == nil {
 		http.Error(w, "conversations unavailable (see server log)", http.StatusServiceUnavailable)
 		return
@@ -201,6 +209,10 @@ type sendSignals struct {
 // entries, and errors all travel the bus.
 func (wb *workbench) handleConversationSend(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	if !validConversationID(id) {
+		http.Error(w, "invalid conversation id", http.StatusBadRequest)
+		return
+	}
 
 	var sig sendSignals
 	decodeErr := datastar.Decode(&sig, r)
@@ -307,7 +319,18 @@ func (wb *workbench) handleConversationSend(w http.ResponseWriter, r *http.Reque
 	// bearer token) stays deferred per the feature doc's risk note.
 	promptText = wb.frameModePreamble(driver, id, info.Mode, promptText)
 
+	wb.reevalMu.Lock()
+	if wb.closing.Load() {
+		wb.reevalMu.Unlock()
+		done()
+		wb.endBusy("agent")
+		return
+	}
+	wb.bgWG.Add(1)
+	wb.reevalMu.Unlock()
+
 	go func() {
+		defer wb.bgWG.Done()
 		defer done()
 		defer wb.endBusy("agent")
 		wb.runAgentTurn(jobCtx, driver, promptText, id)
@@ -351,8 +374,12 @@ func (wb *workbench) conversationDriver(id string, mode conversationMode) (agent
 		_ = wb.agent.Close()
 		wb.agent = nil
 	}
+	sessPath, err := wb.conversations.sessionPath(id)
+	if err != nil {
+		return nil, err
+	}
 	consent := newConsentGate(wb, id)
-	k, err := newConversationKit(context.Background(), wb.agentCfg, wb.h, wb.conversations.sessionPath(id), mode, consent)
+	k, err := newConversationKit(context.Background(), wb.agentCfg, wb.h, sessPath, mode, consent)
 	if err != nil {
 		return nil, err
 	}

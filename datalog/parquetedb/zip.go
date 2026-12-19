@@ -25,14 +25,19 @@ func OpenZip(ctx context.Context, cfg Config, zipPath string, opts Options) (*Da
 		return nil, err
 	}
 	opts = opts.withDefaults()
-	zr, err := zip.OpenReader(zipPath)
+	rawFile, err := os.Open(zipPath)
 	if err != nil {
 		return nil, fmt.Errorf("parquetedb: open zip %s: %w", zipPath, err)
 	}
-	rawFile, err := os.Open(zipPath)
+	info, err := rawFile.Stat()
 	if err != nil {
-		_ = zr.Close()
-		return nil, fmt.Errorf("parquetedb: open zip backing file %s: %w", zipPath, err)
+		_ = rawFile.Close()
+		return nil, fmt.Errorf("parquetedb: stat zip %s: %w", zipPath, err)
+	}
+	zr, err := zip.NewReader(rawFile, info.Size())
+	if err != nil {
+		_ = rawFile.Close()
+		return nil, fmt.Errorf("parquetedb: open zip %s: %w", zipPath, err)
 	}
 
 	byName := make(map[string]*zip.File, len(zr.File))
@@ -43,7 +48,6 @@ func OpenZip(ctx context.Context, cfg Config, zipPath string, opts Options) (*Da
 	resolved, err := resolveZipGlobs(cfg, zr.File)
 	if err != nil {
 		_ = rawFile.Close()
-		_ = zr.Close()
 		return nil, err
 	}
 
@@ -89,10 +93,9 @@ func OpenZip(ctx context.Context, cfg Config, zipPath string, opts Options) (*Da
 	db, err := OpenSources(ctx, resolved, opener, opts)
 	if err != nil {
 		_ = rawFile.Close()
-		_ = zr.Close()
 		return nil, err
 	}
-	db.extraClosers = append(db.extraClosers, rawFile, zr)
+	db.extraClosers = append(db.extraClosers, rawFile)
 	return db, nil
 }
 
@@ -131,7 +134,7 @@ func resolveZipGlobs(cfg Config, files []*zip.File) (Config, error) {
 		var parts []PartitionEntry
 		for _, zf := range files {
 			name := path.Clean(zf.Name)
-			if strings.HasPrefix(name, prefix) && strings.HasSuffix(name, suffix) {
+			if len(name) >= len(prefix)+len(suffix) && strings.HasPrefix(name, prefix) && strings.HasSuffix(name, suffix) {
 				key := strings.TrimSuffix(strings.TrimPrefix(name, prefix), suffix)
 				if key != "" && !strings.Contains(key, "/") {
 					parts = append(parts, PartitionEntry{

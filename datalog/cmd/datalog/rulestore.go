@@ -143,6 +143,9 @@ func splitRuleset(rs syntax.Ruleset) (map[groupKey]*ruleGroup, []groupKey, error
 		return nil, nil, fmt.Errorf("rules store: %d embedded query statement(s) ('?') cannot be imported into "+
 			"a rule group file; remove them (use the REPL or the query tool to run queries) and re-import", len(rs.Queries))
 	}
+	if len(rs.Includes) > 0 {
+		return nil, nil, fmt.Errorf("rules store: .include directive %q is not allowed inside a managed rule group file", rs.Includes[0].Path)
+	}
 	if len(rs.Warnings) > 0 {
 		return nil, nil, fmt.Errorf("rules store: %d detached '%%%%' doc comment block(s) found; the rule store "+
 			"forbids free-floating file-level comments -- attach each block to the statement immediately "+
@@ -345,14 +348,20 @@ func (rs *ruleStore) export() string {
 // task) can rely on "validate everything, then swap" to keep the last-good
 // store in place when an in-progress edit is only half-written.
 //
-// Per file, in addition to splitRuleset's own rejections (embedded queries,
-// detached '%%' doc blocks), loadRuleStore requires:
+// loadRuleStore reads every "*.dl" file directly inside dir (non-recursive),
+// sorted by filename, parses each, and validates it into a ruleStore.
+// All-or-nothing: any single file's failure aborts the whole load with an
+// error naming that file, so fsnotify-triggered reloads can keep the last-good
+// store in place when an in-progress edit is only half-written.
 //
-//   - the filename parses as a valid group key (parseGroupFilename);
-//   - every statement in the file has EXACTLY that head (both predicate
-//     name and arity) — a file is not allowed to contain a mix of heads,
-//     or a head that doesn't match its own filename, since the filename
-//     IS the group's identity in this store.
+// Files whose name matches <head>_<arity>.dl are managed rule groups (editable
+// via get/put/delete_rule_group): they must use their canonical filename, have
+// no embedded queries/includes/detached doc comments, and contain only
+// statements for that exact (head, arity).
+//
+// Any other *.dl file in dir (for example a technique-named multi-head file
+// like active_setup.dl) is loaded as a read-only extra file (Extras), confined
+// to dir via os.OpenRoot + syntax.LoadFS so any .include stays inside dir.
 func loadRuleStore(dir string) (*ruleStore, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -360,6 +369,7 @@ func loadRuleStore(dir string) (*ruleStore, error) {
 	}
 
 	var names []string
+	topLevel := make(map[string]bool)
 	for _, e := range entries {
 		if e.IsDir() {
 			continue
@@ -368,8 +378,16 @@ func loadRuleStore(dir string) (*ruleStore, error) {
 			continue
 		}
 		names = append(names, e.Name())
+		topLevel[e.Name()] = true
 	}
 	sort.Strings(names)
+
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, fmt.Errorf("rules store: opening %s: %w", dir, err)
+	}
+	defer root.Close()
+	dirFS := root.FS()
 
 	rs := &ruleStore{Dir: dir, Groups: map[groupKey]*ruleStoreGroup{}}
 	for _, name := range names {
@@ -378,17 +396,44 @@ func loadRuleStore(dir string) (*ruleStore, error) {
 		if err != nil {
 			// Non-<head>_<arity>.dl file (e.g. a technique-named file like
 			// active_setup.dl that may contain multiple heads): load it as a
-			// read-only extra file alongside managed group files.
-			data, rerr := os.ReadFile(full)
+			// read-only extra file confined to dir via os.Root + syntax.LoadFS.
+			data, rerr := root.ReadFile(name)
 			if rerr != nil {
 				return nil, fmt.Errorf("rules store: reading %s: %w", name, rerr)
 			}
-			ruleset, perr := syntax.LoadFile(full)
+			ruleset, perr := syntax.LoadFS(dirFS, name)
 			if perr != nil {
 				return nil, fmt.Errorf("rules store: %s: %w", name, perr)
 			}
 			if rerr := validateNoReservedPred(ruleset); rerr != nil {
 				return nil, fmt.Errorf("rules store: %s: %w", name, rerr)
+			}
+			// Reject .include targeting another top-level .dl file in the same
+			// store directory (which is already loaded directly by this loop)
+			// to prevent silent duplicate rules or duplicate .lattice errors.
+			checkSiblings := func(src string) error {
+				if src != "" && src != name && topLevel[src] {
+					return fmt.Errorf("rules store: %s: .include %q duplicates a top-level file already loaded from %s", name, src, dir)
+				}
+				return nil
+			}
+			for i := range ruleset.Rules {
+				if err := checkSiblings(ruleset.Rules[i].Source); err != nil {
+					return nil, err
+				}
+				ruleset.Rules[i].Source = filepath.Join(dir, ruleset.Rules[i].Source)
+			}
+			for i := range ruleset.AggRules {
+				if err := checkSiblings(ruleset.AggRules[i].Source); err != nil {
+					return nil, err
+				}
+				ruleset.AggRules[i].Source = filepath.Join(dir, ruleset.AggRules[i].Source)
+			}
+			for i := range ruleset.Lattices {
+				if err := checkSiblings(ruleset.Lattices[i].Source); err != nil {
+					return nil, err
+				}
+				ruleset.Lattices[i].Source = filepath.Join(dir, ruleset.Lattices[i].Source)
 			}
 			rs.Extras = append(rs.Extras, ruleStoreExtra{
 				File:     name,
@@ -465,6 +510,9 @@ func loadRuleStore(dir string) (*ruleStore, error) {
 			Lattices: g.Lattices,
 		}
 		rs.Order = append(rs.Order, key)
+	}
+	if err := checkFilenameCollisions(rs.Order); err != nil {
+		return nil, err
 	}
 	return rs, nil
 }

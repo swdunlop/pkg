@@ -53,8 +53,10 @@ type PushdownQuery struct {
 //
 // Evaluators such as seminaive skip eager full-table loading for inputs
 // implementing PushdownDatabase, instead calling QueryPushdown lazily per
-// stratum and returning a layered output database that delegates untouched EDB
-// predicates back to the PushdownDatabase.
+// stratum and returning a layered output database (and optional provenance
+// recorder) that retains input and delegates untouched EDB predicates back to
+// it. Callers must keep the PushdownDatabase open for as long as the output
+// database or its provenance may still be queried.
 type PushdownDatabase interface {
 	Database
 

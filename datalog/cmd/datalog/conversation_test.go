@@ -116,7 +116,11 @@ func TestConversationCreateListDeleteRoundTrip(t *testing.T) {
 	// Append a message directly through the session file the same way a
 	// real turn would (agent.go's kitDriver.Prompt calls
 	// sm.AppendMessage as part of PromptResult) — Get must see it.
-	appendUserMessage(t, cm.sessionPath(info.ID), "hello there")
+	p, err := cm.sessionPath(info.ID)
+	if err != nil {
+		t.Fatalf("sessionPath: %v", err)
+	}
+	appendUserMessage(t, p, "hello there")
 
 	got, err := cm.Get(info.ID)
 	if err != nil {
@@ -173,7 +177,11 @@ func TestConversationCreatedStaysFixed(t *testing.T) {
 	}
 
 	time.Sleep(20 * time.Millisecond)
-	appendUserMessage(t, cm.sessionPath(info.ID), "hello")
+	p, err := cm.sessionPath(info.ID)
+	if err != nil {
+		t.Fatalf("sessionPath: %v", err)
+	}
+	appendUserMessage(t, p, "hello")
 
 	got, err := cm.Get(info.ID)
 	if err != nil {
@@ -202,20 +210,28 @@ func TestConversationListNewestFirst(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Create first: %v", err)
 	}
-	appendUserMessage(t, cm.sessionPath(first.ID), "first")
+	firstPath, err := cm.sessionPath(first.ID)
+	if err != nil {
+		t.Fatalf("sessionPath first: %v", err)
+	}
+	appendUserMessage(t, firstPath, "first")
 	time.Sleep(20 * time.Millisecond) // ensure a distinguishable mtime
 
 	second, err := cm.Create(conversationModeQuery)
 	if err != nil {
 		t.Fatalf("Create second: %v", err)
 	}
-	appendUserMessage(t, cm.sessionPath(second.ID), "second")
+	secondPath, err := cm.sessionPath(second.ID)
+	if err != nil {
+		t.Fatalf("sessionPath second: %v", err)
+	}
+	appendUserMessage(t, secondPath, "second")
 	time.Sleep(20 * time.Millisecond)
 
 	// Touch "first" again so it becomes the newest despite being created
 	// earlier — this is the ordering behavior newest-by-Modified promises
 	// that newest-by-Created would get wrong.
-	appendUserMessage(t, cm.sessionPath(first.ID), "first again")
+	appendUserMessage(t, firstPath, "first again")
 
 	list, err := cm.List()
 	if err != nil {

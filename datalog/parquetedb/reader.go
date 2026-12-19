@@ -35,9 +35,16 @@ type inMemoryMarker interface {
 }
 
 // SourceOpener opens a [rangereader.Source] for a logical file path/key from
-// Config. If the returned source also implements [io.Closer], [Database.Close]
-// closes it. Callers supply this to plug in *os.File, zip archives, or an AWS
+// Config. Callers supply this to plug in *os.File, zip archives, or an AWS
 // S3 GetObject range client.
+//
+// Lifecycle: [OpenSources] retains every returned Source for the lifetime of
+// the [*Database] and invokes ReadAt / [rangereader.BatchReader.ReadRanges]
+// concurrently across queries. [Database.Close] closes each returned Source
+// that implements [io.Closer]. Note that if the opener pre-wraps an underlying
+// io.Closer inside a [*rangereader.Cache], Cache.Close releases cached extents
+// only and does not close the inner source; the caller remains responsible for
+// closing that inner source.
 type SourceOpener func(ctx context.Context, path string) (rangereader.Source, error)
 
 type fileHandle struct {
@@ -99,7 +106,14 @@ func (fh *fileHandle) ensureOpen(ctx context.Context, opener SourceOpener, cache
 		// parquet.OpenFile parses it from RAM.
 		if size >= 8 {
 			var trailer [8]byte
-			if n, rerr := cache.ReadAtContext(ctx, trailer[:], size-8); rerr == nil && n == 8 && string(trailer[4:8]) == "PAR1" {
+			n, rerr := cache.ReadAtContext(ctx, trailer[:], size-8)
+			if rerr != nil {
+				if closer != nil {
+					_ = closer.Close()
+				}
+				return nil, nil, fmt.Errorf("read trailer %s: %w", fh.path, rerr)
+			}
+			if n == 8 && string(trailer[4:8]) == "PAR1" {
 				footerLen := int64(binary.LittleEndian.Uint32(trailer[0:4]))
 				if footerLen > 0 && footerLen+8 <= size {
 					footerStart := size - 8 - footerLen
@@ -111,6 +125,12 @@ func (fh *fileHandle) ensureOpen(ctx context.Context, opener SourceOpener, cache
 					}
 				}
 			}
+		}
+		if err := ctx.Err(); err != nil {
+			if closer != nil {
+				_ = closer.Close()
+			}
+			return nil, nil, err
 		}
 		openSrc = cache
 	}
@@ -192,12 +212,24 @@ func (fh *fileHandle) resolveCols(pb *predBinding) ([]columnInfo, error) {
 func (fh *fileHandle) close() error {
 	fh.mu.Lock()
 	defer fh.mu.Unlock()
-	if fh.closer != nil {
-		err := fh.closer.Close()
-		fh.closer = nil
-		return err
+	var errs []error
+	if fh.cache != nil {
+		if err := fh.cache.Close(); err != nil {
+			errs = append(errs, err)
+		}
+		fh.cache = nil
 	}
-	return nil
+	if fh.closer != nil {
+		if err := fh.closer.Close(); err != nil {
+			errs = append(errs, err)
+		}
+		fh.closer = nil
+	}
+	fh.pf = nil
+	fh.rawSrc = nil
+	fh.resolvedCols = nil
+	fh.opened = false
+	return errors.Join(errs...)
 }
 
 type predBinding struct {
@@ -296,9 +328,9 @@ func (p *localFDPool) acquire(path string) (*fdEntry, error) {
 		_ = f.Close()
 		return e, nil
 	}
-	// Evict an idle LRU entry if we're at capacity.
-	var toClose *os.File
-	if len(p.open) >= p.maxFDs {
+	// Evict idle LRU entries until below capacity (draining any prior burst).
+	var toClose []*os.File
+	for len(p.open) >= p.maxFDs {
 		var victim *fdEntry
 		for _, cand := range p.open {
 			if cand.refs > 0 {
@@ -308,17 +340,18 @@ func (p *localFDPool) acquire(path string) (*fdEntry, error) {
 				victim = cand
 			}
 		}
-		if victim != nil {
-			delete(p.open, victim.path)
-			toClose = victim.f
+		if victim == nil {
+			break
 		}
+		delete(p.open, victim.path)
+		toClose = append(toClose, victim.f)
 	}
 	p.clock++
 	e := &fdEntry{path: path, f: f, refs: 1, lastUse: p.clock}
 	p.open[path] = e
 	p.mu.Unlock()
-	if toClose != nil {
-		_ = toClose.Close()
+	for _, cf := range toClose {
+		_ = cf.Close()
 	}
 	return e, nil
 }
@@ -408,7 +441,13 @@ func OpenLocal(ctx context.Context, cfg Config, baseDir string, opts Options) (*
 
 // OpenSources opens a Parquet EDB using a custom SourceOpener (such as s3sim,
 // an S3 GetObject range adapter, or a zip archive reader).
+//
+// Lifecycle: Database retains opener and every Source returned by opener until
+// [Database.Close] is called. Sources must be safe for concurrent reads.
 func OpenSources(ctx context.Context, cfg Config, opener SourceOpener, opts Options) (*Database, error) {
+	if opener == nil {
+		return nil, fmt.Errorf("parquetedb: nil SourceOpener")
+	}
 	if err := cfg.Validate(); err != nil {
 		return nil, fmt.Errorf("parquetedb: invalid config: %w", err)
 	}
@@ -556,8 +595,15 @@ func OpenSources(ctx context.Context, cfg Config, opener SourceOpener, opts Opti
 	return db, nil
 }
 
-// Close closes all opened backing file handles. Close is idempotent and waits
-// for any in-flight queries on db to complete before releasing file handles.
+// Close closes all opened backing file handles and releases cached extents
+// (including unregistering from any shared [rangereader.Budget]). Close is
+// idempotent and waits for any in-flight queries on db to complete before
+// releasing file handles.
+//
+// Callers must NOT call Close from inside an active [Database.Facts],
+// [Database.Query], or [Database.QueryPushdown] iteration loop (or before
+// calling stop on an [iter.Pull2] iterator), as active iterations hold a read
+// lock on db and calling Close would deadlock.
 func (db *Database) Close() error {
 	db.mu.Lock()
 	defer db.mu.Unlock()
@@ -1139,159 +1185,165 @@ func (db *Database) scanFile(
 			if err := ctx.Err(); err != nil {
 				return false, err
 			}
-			chunks := rowGroups[rgIdx].ColumnChunks()
-			ivs := survivingIntervals[rgIdx]
+			// Decode one row group inside a scoped func so defer closeAll()
+			// always closes openPages/reused even if yield panics.
+			stopped, rgErr := func() (bool, error) {
+				chunks := rowGroups[rgIdx].ColumnChunks()
+				ivs := survivingIntervals[rgIdx]
 
-			// Open one parquet.Pages per needed column for the entire RG, reusing
-			// any FilePages whose dictionary was already decoded in Tier 2.
-			reused := rgDictPages[rgIdx]
-			delete(rgDictPages, rgIdx)
-			openPages := make(map[int]parquet.Pages, len(neededIdx))
-			closeAll := func() {
-				for _, p := range openPages {
-					_ = p.Close()
-				}
-				for _, p := range reused {
-					_ = p.Close()
-				}
-			}
-			for _, ciIdx := range neededIdx {
-				ci := fileCols[ciIdx]
-				if ci.missing || ci.leafIndex >= len(chunks) {
-					continue
-				}
-				if fp, ok := reused[ci.leafIndex]; ok {
-					openPages[ciIdx] = fp
-					delete(reused, ci.leafIndex)
-				} else if fcc, ok := chunks[ci.leafIndex].(*parquet.FileColumnChunk); ok && ctxReader != nil {
-					openPages[ciIdx] = fcc.PagesFrom(ctxReader)
-				} else {
-					openPages[ciIdx] = chunks[ci.leafIndex].Pages()
-				}
-			}
-
-			for _, iv := range ivs {
-				for batchStart := iv.start; batchStart < iv.end; batchStart += decodeBatchRows {
-					if err := ctx.Err(); err != nil {
-						closeAll()
-						return false, err
+				// Open one parquet.Pages per needed column for the entire RG, reusing
+				// any FilePages whose dictionary was already decoded in Tier 2.
+				reused := rgDictPages[rgIdx]
+				delete(rgDictPages, rgIdx)
+				openPages := make(map[int]parquet.Pages, len(neededIdx))
+				closeAll := func() {
+					for _, p := range openPages {
+						_ = p.Close()
 					}
-					count := min(int64(decodeBatchRows), iv.end-batchStart)
-
-					// Read each needed column over [batchStart, batchStart+count).
-					scalarVals := make(map[int][]datalog.Constant, len(neededIdx))
-					var unnestVals [][]datalog.Constant
-
-					for _, ciIdx := range neededIdx {
-						ci := fileCols[ciIdx]
-						if ci.missing || ci.leafIndex >= len(chunks) {
-							if ciIdx == pb.unnestIdx {
-								unnestVals = make([][]datalog.Constant, count)
-							} else {
-								nulls := make([]datalog.Constant, count)
-								for k := range nulls {
-									nulls[k] = datalog.Null{}
-								}
-								scalarVals[ciIdx] = nulls
-							}
-							continue
-						}
-						pages := openPages[ciIdx]
-						if ciIdx == pb.unnestIdx {
-							lists, err := readRepeatedFromPages(pages, ci, batchStart, count)
-							if err != nil {
-								closeAll()
-								return false, fmt.Errorf("decode repeated column %s in %s: %w", ci.name, fh.path, err)
-							}
-							unnestVals = lists
-						} else {
-							vals, err := readScalarFromPages(pages, ci, batchStart, count)
-							if err != nil {
-								closeAll()
-								return false, fmt.Errorf("decode column %s in %s: %w", ci.name, fh.path, err)
-							}
-							scalarVals[ciIdx] = vals
-						}
+					for _, p := range reused {
+						_ = p.Close()
 					}
+				}
+				defer closeAll()
+				for _, ciIdx := range neededIdx {
+					ci := fileCols[ciIdx]
+					if ci.missing || ci.leafIndex >= len(chunks) {
+						continue
+					}
+					if fp, ok := reused[ci.leafIndex]; ok {
+						openPages[ciIdx] = fp
+						delete(reused, ci.leafIndex)
+					} else if fcc, ok := chunks[ci.leafIndex].(*parquet.FileColumnChunk); ok && ctxReader != nil {
+						openPages[ciIdx] = fcc.PagesFrom(ctxReader)
+					} else {
+						openPages[ciIdx] = chunks[ci.leafIndex].Pages()
+					}
+				}
 
-					// Emit matching rows.
-					for r := range int(count) {
-						skip := false
+				for _, iv := range ivs {
+					for batchStart := iv.start; batchStart < iv.end; batchStart += decodeBatchRows {
+						if err := ctx.Err(); err != nil {
+							return false, err
+						}
+						count := min(int64(decodeBatchRows), iv.end-batchStart)
+
+						// Read each needed column over [batchStart, batchStart+count).
+						scalarVals := make(map[int][]datalog.Constant, len(neededIdx))
+						var unnestVals [][]datalog.Constant
+
 						for _, ciIdx := range neededIdx {
-							if ciIdx == pb.unnestIdx {
+							ci := fileCols[ciIdx]
+							if ci.missing || ci.leafIndex >= len(chunks) {
+								if ciIdx == pb.unnestIdx {
+									unnestVals = make([][]datalog.Constant, count)
+								} else {
+									nulls := make([]datalog.Constant, count)
+									for k := range nulls {
+										nulls[k] = datalog.Null{}
+									}
+									scalarVals[ciIdx] = nulls
+								}
 								continue
 							}
-							val := scalarVals[ciIdx][r]
-							if pb.omitNull {
-								if _, isNull := val.(datalog.Null); isNull {
+							pages := openPages[ciIdx]
+							if ciIdx == pb.unnestIdx {
+								lists, err := readRepeatedFromPages(pages, ci, batchStart, count)
+								if err != nil {
+									return false, fmt.Errorf("decode repeated column %s in %s: %w", ci.name, fh.path, err)
+								}
+								unnestVals = lists
+							} else {
+								vals, err := readScalarFromPages(pages, ci, batchStart, count)
+								if err != nil {
+									return false, fmt.Errorf("decode column %s in %s: %w", ci.name, fh.path, err)
+								}
+								scalarVals[ciIdx] = vals
+							}
+						}
+
+						// Emit matching rows.
+						for r := range int(count) {
+							skip := false
+							for _, ciIdx := range neededIdx {
+								if ciIdx == pb.unnestIdx {
+									continue
+								}
+								val := scalarVals[ciIdx][r]
+								if pb.omitNull {
+									if _, isNull := val.(datalog.Null); isNull {
+										skip = true
+										break
+									}
+								}
+								if f := filterByColIdx[ciIdx]; f != nil && !f.matchValue(val) {
 									skip = true
 									break
 								}
 							}
-							if f := filterByColIdx[ciIdx]; f != nil && !f.matchValue(val) {
-								skip = true
-								break
+							if skip {
+								continue
 							}
-						}
-						if skip {
-							continue
-						}
 
-						if pb.unnestIdx >= 0 {
-							elems := unnestVals[r]
-							uf := filterByColIdx[pb.unnestIdx]
-							for _, elem := range elems {
-								if pb.omitNull {
-									if _, isNull := elem.(datalog.Null); isNull {
+							if pb.unnestIdx >= 0 {
+								elems := unnestVals[r]
+								uf := filterByColIdx[pb.unnestIdx]
+								for _, elem := range elems {
+									if pb.omitNull {
+										if _, isNull := elem.(datalog.Null); isNull {
+											continue
+										}
+									}
+									if uf != nil && !uf.matchValue(elem) {
 										continue
 									}
+									row := make([]datalog.Constant, pb.arity)
+									if pb.partitionColumn != "" {
+										row[0] = datalog.String(fh.key)
+									}
+									for ciIdx := range pb.cols {
+										if ciIdx == pb.unnestIdx {
+											if projMask[ciIdx] {
+												row[ciIdx+colOffset] = elem
+											} else {
+												row[ciIdx+colOffset] = datalog.Null{}
+											}
+										} else if projMask[ciIdx] {
+											row[ciIdx+colOffset] = scalarVals[ciIdx][r]
+										} else {
+											row[ciIdx+colOffset] = datalog.Null{}
+										}
+									}
+									if !yield(row, nil) {
+										return true, nil
+									}
 								}
-								if uf != nil && !uf.matchValue(elem) {
-									continue
-								}
+							} else {
 								row := make([]datalog.Constant, pb.arity)
 								if pb.partitionColumn != "" {
 									row[0] = datalog.String(fh.key)
 								}
 								for ciIdx := range pb.cols {
-									if ciIdx == pb.unnestIdx {
-										if projMask[ciIdx] {
-											row[ciIdx+colOffset] = elem
-										} else {
-											row[ciIdx+colOffset] = datalog.Null{}
-										}
-									} else if projMask[ciIdx] {
+									if projMask[ciIdx] {
 										row[ciIdx+colOffset] = scalarVals[ciIdx][r]
 									} else {
 										row[ciIdx+colOffset] = datalog.Null{}
 									}
 								}
 								if !yield(row, nil) {
-									closeAll()
 									return true, nil
 								}
-							}
-						} else {
-							row := make([]datalog.Constant, pb.arity)
-							if pb.partitionColumn != "" {
-								row[0] = datalog.String(fh.key)
-							}
-							for ciIdx := range pb.cols {
-								if projMask[ciIdx] {
-									row[ciIdx+colOffset] = scalarVals[ciIdx][r]
-								} else {
-									row[ciIdx+colOffset] = datalog.Null{}
-								}
-							}
-							if !yield(row, nil) {
-								closeAll()
-								return true, nil
 							}
 						}
 					}
 				}
+				return false, nil
+			}()
+			if rgErr != nil {
+				return false, rgErr
 			}
-			closeAll()
+			if stopped {
+				return true, nil
+			}
 		}
 	}
 	return false, nil
@@ -1423,6 +1475,9 @@ func resolveLocalGlobs(cfg Config, baseDir string) (Config, error) {
 				}
 			}
 			slashRel := filepath.ToSlash(rel)
+			if len(slashRel) < len(slashPrefix)+len(slashSuffix) || !strings.HasPrefix(slashRel, slashPrefix) || !strings.HasSuffix(slashRel, slashSuffix) {
+				continue
+			}
 			key := strings.TrimPrefix(slashRel, slashPrefix)
 			key = strings.TrimSuffix(key, slashSuffix)
 			parts = append(parts, PartitionEntry{Key: key, File: rel})
