@@ -54,6 +54,7 @@ func (wb *workbench) handleFacts(w http.ResponseWriter, r *http.Request) {
 	db, dbErr := wb.h.sess.evaluatedDB()
 	derived := isDerivedPredicate(wb.h.sess, name, arity)
 	provOK := wb.h.sess.provenanceEnabled
+	prov := wb.h.sess.derivedProv
 	decl, use := declarationForHeader(wb.h.sess, name, arity)
 	wb.h.mu.Unlock()
 	if dbErr != nil {
@@ -93,7 +94,7 @@ func (wb *workbench) handleFacts(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if i >= offset && len(page) < factsPageSize {
-			page = append(page, renderFactRow(name, arity, row, showWhy))
+			page = append(page, renderFactRow(name, arity, row, showWhy, prov))
 			if countedTotal && len(page) == factsPageSize {
 				break
 			}
@@ -149,6 +150,7 @@ func (wb *workbench) handleWhy(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("predicate")
 	arity, arityErr := strconv.Atoi(r.PathValue("arity"))
 	factText := r.URL.Query().Get("fact")
+	factKey := r.URL.Query().Get("key")
 
 	if _, err := datastar.RequestStream(w, r); err != nil {
 		return
@@ -158,14 +160,16 @@ func (wb *workbench) handleWhy(w http.ResponseWriter, r *http.Request) {
 		wb.publishWhyError("why: invalid arity in request path")
 		return
 	}
-	fact, err := parseFactStatement(factText)
-	if err != nil {
-		wb.publishWhyError("why: " + err.Error())
-		return
-	}
-	if fact.Name != name || len(fact.Terms) != arity {
-		wb.publishWhyError("why: fact does not match the row's predicate/arity")
-		return
+	if factKey == "" {
+		fact, err := parseFactStatement(factText)
+		if err != nil {
+			wb.publishWhyError("why: " + err.Error())
+			return
+		}
+		if fact.Name != name || len(fact.Terms) != arity {
+			wb.publishWhyError("why: fact does not match the row's predicate/arity")
+			return
+		}
 	}
 
 	ctx, cancel := wb.h.evalContext(r.Context())
@@ -179,15 +183,19 @@ func (wb *workbench) handleWhy(w http.ResponseWriter, r *http.Request) {
 	// workbench action's "one pipeline, N frontends" rule (serve.go); the
 	// browser renders the structured Derivation (phase 4's why? expansion)
 	// where the tool renders its text form.
-	d, err := wb.h.explainDerivation(ctx, explainInput{Fact: factText})
+	d, err := wb.h.explainDerivation(ctx, explainInput{Fact: factText, FactKey: factKey})
 	if err != nil {
 		wb.publishWhyError("why: " + err.Error())
 		return
 	}
+	label := factText
+	if label == "" {
+		label = factDisplayLiteral(d.Fact)
+	}
 	wb.h.mu.Lock()
 	root := wb.whyNode(d)
 	wb.h.mu.Unlock()
-	wb.bus.Publish(datastar.Elements(view.WhyOutput(view.WhyTree(factText, root))))
+	wb.bus.Publish(datastar.Elements(view.WhyOutput(view.WhyTree(label, root))))
 }
 
 // whyNode converts one seminaive.Derivation step into the view's WhyNode,
@@ -257,7 +265,7 @@ func (wb *workbench) publishWhyError(msg string) {
 // whose terms can't round-trip, gets no such cell at all
 // (doc/features/provenance.md's Fact Browser surface: "base-fact rows get
 // none").
-func renderFactRow(name string, arity int, row []datalog.Constant, showWhy bool) []html.Content {
+func renderFactRow(name string, arity int, row []datalog.Constant, showWhy bool, prov *seminaive.Provenance) []html.Content {
 	cells := make([]html.Content, len(row), len(row)+1)
 	for i, c := range row {
 		if comp, ok := c.(*datalog.Composite); ok {
@@ -269,6 +277,11 @@ func renderFactRow(name string, arity int, row []datalog.Constant, showWhy bool)
 	if showWhy {
 		if lit, ok := factLiteral(name, row); ok {
 			cells = append(cells, view.WhyButton(name, arity, lit))
+		} else if prov != nil {
+			f := datalog.Fact{Name: name, Terms: row}
+			if fk, ok := prov.FactKey(f); ok {
+				cells = append(cells, view.WhyButtonWithKey(name, arity, fk, factDisplayLiteral(f)))
+			}
 		}
 	}
 	return cells

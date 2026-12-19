@@ -258,6 +258,16 @@ func WhyButton(name string, arity int, factLiteral string) html.Content {
 		Add(html.Text("why?"))
 }
 
+// WhyButtonWithKey renders a "why?" button addressed by the fact's interned
+// Provenance key (hex uint64), enabling explanation of derived rows that
+// contain non-literal terms such as datalog.ID or *datalog.Composite.
+func WhyButtonWithKey(name string, arity int, factKey uint64, displayLiteral string) html.Content {
+	href := fmt.Sprintf("/why/%s/%d?key=%x&fact=%s", name, arity, factKey, url.QueryEscape(displayLiteral))
+	return tag.New("button.action.why").
+		Set("data-on:click", "@post('"+href+"'); document.getElementById('why-output')?.scrollIntoView()").
+		Add(html.Text("why?"))
+}
+
 // CompositeDetail renders a composite constant as a one-level <details>:
 // the summary shows a truncated canonical JSON preview, the body a full
 // pretty-printed <pre> block.

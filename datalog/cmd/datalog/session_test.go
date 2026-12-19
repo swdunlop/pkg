@@ -82,7 +82,7 @@ func TestReservedQueryPredRejectedAsBodyAtom(t *testing.T) {
 // site could reintroduce the bug through.
 func TestReservedQueryPredRejectedViaLoadProgram(t *testing.T) {
 	s := &session{}
-	if _, err := s.loadProgram(`_q_("boom").`); err == nil {
+	if _, _, err := s.loadProgram(`_q_("boom").`); err == nil {
 		t.Fatal("loadProgram: expected error for _q_ fact, got none")
 	}
 }
@@ -91,7 +91,7 @@ func TestReservedQueryPredRejectedViaLoadProgram(t *testing.T) {
 // workbench Datalog Editor's funnel.
 func TestReservedQueryPredRejectedViaSetRulesWithQueries(t *testing.T) {
 	s := &session{}
-	if _, err := s.setRulesWithQueries(`_q_("boom").`); err == nil {
+	if _, _, err := s.setRulesWithQueries(`_q_("boom").`); err == nil {
 		t.Fatal("setRulesWithQueries: expected error for _q_ fact, got none")
 	}
 }
@@ -118,10 +118,10 @@ suspicious(H) :- event(H, _, _).`); err != nil {
 // returned somewhere.
 func TestReservedQueryPredDoesNotLeakIntoQueryResults(t *testing.T) {
 	s := &session{}
-	if _, err := s.loadProgram(`event("real").`); err != nil {
+	if _, _, err := s.loadProgram(`event("real").`); err != nil {
 		t.Fatalf("loadProgram: unexpected error: %v", err)
 	}
-	if _, err := s.loadProgram(`_q_("boom").`); err == nil {
+	if _, _, err := s.loadProgram(`_q_("boom").`); err == nil {
 		t.Fatal("loadProgram: expected error for _q_ fact, got none")
 	}
 

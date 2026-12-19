@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"slices"
 	"sort"
+	"strconv"
 
 	"swdunlop.dev/pkg/datalog"
 	"swdunlop.dev/pkg/datalog/jsonfacts"
@@ -360,16 +361,18 @@ func sortRuleGroupAddresses(addrs []ruleGroupAddress) {
 // -- explain_fact -----------------------------------------------------------
 
 type explainFactInput struct {
-	Fact string `json:"fact" jsonschema:"one ground fact to explain, e.g. concern(\"ws01\", 87) — same syntax as the explain tool's fact argument"`
+	Fact    string `json:"fact,omitempty" jsonschema:"one ground fact to explain, e.g. concern(\"ws01\", 87) — same syntax as the explain tool's fact argument"`
+	FactKey string `json:"fact_key,omitempty" jsonschema:"optional opaque hex fact key from a prior explain_fact premise, for addressing facts containing datalog.ID or composite JSON terms"`
 }
 
 // explainFactPremise is one premise fact one level down from the explained
 // fact — deliberately NOT itself recursively explained (design decision 9:
 // "post-hoc one-step derivation, model recurses"): a caller that wants the
-// premise's own derivation calls explain_fact again with this literal.
+// premise's own derivation calls explain_fact again with this literal or fact_key.
 type explainFactPremise struct {
-	Fact string `json:"fact" jsonschema:"the premise fact, formatted exactly as explain_fact's own \"fact\" input expects"`
-	Base bool   `json:"base"` // true when this premise itself has no further witness (loaded/asserted, not derived)
+	Fact    string `json:"fact" jsonschema:"the premise fact, formatted as a display/source literal"`
+	FactKey string `json:"fact_key,omitempty" jsonschema:"opaque hex fact key for addressing this premise in a follow-up explain_fact or explain call (works even for ID and composite terms)"`
+	Base    bool   `json:"base"` // true when this premise itself has no further witness (loaded/asserted, not derived)
 }
 
 type explainFactOutput struct {
@@ -409,9 +412,23 @@ type explainFactOutput struct {
 // wanted one level, and the same timeout (h.timeout) query/explain already
 // use.
 func (h *mcpHandlers) explainFact(ctx context.Context, in explainFactInput) (explainFactOutput, error) {
-	fact, err := parseFactStatement(in.Fact)
-	if err != nil {
-		return explainFactOutput{}, err
+	var (
+		fact   datalog.Fact
+		key    uint64
+		useKey bool
+		err    error
+	)
+	if in.FactKey != "" {
+		key, err = strconv.ParseUint(in.FactKey, 16, 64)
+		if err != nil {
+			return explainFactOutput{}, fmt.Errorf("explain_fact: invalid fact_key %q: %w", in.FactKey, err)
+		}
+		useKey = true
+	} else {
+		fact, err = parseFactStatement(in.Fact)
+		if err != nil {
+			return explainFactOutput{}, err
+		}
 	}
 
 	ctx, cancel := h.evalContext(ctx)
@@ -449,7 +466,18 @@ func (h *mcpHandlers) explainFact(ctx context.Context, in explainFactInput) (exp
 		}
 	}
 
-	d, found := prov.Explain(fact)
+	var (
+		d     seminaive.Derivation
+		found bool
+	)
+	if useKey {
+		d, found = prov.ExplainByKey(key)
+		if found {
+			fact = d.Fact
+		}
+	} else {
+		d, found = prov.Explain(fact)
+	}
 	if !found {
 		return explainFactOutput{Exists: false}, nil
 	}
@@ -460,16 +488,20 @@ func (h *mcpHandlers) explainFact(ctx context.Context, in explainFactInput) (exp
 	if d.Base {
 		return h.explainBaseFactLocked(fact), nil
 	}
-	return h.explainDerivedFactLocked(d), nil
+	return h.explainDerivedFactLocked(prov, d), nil
 }
 
 // explainDerivedFactLocked builds explain_fact's "derived" branch from a
 // one-step Derivation. Callers must hold h.mu.
-func (h *mcpHandlers) explainDerivedFactLocked(d seminaive.Derivation) explainFactOutput {
+func (h *mcpHandlers) explainDerivedFactLocked(prov *seminaive.Provenance, d seminaive.Derivation) explainFactOutput {
 	addr := h.ruleGroupAddressFor(groupKey{Head: d.Fact.Name, Arity: len(d.Fact.Terms)})
 	premises := make([]explainFactPremise, len(d.Body))
 	for i, b := range d.Body {
-		premises[i] = explainFactPremise{Fact: formatFactLiteral(b.Fact), Base: b.Base}
+		var fkStr string
+		if fk, ok := prov.FactKey(b.Fact); ok {
+			fkStr = strconv.FormatUint(fk, 16)
+		}
+		premises[i] = explainFactPremise{Fact: formatFactLiteral(b.Fact), FactKey: fkStr, Base: b.Base}
 	}
 	return explainFactOutput{
 		Exists:      true,

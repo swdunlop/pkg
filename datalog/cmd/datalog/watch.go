@@ -294,6 +294,27 @@ func (wb *workbench) reloadSchema() (changed []string, swapped bool, err error) 
 		return nil, false, nil // echo of our own write, or a no-op save
 	}
 
+	if isParquetConfig(data, path) {
+		pdb, err := loadParquetData(context.Background(), data, path, wb.h.dataDir)
+		if err != nil {
+			return nil, false, fmt.Errorf("%s: %w", path, err)
+		}
+		wb.h.mu.Lock()
+		defer wb.h.mu.Unlock()
+		cur, rerr := os.ReadFile(path)
+		if rerr != nil {
+			_ = pdb.Close()
+			return nil, false, fmt.Errorf("re-reading %s: %w", path, rerr)
+		}
+		if string(cur) != text || text == wb.h.sess.schemaText {
+			_ = pdb.Close()
+			return nil, false, nil
+		}
+		wb.h.sess.setParquetData(text, pdb)
+		wb.h.schemaRev = newSchemaRevisions(wb.h.sess.authoringCfg)
+		return []string{"parquet tables reloaded"}, true, nil
+	}
+
 	format := "yaml"
 	if filepath.Ext(path) == ".json" {
 		format = "json"

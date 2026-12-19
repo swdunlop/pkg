@@ -328,6 +328,11 @@ type Provenance struct {
 	// only a genuinely-produced witness-less fact reports Base.
 	present map[uint64]struct{}
 
+	// factsByKey maps each key in present back to its InternedFact so callers
+	// can explain facts containing non-literal terms (datalog.ID, *Composite)
+	// via FactKey + ExplainByKey / ExplainTreeByKey without string round-tripping.
+	factsByKey map[uint64]interned.InternedFact
+
 	// edbFallback, when non-nil (for lazy PushdownDatabase inputs), allows
 	// Explain/ExplainTree to confirm an untouched base EDB fact exists without
 	// having eagerly materialized the entire EDB into present.
@@ -390,9 +395,15 @@ func WithProvenance() Option {
 	return func(e *Engine) { e.provenance = true }
 }
 
-func newProvenanceSnapshot(rules []syntax.Rule, aggRules []syntax.AggregateRule, dict *interned.Dict, witnesses map[uint64]witness, present map[uint64]struct{}, edbFallback datalog.Database) *Provenance {
+func newProvenanceSnapshot(rules []syntax.Rule, aggRules []syntax.AggregateRule, dict *interned.Dict, witnesses map[uint64]witness, existing interned.InternedFactSet, edbFallback datalog.Database) *Provenance {
+	factsByKey := make(map[uint64]interned.InternedFact, len(existing.Index))
+	for pa := range existing.ByPred {
+		for _, f := range existing.Get(pa.Pred, pa.Arity) {
+			factsByKey[interned.InternedFactHash(f)] = f
+		}
+	}
 	p := &Provenance{}
-	p.install(rules, aggRules, dict, witnesses, present, edbFallback)
+	p.install(rules, aggRules, dict, witnesses, existing.Index, factsByKey, edbFallback)
 	return p
 }
 
@@ -401,7 +412,7 @@ func newProvenanceSnapshot(rules []syntax.Rule, aggRules []syntax.AggregateRule,
 // Nothing about a failed or in-progress Transform is ever visible through p:
 // the caller's *Provenance is only mutated here, at the very end of a
 // successful run.
-func (p *Provenance) install(rules []syntax.Rule, aggRules []syntax.AggregateRule, dict *interned.Dict, witnesses map[uint64]witness, present map[uint64]struct{}, edbFallback datalog.Database) {
+func (p *Provenance) install(rules []syntax.Rule, aggRules []syntax.AggregateRule, dict *interned.Dict, witnesses map[uint64]witness, present map[uint64]struct{}, factsByKey map[uint64]interned.InternedFact, edbFallback datalog.Database) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.rules = rules
@@ -409,6 +420,7 @@ func (p *Provenance) install(rules []syntax.Rule, aggRules []syntax.AggregateRul
 	p.dict = dict
 	p.witnesses = witnesses
 	p.present = present
+	p.factsByKey = factsByKey
 	p.edbFallback = edbFallback
 }
 
@@ -535,6 +547,71 @@ func (p *Provenance) Explain(fact datalog.Fact) (Derivation, bool) {
 		return Derivation{}, false
 	}
 	return p.explainLocked(fk, fact), true
+}
+
+// FactKey returns the opaque interned key identifying fact within p, or
+// (0, false) if fact is not present in this Provenance snapshot. Callers can
+// pass the returned key to [Provenance.ExplainByKey] or
+// [Provenance.ExplainTreeByKey] to address facts containing terms that lack
+// Datalog literal syntax (such as [datalog.ID] or [*datalog.Composite]).
+func (p *Provenance) FactKey(fact datalog.Fact) (uint64, bool) {
+	if p == nil {
+		return 0, false
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if p.dict == nil {
+		return 0, false
+	}
+	return p.resolveKey(fact)
+}
+
+// ExplainByKey resolves one step of the derivation for a fact previously
+// addressed via [Provenance.FactKey].
+func (p *Provenance) ExplainByKey(key uint64) (Derivation, bool) {
+	if p == nil {
+		return Derivation{}, false
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if p.dict == nil {
+		return Derivation{}, false
+	}
+	if _, ok := p.present[key]; !ok {
+		return Derivation{}, false
+	}
+	ifact, ok := p.factsByKey[key]
+	if !ok {
+		return Derivation{}, false
+	}
+	return p.explainLocked(key, p.dict.DeInternFact(ifact)), true
+}
+
+// ExplainTreeByKey recursively resolves the full derivation tree for a fact
+// previously addressed via [Provenance.FactKey].
+func (p *Provenance) ExplainTreeByKey(key uint64, opts ...TreeOption) (Derivation, bool) {
+	if p == nil {
+		return Derivation{}, false
+	}
+	cfg := treeConfig{maxDepth: defaultMaxDepth, maxNodes: defaultMaxNodes}
+	for _, o := range opts {
+		o(&cfg)
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if p.dict == nil {
+		return Derivation{}, false
+	}
+	if _, ok := p.present[key]; !ok {
+		return Derivation{}, false
+	}
+	ifact, ok := p.factsByKey[key]
+	if !ok {
+		return Derivation{}, false
+	}
+	nodes := 1
+	seen := map[uint64]bool{}
+	return p.explainTreeLocked(key, p.dict.DeInternFact(ifact), 0, &cfg, &nodes, seen), true
 }
 
 func (p *Provenance) hasBaseFactInEDB(fact datalog.Fact) bool {

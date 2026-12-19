@@ -436,7 +436,7 @@ func (t *transformer) Transform(ctx context.Context, input datalog.Database) (da
 		if isPushdown {
 			edbFallback = pdb
 		}
-		prov = newProvenanceSnapshot(t.rules, t.aggRules, dict, rec.witnesses, existing.Index, edbFallback)
+		prov = newProvenanceSnapshot(t.rules, t.aggRules, dict, rec.witnesses, existing, edbFallback)
 	}
 
 	if isPushdown {

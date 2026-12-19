@@ -36,7 +36,7 @@ import (
 func runServe(args []string) {
 	flags := stdflag.NewFlagSet("serve", stdflag.ExitOnError)
 	dataDir := flags.String("d", "", "data directory or .zip file (required; the security boundary for all file access)")
-	configPath := flags.String("c", "", "path to a JSON or YAML jsonfacts config file to preload")
+	configPath := flags.String("c", "", "path to a JSON or YAML jsonfacts or parquetedb config file to preload")
 	rulesDir := flags.String("rules", "", "path to a rules/ directory store (one <head>_<arity>.dl file per rule group); mutually exclusive with positional rule files")
 	listen := flags.String("listen", "127.0.0.1:8080", "address to listen on")
 	mcpToken := flags.String("mcp-token", "", "bearer token required on /mcp (default: generate one and print it to stderr)")
@@ -44,9 +44,9 @@ func runServe(args []string) {
 	providerURL := flags.String("provider-url", "", "override the agent model provider's base URL (e.g. an OpenAI-compatible llama-swap endpoint)")
 	providerKey := flags.String("provider-api-key", "", "override the agent model provider's API key; empty defers to provider env vars")
 	agentCmd := flags.String("agent", "", "external ACP agent command, split shell-style (e.g. 'npx @agentclientprotocol/claude-agent-acp'); empty uses the embedded kit agent")
-	maxFacts := flags.Int("max-facts", defaultMaxFacts, "cap on total facts (base + derived) an evaluation may hold before it is refused as too large; 0 = no cap, rely on Stop + OOM (doc/features/workbench-scale.md)")
-	evalTimeout := flags.Duration("eval-timeout", defaultEvalTimeout, "deadline for Run/Apply/agent query/Fact Browser evaluations; 0 = no deadline, Stop is the only brake (doc/features/workbench-scale.md)")
-	provenance := flags.Bool("provenance", true, "record derivation provenance for every evaluation (the why? drawer / explain tool); costs roughly one map entry plus a []uint64 per derived fact, so turn it off for memory headroom on large datasets (doc/features/workbench-scale.md design decision 4)")
+	maxFacts := flags.Int("max-facts", defaultMaxFacts, "cap on total facts (base + derived) per evaluation; 0 disables the cap")
+	evalTimeout := flags.Duration("eval-timeout", defaultEvalTimeout, "deadline for evaluations and queries; 0 disables the deadline")
+	provenance := flags.Bool("provenance", true, "record derivation provenance for explain / why? (disable for lower memory use on large datasets)")
 	if err := flags.Parse(args); err != nil {
 		// flag.ExitOnError already printed usage and exited on real errors;
 		// this only returns for -h/-help.
@@ -236,7 +236,7 @@ func newWorkbenchAsync(dataDir, configPath string, ruleFiles []string, rulesDir 
 	// external agents (mountMCP) and registered in-process with the
 	// embedded kit agent (newKitDriver) — the "one pipeline, N frontends"
 	// rule extended to the tool surface itself.
-	srv := server.NewMCPServer("datalog", "0.1.0",
+	srv := server.NewMCPServer("datalog", appVersion(),
 		server.WithInstructions(mcpServerInstructions),
 		// WithRecovery: this one server value backs both the /mcp mount and
 		// the in-process kit agent, so a tool-handler panic must surface as
@@ -729,6 +729,7 @@ func (wb *workbench) routes(mux *http.ServeMux) {
 
 	mux.HandleFunc("GET /oat.css", wb.handleOatCSS)
 	mux.HandleFunc("GET /workbench.css", wb.handleWorkbenchCSS)
+	mux.HandleFunc("GET /datastar.js", wb.handleDatastarJS)
 	mux.HandleFunc("GET /events", wb.handleEvents)
 
 	// Browser: Data tab (data_browser.go).
@@ -760,6 +761,13 @@ func (wb *workbench) handleOatCSS(w http.ResponseWriter, r *http.Request) {
 func (wb *workbench) handleWorkbenchCSS(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/css; charset=utf-8")
 	_, _ = w.Write(view.WorkbenchCSS)
+}
+
+// handleDatastarJS serves the vendored Datastar ES module so the workbench
+// operates offline without CDN requests.
+func (wb *workbench) handleDatastarJS(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+	_, _ = w.Write(view.DatastarJS)
 }
 
 // handleCancel is the Global Cancel emergency brake: fires every in-flight

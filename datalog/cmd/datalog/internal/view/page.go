@@ -90,28 +90,7 @@ var (
 	// tiebreak against any of oat's own unlayered rules.
 	workbenchTag = tag.New("link[rel=stylesheet][href=/workbench.css]")
 
-	// datastarTag loads Datastar pinned to a specific version with a
-	// Subresource Integrity hash, copied verbatim from
-	// ~/src/medea/ui/skeleton.go so a compromised CDN cannot silently swap
-	// the file. Bump the version and regenerate the integrity hash together.
-	datastarTag = tag.New("script[type=module][crossorigin=anonymous]").
-			Set("src", "https://cdn.jsdelivr.net/gh/starfederation/datastar@v1.0.1/bundles/datastar.js").
-			Set("integrity", "sha384-dWn5jta+MrFAhwrzi4llarDQkaQE0zW2lreXrV0yK15W0A7TrtfGyIyji04PLUY7")
+	// datastarTag loads the self-hosted Datastar bundle served by serve.go's
+	// GET /datastar.js handler so the workbench runs without internet access.
+	datastarTag = tag.New("script[type=module][src=/datastar.js]")
 )
-
-// BusyActionButton derives an ActionButton participating in the page-wide
-// busy mutex ($busy): while $busy holds this button's own key it morphs
-// into a spinner-ringed Stop posting /cancel (there is no standalone Stop
-// button — Global Cancel lives on whichever button started the work), and
-// while $busy holds a DIFFERENT key it greys out, making the mutex visible
-// at every action row.
-func BusyActionButton(id, key, label, action string) tag.Interface {
-	return ActionButton.
-		Set("id", id).
-		Set("data-spinner", "small").
-		Set("data-attr:aria-busy", "$busy === '"+key+"' ? 'true' : false").
-		Set("data-attr:disabled", "$busy && $busy !== '"+key+"'").
-		Set("data-text", "$busy === '"+key+"' ? 'Stop' : '"+label+"'").
-		Set("data-on:click", "$busy === '"+key+"' ? @post('/cancel') : @post('"+action+"')").
-		Add(html.Text(label))
-}

@@ -120,17 +120,6 @@ func renderQueryResult(queryText string, vars []string, rows [][]datalog.Constan
 	}
 }
 
-// resultsFragment renders the #rules-results fragment: one block per
-// executed query, each showing the query text, a variable-named table, and
-// a truncation note if applicable.
-func resultsFragment(blocks []queryResultBlock) html.Content {
-	children := make([]html.Content, len(blocks))
-	for i, b := range blocks {
-		children[i] = resultBlock(b)
-	}
-	return tag.New("div#rules-results").Add(children...)
-}
-
 func resultBlock(b queryResultBlock) html.Content {
 	heading := tag.New("p.query-text", html.Text(strings.TrimSpace(b.Query)))
 	if b.Err != "" {

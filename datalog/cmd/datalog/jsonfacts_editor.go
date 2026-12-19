@@ -10,31 +10,6 @@ import (
 	"swdunlop.dev/pkg/datalog/jsonfacts"
 )
 
-// extractSelectedRow extracts facts for the currently selected row against
-// the CURRENT session config (wb.h.sess.cfg), reusing jsonfacts.Config.LoadFS
-// itself rather than hand-rolling a parallel extraction path: a synthetic
-// in-memory fstest.MapFS is built containing only the selected source
-// file, with its content replaced by the single selected line, and the
-// config's Matchers/Declarations run against it unchanged (only Sources is
-// narrowed — see extractRecord). This keeps single-row preview faithful to
-// full-file extraction (same mapping/matcher code, same normalizeToConstant
-// rules) without needing a new package-level API.
-func (wb *workbench) extractSelectedRow() ([]string, error) {
-	wb.selMu.Lock()
-	file, raw, valid := wb.selFile, wb.selRecord, wb.selValid
-	wb.selMu.Unlock()
-
-	if !valid {
-		return nil, fmt.Errorf("no row selected")
-	}
-
-	wb.h.mu.Lock()
-	cfg := wb.h.sess.cfg
-	wb.h.mu.Unlock()
-
-	return extractRecord(cfg, file, raw)
-}
-
 // extractRecord runs cfg's Sources/Matchers against a single JSONL line as
 // if it were the entirety of file, returning one "predicate(args...)" line
 // per extracted fact in a stable (sorted) order.

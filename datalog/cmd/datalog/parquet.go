@@ -55,7 +55,7 @@ func loadParquetData(ctx context.Context, data []byte, configPath, dataDir strin
 		return nil, err
 	}
 	opts := parquetedb.Options{}
-	if strings.HasSuffix(dataDir, ".zip") {
+	if strings.HasSuffix(strings.ToLower(dataDir), ".zip") {
 		return parquetedb.OpenZip(ctx, cfg, dataDir, opts)
 	}
 	return parquetedb.OpenLocal(ctx, cfg, dataDir, opts)

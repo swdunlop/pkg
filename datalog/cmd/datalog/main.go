@@ -12,13 +12,25 @@ import (
 )
 
 var (
-	configPath = flag.StringP("config", "c", "", "path to a JSON or YAML jsonfacts config file")
-	dataDir    = flag.StringP("data-dir", "d", "", "directory containing JSONL data files (defaults to config file's directory)")
-	cpuProfile = flag.String("cpuprofile", "", "write CPU profile to file")
-	memProfile = flag.String("memprofile", "", "write memory profile to file")
+	configPath  = flag.StringP("config", "c", "", "path to a JSON or YAML jsonfacts or parquetedb config file")
+	dataDir     = flag.StringP("data-dir", "d", "", "directory or .zip archive containing data files (defaults to config file's directory)")
+	showVersion = flag.BoolP("version", "V", false, "print version and exit")
+	cpuProfile  = flag.String("cpuprofile", "", "write CPU profile to file")
+	memProfile  = flag.String("memprofile", "", "write memory profile to file")
 )
 
 func main() {
+	flag.Usage = func() {
+		fmt.Fprintf(os.Stderr, "Usage:\n")
+		fmt.Fprintf(os.Stderr, "  datalog [flags] [file.dl ...]\n")
+		fmt.Fprintf(os.Stderr, "  datalog <subcommand> [flags]\n\n")
+		fmt.Fprintf(os.Stderr, "Subcommands:\n")
+		fmt.Fprintf(os.Stderr, "  mcp     Run an MCP server over stdio\n")
+		fmt.Fprintf(os.Stderr, "  serve   Run the web workbench and HTTP MCP server\n")
+		fmt.Fprintf(os.Stderr, "  rules   Import or export rules/ directory stores\n\n")
+		fmt.Fprintf(os.Stderr, "Flags:\n")
+		flag.PrintDefaults()
+	}
 	// datalog mcp dispatches to the MCP server before pflag.Parse touches
 	// any global state: mcp owns its own flag.FlagSet (see runMCP) so that
 	// registering its flags never interferes with bare mode's pflag
@@ -45,6 +57,11 @@ func main() {
 	}
 
 	flag.Parse()
+
+	if *showVersion {
+		fmt.Printf("datalog %s\n", appVersion())
+		return
+	}
 
 	if *cpuProfile != "" {
 		f, err := os.Create(*cpuProfile)

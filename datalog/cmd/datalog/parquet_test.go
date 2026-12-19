@@ -58,7 +58,7 @@ func TestSessionParquetEndToEnd(t *testing.T) {
 		defer sess.dataCloser.Close()
 	}
 
-	if _, err := sess.loadProgram(`
+	if _, _, err := sess.loadProgram(`
 		suspect(Name, Path, Inode) :- process(?, Name, Path, Inode), @starts_with(Path, "/tmp/").
 	`); err != nil {
 		t.Fatalf("loadProgram: %v", err)

@@ -12,6 +12,7 @@ import (
 	"path"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -38,11 +39,11 @@ import (
 func runMCP(args []string) {
 	flags := stdflag.NewFlagSet("mcp", stdflag.ExitOnError)
 	dataDir := flags.String("d", "", "data directory or .zip file (required unless --proxy is given; the security boundary for all file access)")
-	configPath := flags.String("c", "", "path to a JSON or YAML jsonfacts config file to preload")
+	configPath := flags.String("c", "", "path to a JSON or YAML jsonfacts or parquetedb config file to preload")
 	rulesDir := flags.String("rules", "", "path to a rules/ directory store (one <head>_<arity>.dl file per rule group); mutually exclusive with positional rule files")
-	timeout := flags.Duration("timeout", 60*time.Second, "per-query evaluation timeout; 0 = no deadline, Stop is the only brake")
-	maxFacts := flags.Int("max-facts", defaultMaxFacts, "cap on total facts (base + derived) an evaluation may hold before it is refused as too large; 0 = no cap, rely on Stop + OOM (doc/features/workbench-scale.md); shares defaultMaxFacts with `datalog serve`'s --max-facts so both entrypoints are sized for real data")
-	provenance := flags.Bool("provenance", true, "record derivation provenance for every evaluation (the explain tool / why? drawer); costs roughly one map entry plus a []uint64 per derived fact, so turn it off for memory headroom on large datasets (doc/features/workbench-scale.md design decision 4)")
+	timeout := flags.Duration("timeout", 60*time.Second, "per-query evaluation timeout; 0 disables the deadline")
+	maxFacts := flags.Int("max-facts", defaultMaxFacts, "cap on total facts (base + derived) per evaluation; 0 disables the cap")
+	provenance := flags.Bool("provenance", true, "record derivation provenance for explain (disable for lower memory use on large datasets)")
 	proxy := flags.String("proxy", "", "bridge stdio to a remote streamable-HTTP MCP endpoint (e.g. a running datalog serve's /mcp) instead of serving a local session; the bearer token comes from DATALOG_MCP_TOKEN, never a flag — argv is visible to every process listing")
 	if err := flags.Parse(args); err != nil {
 		// flag.ExitOnError already printed usage and exited on real errors;
@@ -76,7 +77,7 @@ func runMCP(args []string) {
 	}
 	defer closeFn()
 
-	srv := server.NewMCPServer("datalog", "0.1.0",
+	srv := server.NewMCPServer("datalog", appVersion(),
 		server.WithInstructions(mcpServerInstructions),
 		// WithRecovery: a panic in any tool handler (network hiccup in an
 		// external predicate, a nil-pointer bug, ...) must not take down the
@@ -152,6 +153,7 @@ type mcpHandlers struct {
 	// decision 4's "deterministic serialization... rewrites the whole
 	// file."
 	configPath string
+	dataDir    string
 
 	// schemaRev is the in-memory, per-process revision bookkeeping for every
 	// keyed schema item (schema_crud.go's schemaRevisions) — the schema
@@ -273,7 +275,7 @@ func newMCPHandlers(dataDir, configPath string, ruleFiles []string, rulesDir str
 		closeFn = func() error { return nil }
 	)
 
-	if strings.HasSuffix(dataDir, ".zip") {
+	if strings.HasSuffix(strings.ToLower(dataDir), ".zip") {
 		r, err := zip.OpenReader(dataDir)
 		if err != nil {
 			return nil, nil, fmt.Errorf("opening data zip %s: %w", dataDir, err)
@@ -333,9 +335,18 @@ func newMCPHandlers(dataDir, configPath string, ruleFiles []string, rulesDir str
 		engineOpts:        engineOpts,
 		provenanceEnabled: provenance,
 	}
+	baseClose := closeFn
+	closeFn = func() error {
+		err1 := sess.close()
+		err2 := baseClose()
+		if err1 != nil {
+			return err1
+		}
+		return err2
+	}
 
 	if configPath != "" && !deferConfigLoad {
-		if err := loadConfigSchema(sess, configPath, fsys, confine); err != nil {
+		if err := loadConfigSchema(sess, configPath, dataDir, fsys, confine); err != nil {
 			closeFn()
 			return nil, nil, err
 		}
@@ -379,10 +390,13 @@ func newMCPHandlers(dataDir, configPath string, ruleFiles []string, rulesDir str
 				closeFn()
 				return nil, nil, fmt.Errorf("reading rules %s: %w", rf, err)
 			}
-			queries, err := sess.loadProgram(string(data))
+			queries, warnings, err := sess.loadProgram(string(data))
 			if err != nil {
 				closeFn()
 				return nil, nil, fmt.Errorf("loading rules %s: %w", rf, err)
+			}
+			for _, w := range warnings {
+				fmt.Fprintf(os.Stderr, "datalog: %s: warning: %s\n", rf, w)
 			}
 			// Unlike the REPL's loadProgram (repl.go), which runs embedded '?'
 			// queries and prints their results, mcp/serve mode has nowhere to
@@ -412,6 +426,7 @@ func newMCPHandlers(dataDir, configPath string, ruleFiles []string, rulesDir str
 	return &mcpHandlers{
 		sess: sess, fsys: fsys, confine: confine, timeout: timeout, maxFacts: maxFacts, rules: store,
 		configPath: configPath,
+		dataDir:    dataDir,
 		schemaRev:  newSchemaRevisions(sess.authoringCfg),
 	}, closeFn, nil
 }
@@ -426,10 +441,18 @@ func newMCPHandlers(dataDir, configPath string, ruleFiles []string, rulesDir str
 // doctrine rejects (CLAUDE.md "fix at the mechanism, not the call site") —
 // any future change to how a config file is loaded (a new format, a
 // different sniffing rule) only has to land here.
-func loadConfigSchema(sess *session, configPath string, fsys fs.FS, confine confineRef) error {
+func loadConfigSchema(sess *session, configPath, dataDir string, fsys fs.FS, confine confineRef) error {
 	data, err := os.ReadFile(configPath)
 	if err != nil {
 		return fmt.Errorf("reading config %s: %w", configPath, err)
+	}
+	if isParquetConfig(data, configPath) {
+		pdb, err := loadParquetData(context.Background(), data, configPath, dataDir)
+		if err != nil {
+			return fmt.Errorf("loading parquet config %s: %w", configPath, err)
+		}
+		sess.setParquetData(string(data), pdb)
+		return nil
 	}
 	format := "yaml"
 	if ext := filepath.Ext(configPath); ext == ".json" {
@@ -471,6 +494,24 @@ func (h *mcpHandlers) loadDeferredSchema() error {
 		return fmt.Errorf("reading config %s: %w", h.configPath, err)
 	}
 	text := string(data)
+	if isParquetConfig(data, h.configPath) {
+		pdb, err := loadParquetData(context.Background(), data, h.configPath, h.dataDir)
+		if err != nil {
+			return fmt.Errorf("loading parquet config %s: %w", h.configPath, err)
+		}
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		if h.sess.schemaText != "" {
+			_ = pdb.Close()
+			return nil
+		}
+		h.sess.setParquetData(text, pdb)
+		h.schemaRev = newSchemaRevisions(h.sess.authoringCfg)
+		if h.onChange != nil {
+			h.onChange()
+		}
+		return nil
+	}
 	format := "yaml"
 	if filepath.Ext(h.configPath) == ".json" {
 		format = "json"
@@ -1099,8 +1140,9 @@ func constantToJSON(c datalog.Constant) any {
 // -- explain ------------------------------------------------------------
 
 type explainInput struct {
-	Fact  string `json:"fact" jsonschema:"one ground fact to explain, e.g. concern(\"ws01\", 87) — the exact predicate and constant terms of a fact the current evaluation produced"`
-	Depth int    `json:"depth,omitempty" jsonschema:"max derivation-tree depth to render (default 8); does not affect correctness, only how much of a deep tree prints"`
+	Fact    string `json:"fact,omitempty" jsonschema:"one ground fact to explain, e.g. concern(\"ws01\", 87) — the exact predicate and constant terms of a fact the current evaluation produced"`
+	FactKey string `json:"fact_key,omitempty" jsonschema:"optional opaque hex fact key (from explain_fact premises) for addressing facts that contain non-literal terms such as datalog.ID or composite JSON values"`
+	Depth   int    `json:"depth,omitempty" jsonschema:"max derivation-tree depth to render (default 8); does not affect correctness, only how much of a deep tree prints"`
 }
 
 type explainOutput struct {
@@ -1128,9 +1170,23 @@ func (h *mcpHandlers) explain(ctx context.Context, in explainInput) (explainOutp
 // (computing a base fixpoint when none is cached yet) runs with no lock
 // held, and only the cheap write-back takes h.mu again.
 func (h *mcpHandlers) explainDerivation(ctx context.Context, in explainInput) (seminaive.Derivation, error) {
-	fact, err := parseFactStatement(in.Fact)
-	if err != nil {
-		return seminaive.Derivation{}, err
+	var (
+		fact    datalog.Fact
+		key     uint64
+		useKey  bool
+		err     error
+	)
+	if in.FactKey != "" {
+		key, err = strconv.ParseUint(in.FactKey, 16, 64)
+		if err != nil {
+			return seminaive.Derivation{}, fmt.Errorf("explain: invalid fact_key %q: %w", in.FactKey, err)
+		}
+		useKey = true
+	} else {
+		fact, err = parseFactStatement(in.Fact)
+		if err != nil {
+			return seminaive.Derivation{}, err
+		}
 	}
 
 	ctx, cancel := h.evalContext(ctx)
@@ -1173,11 +1229,23 @@ func (h *mcpHandlers) explainDerivation(ctx context.Context, in explainInput) (s
 	if depth > 0 {
 		opts = append(opts, seminaive.WithMaxDepth(depth))
 	}
-	d, found := prov.ExplainTree(fact, opts...)
+	var (
+		d     seminaive.Derivation
+		found bool
+	)
+	if useKey {
+		d, found = prov.ExplainTreeByKey(key, opts...)
+	} else {
+		d, found = prov.ExplainTree(fact, opts...)
+	}
 	if !found {
+		label := in.Fact
+		if label == "" {
+			label = "fact_key=" + in.FactKey
+		}
 		return seminaive.Derivation{}, fmt.Errorf("explain: %s: no such derived fact in the current evaluation "+
 			"(check the predicate name/arity and constant terms with list_predicates/sample_facts, or "+
-			"re-run query — an explain must name a fact the current ruleset actually produced)", in.Fact)
+			"re-run query — an explain must name a fact the current ruleset actually produced)", label)
 	}
 	return d, nil
 }

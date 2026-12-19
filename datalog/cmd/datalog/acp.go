@@ -169,7 +169,7 @@ func newACPDriver(cfg agentConfig) (*acpDriver, error) {
 			Fs:       acp.FileSystemCapabilities{ReadTextFile: false, WriteTextFile: false},
 			Terminal: false,
 		},
-		ClientInfo: &acp.Implementation{Name: "datalog-serve", Version: "0.1.0"},
+		ClientInfo: &acp.Implementation{Name: "datalog-serve", Version: appVersion()},
 	})
 	if err != nil {
 		_ = cmd.Process.Kill()

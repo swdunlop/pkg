@@ -326,17 +326,7 @@ func (s *session) loadData() error {
 		if err != nil {
 			return fmt.Errorf("loading parquet data from %s: %w", s.dataDir, err)
 		}
-		if s.dataCloser != nil {
-			_ = s.dataCloser.Close()
-		}
-		s.cfg = jsonfacts.Config{}
-		s.authoringCfg = jsonfacts.Config{}
-		s.schemaText = string(data)
-		s.dataDB = pdb
-		s.dataCloser = newRefCountedCloser(pdb)
-		s.derivedDB = nil
-		s.derivedProv = nil
-		s.gen++
+		s.setParquetData(string(data), pdb)
 		return nil
 	}
 
@@ -355,7 +345,7 @@ func (s *session) loadData() error {
 	}
 
 	var db *memory.Database
-	if strings.HasSuffix(s.dataDir, ".zip") {
+	if strings.HasSuffix(strings.ToLower(s.dataDir), ".zip") {
 		db, err = loadFromZip(&cfg, s.dataDir)
 	} else {
 		// Resolve *_from pattern files against the same directory LoadDir
@@ -389,6 +379,25 @@ func (s *session) loadData() error {
 	s.derivedProv = nil
 	s.gen++
 	return nil
+}
+
+// setParquetData installs an opened Parquet database onto s, releasing any
+// previously open data handle and invalidating cached derivations.
+func (s *session) setParquetData(schemaText string, pdb interface {
+	datalog.Database
+	io.Closer
+}) {
+	if s.dataCloser != nil {
+		_ = s.dataCloser.Close()
+	}
+	s.cfg = jsonfacts.Config{}
+	s.authoringCfg = jsonfacts.Config{}
+	s.schemaText = schemaText
+	s.dataDB = pdb
+	s.dataCloser = newRefCountedCloser(pdb)
+	s.derivedDB = nil
+	s.derivedProv = nil
+	s.gen++
 }
 
 // close releases any open lazy/Parquet backing handles held by s.
@@ -627,14 +636,14 @@ func (s *session) setRules(source string) ([]string, error) {
 // directory store on disk until a later phase retires it — see
 // runApplyRulesDocument's doc comment in rules_editor.go. On any error,
 // session state is unchanged.
-func (s *session) setRulesWithQueries(source string) ([]syntax.Query, error) {
+func (s *session) setRulesWithQueries(source string) ([]syntax.Query, []string, error) {
 	ruleset, err := parseUserProgram(source)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	if _, err := seminaive.New(s.engineOpts...).Compile(ruleset); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	s.rules = ruleset.Rules
@@ -644,7 +653,7 @@ func (s *session) setRulesWithQueries(source string) ([]syntax.Query, error) {
 	s.derivedDB = nil
 	s.derivedProv = nil
 	s.gen++
-	return ruleset.Queries, nil
+	return ruleset.Queries, ruleset.Warnings, nil
 }
 
 // loadRuleStore is the ONE chokepoint that rebuilds a session's rules from a
@@ -688,7 +697,7 @@ func (s *session) loadRuleStore(store *ruleStore) error {
 	s.lattices = nil
 	for _, k := range store.Order {
 		g := store.Groups[k]
-		if _, err := s.loadProgram(g.Text); err != nil {
+		if _, _, err := s.loadProgram(g.Text); err != nil {
 			return fmt.Errorf("%s: %w", g.File, err)
 		}
 	}
@@ -702,10 +711,10 @@ func (s *session) loadRuleStore(store *ruleStore) error {
 // loadProgram parses a Datalog source string containing multiple statements,
 // adding facts and rules to the session. Queries found in the source are
 // returned for the caller to execute and present.
-func (s *session) loadProgram(src string) ([]syntax.Query, error) {
+func (s *session) loadProgram(src string) ([]syntax.Query, []string, error) {
 	ruleset, err := parseUserProgram(src)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	for _, rule := range ruleset.Rules {
 		if fact, ok := rule.ToFact(); ok {
@@ -719,7 +728,7 @@ func (s *session) loadProgram(src string) ([]syntax.Query, error) {
 	s.derivedDB = nil
 	s.derivedProv = nil
 	s.gen++
-	return ruleset.Queries, nil
+	return ruleset.Queries, ruleset.Warnings, nil
 }
 
 // buildDB returns the database to evaluate against: the loaded data source

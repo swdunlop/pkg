@@ -491,7 +491,7 @@ func newConversationKit(ctx context.Context, cfg agentConfig, h *mcpHandlers, pa
 	if !validConversationMode(mode) {
 		return nil, fmt.Errorf("invalid conversation mode %q", mode)
 	}
-	srv := server.NewMCPServer("datalog", "0.1.0",
+	srv := server.NewMCPServer("datalog", appVersion(),
 		server.WithInstructions(mcpServerInstructions),
 		server.WithRecovery(),
 	)

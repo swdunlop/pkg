@@ -124,9 +124,12 @@ func cmdList(r *repl, _ string) error {
 }
 
 func cmdRules(r *repl, _ string) error {
-	if len(r.rules) == 0 && len(r.aggRules) == 0 {
+	if len(r.rules) == 0 && len(r.aggRules) == 0 && len(r.lattices) == 0 {
 		fmt.Fprintln(r.out, "No rules defined.")
 		return nil
+	}
+	for _, lat := range r.lattices {
+		fmt.Fprintf(r.out, "  %s\n", lat.String())
 	}
 	for _, rule := range r.rules {
 		fmt.Fprintf(r.out, "  %s\n", rule.String())
@@ -246,14 +249,25 @@ func cmdClear(r *repl, args string) error {
 	case "rules":
 		r.rules = nil
 		r.aggRules = nil
+		r.lattices = nil
+		r.derivedDB = nil
+		r.derivedProv = nil
+		r.gen++
 		fmt.Fprintln(r.out, "Rules cleared.")
 	case "facts":
 		r.facts = nil
+		r.derivedDB = nil
+		r.derivedProv = nil
+		r.gen++
 		fmt.Fprintln(r.out, "Facts cleared.")
 	case "", "all":
 		r.facts = nil
 		r.rules = nil
 		r.aggRules = nil
+		r.lattices = nil
+		r.derivedDB = nil
+		r.derivedProv = nil
+		r.gen++
 		fmt.Fprintln(r.out, "All facts and rules cleared.")
 	default:
 		return fmt.Errorf("usage: .clear [rules|facts|all]")

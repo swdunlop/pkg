@@ -106,7 +106,7 @@ func (r *repl) run() error {
 		}
 
 		if buf.Len() > 0 {
-			buf.WriteByte(' ')
+			buf.WriteByte('\n')
 		}
 		buf.WriteString(line)
 
@@ -140,46 +140,71 @@ func (r *repl) run() error {
 }
 
 // runPipe reads Datalog statements from stdin when not connected to a terminal.
-// Multi-line statements are accumulated until a line ending with '.' is seen.
+// Multi-line statements are accumulated with '\n' until complete. Errors are
+// written to stderr and cause runPipe to return a non-nil error (non-zero exit).
 func (r *repl) runPipe() error {
-	scanner := bufio.NewScanner(os.Stdin)
+	return r.runPipeFrom(os.Stdin, os.Stderr)
+}
+
+func (r *repl) runPipeFrom(in io.Reader, errOut io.Writer) error {
+	scanner := bufio.NewScanner(in)
 	var buf strings.Builder
+	var firstErr error
+	recordErr := func(err error) {
+		fmt.Fprintf(errOut, "error: %v\n", err)
+		if firstErr == nil {
+			firstErr = err
+		}
+	}
 	for scanner.Scan() {
 		line := scanner.Text()
 		text := strings.TrimSpace(line)
 		if text == "" {
+			if buf.Len() > 0 {
+				buf.WriteByte('\n')
+			}
 			continue
 		}
 		if buf.Len() > 0 {
-			buf.WriteByte(' ')
+			buf.WriteByte('\n')
 		}
-		buf.WriteString(text)
+		buf.WriteString(line)
 		full := strings.TrimSpace(buf.String())
-		if (strings.HasPrefix(full, ".") && !isDatalogDirective(full)) || strings.HasSuffix(full, ".") || strings.HasSuffix(full, "?") {
-			buf.Reset()
-			if strings.HasPrefix(full, ".") && !isDatalogDirective(full) {
-				if err := r.dispatchCommand(full); err != nil {
-					if err == io.EOF {
-						return nil
-					}
-					fmt.Fprintf(r.out, "error: %v\n", err)
+		if !isStatementComplete(full) {
+			continue
+		}
+		buf.Reset()
+		if strings.HasPrefix(full, ".") && !isDatalogDirective(full) {
+			if err := r.dispatchCommand(full); err != nil {
+				if err == io.EOF {
+					return firstErr
 				}
-			} else {
-				if err := r.execStatement(full); err != nil {
-					fmt.Fprintf(r.out, "error: %v\n", err)
-				}
+				recordErr(err)
+			}
+		} else {
+			if err := r.execStatement(full); err != nil {
+				recordErr(err)
 			}
 		}
 	}
-	return scanner.Err()
+	if err := scanner.Err(); err != nil {
+		return err
+	}
+	if rem := strings.TrimSpace(buf.String()); rem != "" {
+		recordErr(fmt.Errorf("unterminated statement at EOF: %s", rem))
+	}
+	return firstErr
 }
 
 // loadProgram loads a Datalog source string into the session and executes
 // any queries it contains, printing their results.
 func (r *repl) loadProgram(src string) error {
-	queries, err := r.session.loadProgram(src)
+	queries, warnings, err := r.session.loadProgram(src)
 	if err != nil {
 		return err
+	}
+	for _, w := range warnings {
+		fmt.Fprintf(os.Stderr, "warning: %s\n", w)
 	}
 	for _, q := range queries {
 		if err := r.execQuery(&q); err != nil {

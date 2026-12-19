@@ -77,7 +77,7 @@ func newMCPProxyServer(ctx context.Context, url, token string) (*server.MCPServe
 
 	initReq := mcp.InitializeRequest{}
 	initReq.Params.ProtocolVersion = mcp.LATEST_PROTOCOL_VERSION
-	initReq.Params.ClientInfo = mcp.Implementation{Name: "datalog-mcp-proxy", Version: "0.1.0"}
+	initReq.Params.ClientInfo = mcp.Implementation{Name: "datalog-mcp-proxy", Version: appVersion()}
 	if _, err := c.Initialize(ctx, initReq); err != nil {
 		c.Close()
 		return nil, nil, fmt.Errorf("initializing MCP session with %s: %w (check DATALOG_MCP_TOKEN)", url, err)
@@ -89,7 +89,7 @@ func newMCPProxyServer(ctx context.Context, url, token string) (*server.MCPServe
 		return nil, nil, fmt.Errorf("listing tools from %s: %w", url, err)
 	}
 
-	srv := server.NewMCPServer("datalog-mcp-proxy", "0.1.0",
+	srv := server.NewMCPServer("datalog-mcp-proxy", appVersion(),
 		server.WithInstructions(mcpServerInstructions),
 	)
 	for _, tool := range tools.Tools {

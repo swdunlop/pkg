@@ -378,7 +378,7 @@ func applyTestRules(t *testing.T, wb *workbench, rulesText string) {
 	defer cancel()
 	wb.h.mu.Lock()
 	defer wb.h.mu.Unlock()
-	if _, err := wb.h.sess.setRulesWithQueries(rulesText); err != nil {
+	if _, _, err := wb.h.sess.setRulesWithQueries(rulesText); err != nil {
 		t.Fatalf("setRulesWithQueries: %v", err)
 	}
 	db, prov, err := wb.h.sess.evaluate(ctx)
