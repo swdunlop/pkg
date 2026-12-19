@@ -189,17 +189,17 @@ func (e apiCodeErr) ErrorCode() string { return string(e) }
 
 type cancelCheckingS3 struct {
 	fakeS3
-	failFirst  error
-	sawCancel  chan struct{}
-	firstFired chan struct{}
+	failFirst     error
+	sawCancel     chan struct{}
+	secondStarted chan struct{}
 }
 
 func (c *cancelCheckingS3) GetObject(ctx context.Context, params *s3.GetObjectInput, optFns ...func(*s3.Options)) (*s3.GetObjectOutput, error) {
 	if aws.ToString(params.Range) == "bytes=0-15" {
-		close(c.firstFired)
+		<-c.secondStarted
 		return nil, c.failFirst
 	}
-	<-c.firstFired
+	close(c.secondStarted)
 	<-ctx.Done()
 	select {
 	case c.sawCancel <- struct{}{}:
@@ -224,9 +224,9 @@ func TestS3SourcePreconditionFailedAndSiblingCancel(t *testing.T) {
 	// Sibling cancellation on first error in ReadRanges.
 	wantErr := errors.New("boom")
 	cs3 := &cancelCheckingS3{
-		failFirst:  wantErr,
-		sawCancel:  make(chan struct{}, 1),
-		firstFired: make(chan struct{}),
+		failFirst:     wantErr,
+		sawCancel:     make(chan struct{}, 1),
+		secondStarted: make(chan struct{}),
 	}
 	oCancel := NewWithSize(cs3, "b", "k", 1024, "", Options{MaxConcurrency: 2})
 	_, err := oCancel.ReadRanges(context.Background(), []rangereader.ByteRange{

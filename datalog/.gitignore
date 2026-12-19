@@ -1,0 +1,15 @@
+# Compiled binaries & profiles
+/datalog
+/cmd/datalog/datalog
+*.test
+*.prof
+
+# Local multi-module workspace overrides
+/go.work
+/go.work.sum
+
+# Local tool / session state
+.crush/
+.claude/
+.datalog/
+TODO.md

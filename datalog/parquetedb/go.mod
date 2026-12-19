@@ -1,8 +1,11 @@
 module swdunlop.dev/pkg/datalog/parquetedb
 
-go 1.26.4
+go 1.26.0
 
-require swdunlop.dev/pkg/datalog v0.0.0
+require (
+	github.com/parquet-go/parquet-go v0.34.0
+	swdunlop.dev/pkg/datalog v0.0.0
+)
 
 require (
 	github.com/andybalholm/brotli v1.3.0 // indirect
@@ -10,7 +13,6 @@ require (
 	github.com/klauspost/compress v1.21.0 // indirect
 	github.com/parquet-go/bitpack v1.1.1 // indirect
 	github.com/parquet-go/jsonlite v1.5.7 // indirect
-	github.com/parquet-go/parquet-go v0.34.0 // indirect
 	github.com/pierrec/lz4/v4 v4.1.35 // indirect
 	github.com/twpayne/go-geom v1.6.1 // indirect
 	golang.org/x/sys v0.48.0 // indirect

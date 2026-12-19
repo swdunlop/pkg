@@ -1,6 +1,6 @@
 module swdunlop.dev/pkg/datalog/parquetedb/s3source
 
-go 1.26.4
+go 1.26.0
 
 require (
 	github.com/aws/aws-sdk-go-v2 v1.43.4

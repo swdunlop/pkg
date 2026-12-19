@@ -14,6 +14,7 @@ require (
 	github.com/lmorg/readline/v4 v4.2.2
 	github.com/mark3labs/kit v0.83.1
 	github.com/mark3labs/mcp-go v0.56.0
+	github.com/parquet-go/parquet-go v0.34.0
 	github.com/spf13/pflag v1.0.10
 	github.com/swdunlop/html-go v0.0.0-20260516020012-2f75bf10154d
 	golang.org/x/term v0.44.0
@@ -83,7 +84,6 @@ require (
 	github.com/muesli/termenv v0.16.0 // indirect
 	github.com/parquet-go/bitpack v1.1.1 // indirect
 	github.com/parquet-go/jsonlite v1.5.7 // indirect
-	github.com/parquet-go/parquet-go v0.34.0 // indirect
 	github.com/pelletier/go-toml/v2 v2.4.2 // indirect
 	github.com/pierrec/lz4/v4 v4.1.35 // indirect
 	github.com/rivo/uniseg v0.4.7 // indirect
