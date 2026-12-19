@@ -1,9 +1,8 @@
 package seminaive
 
 import (
-	"sort"
-
 	"swdunlop.dev/pkg/datalog"
+	"swdunlop.dev/pkg/datalog/internal/interned"
 )
 
 // registerJSONBuiltins installs the composite destructuring builtins. They are
@@ -49,32 +48,6 @@ var builtinBuiltinArity = map[string]int{
 	"@json_items": 3, // Obj, K, V
 }
 
-// jsonValue converts a normalized JSON sub-value (from a Composite's decoded
-// form) into an engine value: scalars pass through, true/false/null become
-// the dedicated constants, and nested objects/arrays become composites in
-// their own right.
-//
-// The map[string]any/[]any case uses datalog.NewCompositeTrusted rather than
-// NewComposite: v is always a subtree pulled straight out of an existing
-// Composite's already-normalized decoded form (every caller reaches jsonValue
-// with a value read from a *datalog.Composite's Value()), so re-running
-// NewComposite's normalizeJSON copy-and-validate pass on it is redundant work
-// paid on every extraction in the fixpoint's inner loop. NewCompositeTrusted
-// only re-derives the canonical encoding, which it cannot avoid producing.
-func jsonValue(v any) (any, bool) {
-	switch val := v.(type) {
-	case nil:
-		return datalog.Null{}, true
-	case bool:
-		return datalog.Bool(val), true
-	case string, int64, float64:
-		return val, true
-	case map[string]any, []any:
-		return datalog.NewCompositeTrusted(val), true
-	}
-	return nil, false
-}
-
 // jsonGet implements @json_get(Obj, Key, V) / @json_get(Arr, Idx, V).
 // Fails on missing key, out-of-range index, or non-composite input.
 func jsonGet(inputs []any) (any, bool) {
@@ -85,23 +58,27 @@ func jsonGet(inputs []any) (any, bool) {
 	if !ok {
 		return nil, false
 	}
-	switch container := c.Value().(type) {
-	case map[string]any:
+	switch c.Kind() {
+	case "object":
 		key, ok := inputs[1].(string)
 		if !ok {
 			return nil, false
 		}
-		v, present := container[key]
+		v, present := c.Get(key)
 		if !present {
 			return nil, false
 		}
-		return jsonValue(v)
-	case []any:
+		return interned.ConstantToAny(v), true
+	case "array":
 		idx, ok := inputs[1].(int64)
-		if !ok || idx < 0 || idx >= int64(len(container)) {
+		if !ok || idx < 0 || idx >= int64(c.Len()) {
 			return nil, false
 		}
-		return jsonValue(container[idx])
+		v, present := c.Index(int(idx))
+		if !present {
+			return nil, false
+		}
+		return interned.ConstantToAny(v), true
 	}
 	return nil, false
 }
@@ -112,37 +89,30 @@ func jsonLen(inputs []any) (any, bool) {
 		return nil, false
 	}
 	c, ok := inputs[0].(*datalog.Composite)
-	if !ok {
+	if !ok || c.Kind() == "" {
 		return nil, false
 	}
-	switch container := c.Value().(type) {
-	case map[string]any:
-		return int64(len(container)), true
-	case []any:
-		return int64(len(container)), true
-	}
-	return nil, false
+	return int64(c.Len()), true
 }
 
 // jsonType implements @json_type(V, T), classifying any engine value as
-// "object", "array", "string", "integer", "float", "bool", "null", or "id".
+// "object", "array", "string", "integer", "uint", "float", "bool", "null", or "id".
 func jsonType(inputs []any) (any, bool) {
 	if len(inputs) != 1 {
 		return nil, false
 	}
 	switch v := inputs[0].(type) {
 	case *datalog.Composite:
-		switch v.Value().(type) {
-		case map[string]any:
-			return "object", true
-		case []any:
-			return "array", true
+		if k := v.Kind(); k != "" {
+			return k, true
 		}
 		return nil, false
 	case string:
 		return "string", true
 	case int64:
 		return "integer", true
+	case uint64:
+		return "uint", true
 	case float64:
 		return "float", true
 	case datalog.Bool:
@@ -165,18 +135,11 @@ func jsonSlice(inputs []any) (any, bool) {
 	if !ok {
 		return nil, false
 	}
-	arr, ok := c.Value().([]any)
-	if !ok {
-		return nil, false
-	}
 	from, ok := inputs[1].(int64)
-	if !ok || from < 0 || from > int64(len(arr)) {
+	if !ok || from < 0 || from > int64(c.Len()) {
 		return nil, false
 	}
-	// arr is already the normalized decoded form of c; arr[from:] reuses its
-	// (already-normalized) elements under a new slice header, so this is the
-	// same already-normalized-subtree case jsonValue documents.
-	return datalog.NewCompositeTrusted(arr[from:]), true
+	return c.Slice(int(from))
 }
 
 // jsonEach implements @json_each(Arr, Elem), yielding each array element.
@@ -188,16 +151,8 @@ func jsonEach(inputs []any, yield func(outputs []any) bool) {
 	if !ok {
 		return
 	}
-	arr, ok := c.Value().([]any)
-	if !ok {
-		return
-	}
-	for _, elem := range arr {
-		v, ok := jsonValue(elem)
-		if !ok {
-			continue
-		}
-		if !yield([]any{v}) {
+	for elem := range c.Each() {
+		if !yield([]any{interned.ConstantToAny(elem)}) {
 			return
 		}
 	}
@@ -213,21 +168,8 @@ func jsonItems(inputs []any, yield func(outputs []any) bool) {
 	if !ok {
 		return
 	}
-	obj, ok := c.Value().(map[string]any)
-	if !ok {
-		return
-	}
-	keys := make([]string, 0, len(obj))
-	for k := range obj {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	for _, k := range keys {
-		v, ok := jsonValue(obj[k])
-		if !ok {
-			continue
-		}
-		if !yield([]any{k, v}) {
+	for k, v := range c.Items() {
+		if !yield([]any{k, interned.ConstantToAny(v)}) {
 			return
 		}
 	}

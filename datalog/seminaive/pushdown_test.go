@@ -74,14 +74,14 @@ func (s *spyPushdownDB) Query(pred string, terms ...datalog.Term) iter.Seq[[]dat
 	}
 }
 
-func (s *spyPushdownDB) FactCount(pred string, arity int) int {
-	return len(s.tables[datalog.PredArity{Name: pred, Arity: arity}])
+func (s *spyPushdownDB) FactCount(pred string, arity int) int64 {
+	return int64(len(s.tables[datalog.PredArity{Name: pred, Arity: arity}]))
 }
 
-func (s *spyPushdownDB) PredicateCounts() iter.Seq2[datalog.PredArity, int] {
-	return func(yield func(datalog.PredArity, int) bool) {
+func (s *spyPushdownDB) PredicateCounts() iter.Seq2[datalog.PredArity, int64] {
+	return func(yield func(datalog.PredArity, int64) bool) {
 		for pa, rows := range s.tables {
-			if !yield(pa, len(rows)) {
+			if !yield(pa, int64(len(rows))) {
 				return
 			}
 		}

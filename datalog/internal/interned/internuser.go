@@ -29,7 +29,12 @@ func (d *Dict) InternUser(v any) (uint64, error) {
 	switch val := v.(type) {
 	// Already dict-native; intern as-is. (datalog.ID, Bool, Null, and
 	// *Composite are also Constants, but need no unwrapping.)
-	case int64, uint64, float64, string, datalog.ID, datalog.Bool, datalog.Null, *datalog.Composite:
+	case int64, uint64, float64, string, datalog.ID, datalog.Bool, datalog.Null:
+		return d.Intern(val), nil
+	case *datalog.Composite:
+		if val == nil || val.Value() == nil {
+			return 0, fmt.Errorf("nil or uninitialized *datalog.Composite")
+		}
 		return d.Intern(val), nil
 
 	// Go integer types, widened to int64/uint64.

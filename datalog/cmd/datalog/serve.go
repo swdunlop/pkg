@@ -453,7 +453,7 @@ func (wb *workbench) runLoadJob(done chan<- struct{}) {
 			for _, c := range cdb.PredicateCounts() {
 				predicates++
 				if c > 0 {
-					n += c
+					n += int(c)
 				}
 			}
 		} else {

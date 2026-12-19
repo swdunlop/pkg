@@ -936,7 +936,7 @@ func (l *layeredDatabase) QueryPushdown(ctx context.Context, q datalog.PushdownQ
 	}
 }
 
-func (l *layeredDatabase) FactCount(pred string, arity int) int {
+func (l *layeredDatabase) FactCount(pred string, arity int) int64 {
 	pa := datalog.PredArity{Name: pred, Arity: arity}
 	if l.pureEDB[pa] {
 		if cd, ok := l.edb.(datalog.CountedDatabase); ok {
@@ -953,8 +953,8 @@ func (l *layeredDatabase) FactCount(pred string, arity int) int {
 	return -1
 }
 
-func (l *layeredDatabase) PredicateCounts() iter.Seq2[datalog.PredArity, int] {
-	return func(yield func(datalog.PredArity, int) bool) {
+func (l *layeredDatabase) PredicateCounts() iter.Seq2[datalog.PredArity, int64] {
+	return func(yield func(datalog.PredArity, int64) bool) {
 		seen := make(map[datalog.PredArity]bool)
 		if cd, ok := l.mem.(datalog.CountedDatabase); ok {
 			for pa, n := range cd.PredicateCounts() {

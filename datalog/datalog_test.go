@@ -1,6 +1,10 @@
 package datalog
 
-import "testing"
+import (
+	"encoding/json"
+	"math"
+	"testing"
+)
 
 // --- DeclarationSet keyed by (name, arity) regression tests ---
 //
@@ -186,5 +190,140 @@ func TestTermNullCheckConstant(t *testing.T) {
 	}
 	if TermNull.CheckConstant(String("x")) {
 		t.Error("TermNull.CheckConstant(String(\"x\")): expected false")
+	}
+}
+
+func TestNullAndCompositeJSONAndNilGuards(t *testing.T) {
+	// Null marshals to JSON null (not {}).
+	b, err := json.Marshal(Null{})
+	if err != nil || string(b) != "null" {
+		t.Fatalf("json.Marshal(Null{}) = %q, %v; want \"null\"", string(b), err)
+	}
+
+	// Nil and zero *Composite never panic and produce safe defaults.
+	var nilComp *Composite
+	if nilComp.Value() != nil || nilComp.Canonical() != "" || nilComp.String() != "null" || nilComp.Kind() != "" || nilComp.Len() != 0 {
+		t.Fatalf("unexpected nil *Composite behavior")
+	}
+	if _, ok := nilComp.Get("a"); ok {
+		t.Fatal("nilComp.Get should return false")
+	}
+	if _, ok := nilComp.Index(0); ok {
+		t.Fatal("nilComp.Index should return false")
+	}
+	if _, ok := nilComp.Slice(0); ok {
+		t.Fatal("nilComp.Slice should return false")
+	}
+	if TermJSON.CheckConstant(nilComp) {
+		t.Fatal("TermJSON must reject nil *Composite")
+	}
+	if data, err := json.Marshal(nilComp); err != nil || string(data) != "null" {
+		t.Fatalf("json.Marshal(nilComp) = %q, %v", string(data), err)
+	}
+	zeroComp := &Composite{}
+	if TermJSON.CheckConstant(zeroComp) {
+		t.Fatal("TermJSON must reject zero-value *Composite")
+	}
+	if data, err := json.Marshal(zeroComp); err != nil || string(data) != "null" {
+		t.Fatalf("json.Marshal(zeroComp) = %q, %v", string(data), err)
+	}
+
+	// Composite UnmarshalJSON + uint64 preservation + safe accessors.
+	var c Composite
+	raw := []byte(`{"u":18446744073709551615,"arr":[10,{"nested":true},null]}`)
+	if err := json.Unmarshal(raw, &c); err != nil {
+		t.Fatalf("Composite.UnmarshalJSON: %v", err)
+	}
+	if c.Kind() != "object" || c.Len() != 2 {
+		t.Fatalf("Kind=%q Len=%d", c.Kind(), c.Len())
+	}
+	uVal, ok := c.Get("u")
+	if !ok || uVal != Uint(math.MaxUint64) {
+		t.Fatalf("Get(u) = %T(%v), %v; want Uint(MaxUint64)", uVal, uVal, ok)
+	}
+	arrVal, ok := c.Get("arr")
+	if !ok {
+		t.Fatal("Get(arr) missing")
+	}
+	arrComp := arrVal.(*Composite)
+	if arrComp.Kind() != "array" || arrComp.Len() != 3 {
+		t.Fatalf("arr Kind=%q Len=%d", arrComp.Kind(), arrComp.Len())
+	}
+	elem0, ok := arrComp.Index(0)
+	if !ok || elem0 != Integer(10) {
+		t.Fatalf("Index(0) = %T(%v), %v", elem0, elem0, ok)
+	}
+	tail, ok := arrComp.Slice(1)
+	if !ok || tail.Canonical() != `[{"nested":true},null]` {
+		t.Fatalf("Slice(1) = %v, %v", tail, ok)
+	}
+	var keys []string
+	for k := range c.Items() {
+		keys = append(keys, k)
+	}
+	if len(keys) != 2 || keys[0] != "arr" || keys[1] != "u" {
+		t.Fatalf("Items keys = %v", keys)
+	}
+
+	// Fact JSON round-trip (including Null, Uint, Composite).
+	in := Fact{
+		Name: "evt",
+		Terms: []Constant{
+			String("host1"),
+			Integer(-5),
+			Uint(math.MaxUint64),
+			Float(1.5),
+			Bool(true),
+			Null{},
+			&c,
+		},
+	}
+	encoded, err := json.Marshal(in)
+	if err != nil {
+		t.Fatalf("Marshal Fact: %v", err)
+	}
+	var out Fact
+	if err := json.Unmarshal(encoded, &out); err != nil {
+		t.Fatalf("Unmarshal Fact: %v", err)
+	}
+	if out.Name != in.Name || len(out.Terms) != len(in.Terms) {
+		t.Fatalf("Fact round-trip mismatch: %+v vs %+v", out, in)
+	}
+	if out.Terms[2] != Uint(math.MaxUint64) || out.Terms[5] != (Null{}) {
+		t.Fatalf("Fact uint/null mismatch: %#v", out.Terms)
+	}
+	if out.Terms[6].(*Composite).Canonical() != c.Canonical() {
+		t.Fatalf("Fact composite mismatch: %v vs %v", out.Terms[6], &c)
+	}
+}
+
+func TestDeclarationSetMethods(t *testing.T) {
+	var zero DeclarationSet
+	if zero.Len() != 0 {
+		t.Fatalf("zero.Len() = %d", zero.Len())
+	}
+	if _, ok := zero.Lookup("p", 1); ok {
+		t.Fatal("zero.Lookup should return false")
+	}
+	if err := zero.CheckFact(Fact{Name: "p", Terms: []Constant{Integer(1)}}); err != nil {
+		t.Fatalf("zero.CheckFact: %v", err)
+	}
+
+	ds := NewDeclarationSet(func(yield func(Declaration) bool) {
+		yield(Declaration{Name: "b", Terms: []TermDeclaration{{Name: "x", Type: TermUint}}})
+		yield(Declaration{Name: "a", Terms: []TermDeclaration{{Name: "x", Type: TermString}}})
+	})
+	if ds.Len() != 2 {
+		t.Fatalf("ds.Len() = %d, want 2", ds.Len())
+	}
+	if d, ok := ds.Lookup("b", 1); !ok || d.Name != "b" {
+		t.Fatalf("ds.Lookup(b, 1) = %+v, %v", d, ok)
+	}
+	var names []string
+	for d := range ds.All() {
+		names = append(names, d.Name)
+	}
+	if len(names) != 2 || names[0] != "a" || names[1] != "b" {
+		t.Fatalf("ds.All() order = %v, want [a b]", names)
 	}
 }

@@ -199,7 +199,7 @@ func predicateFactCounts(sess *session) map[predArity]int {
 	}
 	if cdb, ok := db.(datalog.CountedDatabase); ok {
 		for pa, n := range cdb.PredicateCounts() {
-			counts[predArity{pa.Name, pa.Arity}] = n
+			counts[predArity{pa.Name, pa.Arity}] = int(n)
 		}
 	}
 	return counts

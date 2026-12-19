@@ -2,6 +2,7 @@ package memory
 
 import (
 	"iter"
+	"sort"
 	"sync"
 
 	"swdunlop.dev/pkg/datalog"
@@ -44,7 +45,21 @@ func init() {
 // Declarations iterates through ordered distinct declarations of predicates.
 func (db *Database) Declarations() iter.Seq[datalog.Declaration] {
 	return func(yield func(datalog.Declaration) bool) {
+		if db == nil {
+			return
+		}
+		type declKey struct {
+			name    string
+			arity   int
+			docOnly bool
+		}
+		seen := make(map[declKey]bool, len(db.decls))
 		for _, d := range db.decls {
+			k := declKey{name: d.Name, arity: len(d.Terms), docOnly: d.DocOnly}
+			if seen[k] {
+				continue
+			}
+			seen[k] = true
 			if !yield(d) {
 				return
 			}
@@ -54,6 +69,9 @@ func (db *Database) Declarations() iter.Seq[datalog.Declaration] {
 
 // Facts iterates through ordered distinct facts for a given predicate.
 func (db *Database) Facts(pred string, arity int) iter.Seq[[]datalog.Constant] {
+	if db == nil || db.dict == nil {
+		return func(yield func([]datalog.Constant) bool) {}
+	}
 	predID, ok := db.dict.Has(pred)
 	if !ok {
 		return func(yield func([]datalog.Constant) bool) {}
@@ -74,6 +92,9 @@ func (db *Database) Facts(pred string, arity int) iter.Seq[[]datalog.Constant] {
 // Query iterates through facts in the database that match the predicate and terms.
 // Constants in terms must match exactly; Variables act as wildcards.
 func (db *Database) Query(pred string, terms ...datalog.Term) iter.Seq[[]datalog.Constant] {
+	if db == nil || db.dict == nil {
+		return func(yield func([]datalog.Constant) bool) {}
+	}
 	predID, ok := db.dict.Has(pred)
 	if !ok {
 		return func(yield func([]datalog.Constant) bool) {}
@@ -118,12 +139,26 @@ func (db *Database) Query(pred string, terms ...datalog.Term) iter.Seq[[]datalog
 	}
 }
 
-// Predicates returns all predicate name/arity pairs that have at least one fact.
+// Predicates returns all predicate name/arity pairs that have at least one fact,
+// in deterministic (Name, Arity) order.
 func (db *Database) Predicates() iter.Seq2[string, int] {
 	return func(yield func(string, int) bool) {
+		if db == nil || db.dict == nil {
+			return
+		}
+		pairs := make([]datalog.PredArity, 0, len(db.facts.ByPred))
 		for key := range db.facts.ByPred {
 			pred := db.dict.Resolve(key.Pred).(string)
-			if !yield(pred, key.Arity) {
+			pairs = append(pairs, datalog.PredArity{Name: pred, Arity: key.Arity})
+		}
+		sort.Slice(pairs, func(i, j int) bool {
+			if pairs[i].Name != pairs[j].Name {
+				return pairs[i].Name < pairs[j].Name
+			}
+			return pairs[i].Arity < pairs[j].Arity
+		})
+		for _, pa := range pairs {
+			if !yield(pa.Name, pa.Arity) {
 				return
 			}
 		}
@@ -136,30 +171,46 @@ func (db *Database) Predicates() iter.Seq2[string, int] {
 // resolves every term of every row just to be discarded by the counter.
 // Returns 0 for a predicate/arity pair with no facts, whether or not the
 // predicate name is known to the database at all.
-func (db *Database) FactCount(pred string, arity int) int {
+func (db *Database) FactCount(pred string, arity int) int64 {
+	if db == nil || db.dict == nil {
+		return 0
+	}
 	predID, ok := db.dict.Has(pred)
 	if !ok {
 		return 0
 	}
-	return len(db.facts.Get(predID, arity))
+	return int64(len(db.facts.Get(predID, arity)))
 }
 
-// PredArity aliases [datalog.PredArity] for backward compatibility.
-type PredArity = datalog.PredArity
-
 // PredicateCounts iterates every predicate/arity pair that has at least one
-// fact (the same set Predicates enumerates) paired with its fact count.
-// Each count is O(1) (the same fact-slice length FactCount uses), so the
-// whole iteration is O(#predicates), not O(#facts) — the fix for
-// mcp.go's list_predicates and sample_facts, which previously ranged over
-// every fact of every predicate under the session's lock just to count
-// them (doc/features/mcp-server.md review item 7).
-func (db *Database) PredicateCounts() iter.Seq2[PredArity, int] {
-	return func(yield func(PredArity, int) bool) {
+// fact (the same set Predicates enumerates) paired with its fact count,
+// in deterministic (Name, Arity) order.
+func (db *Database) PredicateCounts() iter.Seq2[datalog.PredArity, int64] {
+	return func(yield func(datalog.PredArity, int64) bool) {
+		if db == nil || db.dict == nil {
+			return
+		}
+		type entry struct {
+			pa    datalog.PredArity
+			count int64
+		}
+		entries := make([]entry, 0, len(db.facts.ByPred))
 		for key := range db.facts.ByPred {
 			pred := db.dict.Resolve(key.Pred).(string)
-			n := len(db.facts.Get(key.Pred, key.Arity))
-			if !yield(PredArity{Name: pred, Arity: key.Arity}, n) {
+			n := int64(len(db.facts.Get(key.Pred, key.Arity)))
+			entries = append(entries, entry{
+				pa:    datalog.PredArity{Name: pred, Arity: key.Arity},
+				count: n,
+			})
+		}
+		sort.Slice(entries, func(i, j int) bool {
+			if entries[i].pa.Name != entries[j].pa.Name {
+				return entries[i].pa.Name < entries[j].pa.Name
+			}
+			return entries[i].pa.Arity < entries[j].pa.Arity
+		})
+		for _, e := range entries {
+			if !yield(e.pa, e.count) {
 				return
 			}
 		}
@@ -169,8 +220,8 @@ func (db *Database) PredicateCounts() iter.Seq2[PredArity, int] {
 // TotalFactCount returns the total number of facts across every predicate
 // in db, in O(#predicates) (summing each predicate's O(1) count) rather
 // than O(#facts) with every term of every row resolved and discarded.
-func (db *Database) TotalFactCount() int {
-	total := 0
+func (db *Database) TotalFactCount() int64 {
+	var total int64
 	for _, n := range db.PredicateCounts() {
 		total += n
 	}
@@ -180,8 +231,18 @@ func (db *Database) TotalFactCount() int {
 // Extend returns a new database containing all facts from db plus the extra facts.
 // The original database is not modified.
 func (db *Database) Extend(extra ...datalog.Fact) (*Database, error) {
-	dict := db.dict.Clone()
-	facts := db.facts.Clone()
+	var dict *interned.Dict
+	var facts interned.InternedFactSet
+	var decls []datalog.Declaration
+	if db == nil || db.dict == nil {
+		dict = interned.NewDict()
+		facts = interned.NewInternedFactSet()
+	} else {
+		dict = db.dict.Clone()
+		facts = db.facts.Clone()
+		decls = make([]datalog.Declaration, len(db.decls))
+		copy(decls, db.decls)
+	}
 	for _, f := range extra {
 		interned, err := dict.InternFact(f)
 		if err != nil {
@@ -189,8 +250,6 @@ func (db *Database) Extend(extra ...datalog.Fact) (*Database, error) {
 		}
 		facts.Add(interned)
 	}
-	decls := make([]datalog.Declaration, len(db.decls))
-	copy(decls, db.decls)
 	return &Database{dict: dict, facts: facts, decls: decls}, nil
 }
 
@@ -209,6 +268,13 @@ func NewBuilder() *Builder {
 	}
 }
 
+func (b *Builder) ensureInit() {
+	if b.dict == nil {
+		b.dict = interned.NewDict()
+		b.facts = interned.NewInternedFactSet()
+	}
+}
+
 // AddDeclaration adds a predicate declaration to the database.
 func (b *Builder) AddDeclaration(d datalog.Declaration) {
 	b.decls = append(b.decls, d)
@@ -216,6 +282,7 @@ func (b *Builder) AddDeclaration(d datalog.Declaration) {
 
 // AddFact adds a fact to the database.
 func (b *Builder) AddFact(f datalog.Fact) error {
+	b.ensureInit()
 	interned, err := b.dict.InternFact(f)
 	if err != nil {
 		return err
@@ -224,11 +291,17 @@ func (b *Builder) AddFact(f datalog.Fact) error {
 	return nil
 }
 
-// Build finalizes the database and returns it.
+// Build finalizes and returns the constructed Database, resetting the builder
+// so subsequent writes to the builder cannot mutate the returned Database.
 func (b *Builder) Build() *Database {
-	return &Database{
+	b.ensureInit()
+	db := &Database{
 		dict:  b.dict,
 		facts: b.facts,
 		decls: b.decls,
 	}
+	b.dict = nil
+	b.facts = interned.InternedFactSet{}
+	b.decls = nil
+	return db
 }

@@ -140,25 +140,13 @@ const (
 )
 
 // NormalizeNumeric converts float64 values that represent exact integers
-// to int64, ensuring JSON numbers and Datalog integer literals intern
-// identically.
+// in [-2^63, 2^63) to int64, and uint64 values <= MaxInt64 to int64, ensuring
+// JSON numbers and Datalog integer literals intern identically.
 //
-// The range is checked explicitly before ever converting to int64, rather
-// than converting first and checking the round-trip: Go's float64->int64
-// conversion is implementation-defined for out-of-range values, and at
-// least one real platform disagrees with amd64 about the result. On
-// arm64, FCVTZS saturates an out-of-range float to MaxInt64, and
-// float64(math.MaxInt64) rounds back up to exactly 2^63 -- so a
-// round-trip-only guard (float64(int64(f)) == f) would accept f == 2^63
-// and mint it as int64 math.MaxInt64 (9223372036854775807), a value one
-// off from the true magnitude and indistinguishable from a genuine
-// MaxInt64 fact, while amd64 would reject the same input. Reachable from
-// the public API via a JSONL number literal like 9223372036854775808
-// (strconv.ParseInt fails, jsonfacts falls back to json.Number.Float64,
-// which returns exactly 2^63). The explicit pre-check never performs the
-// implementation-defined conversion for any out-of-range float, so the
-// result is identical on every platform: 2^63 (and anything >=) stays a
-// float64, never becomes an int64.
+// Range bounds are checked explicitly before converting to int64 because
+// out-of-range float->int64 conversions are implementation-defined across
+// architectures (e.g., arm64 FCVTZS saturates). Floats >= 2^63 stay float64
+// so values like 1e19 or (1<<63)+0.5 do not coerce into uint64.
 func NormalizeNumeric(v any) any {
 	switch n := v.(type) {
 	case float64:
@@ -334,6 +322,14 @@ func (d *Dict) InternFact(fact datalog.Fact) (InternedFact, error) {
 	var f InternedFact
 	if len(fact.Terms) > MaxFactArity {
 		return f, fmt.Errorf("fact %s has arity %d, exceeds maximum %d", fact.Name, len(fact.Terms), MaxFactArity)
+	}
+	for i, c := range fact.Terms {
+		if c == nil {
+			return f, fmt.Errorf("fact %s term %d is nil", fact.Name, i)
+		}
+		if comp, ok := c.(*datalog.Composite); ok && (comp == nil || comp.Value() == nil) {
+			return f, fmt.Errorf("fact %s term %d is nil or uninitialized *Composite", fact.Name, i)
+		}
 	}
 	f.Pred = d.Intern(fact.Name)
 	f.Arity = len(fact.Terms)

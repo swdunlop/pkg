@@ -146,7 +146,7 @@ func TestFactCountMatchesFacts(t *testing.T) {
 		t.Errorf("FactCount(nope, 1) = %d, want 0 (unknown predicate)", got)
 	}
 
-	scanned := 0
+	var scanned int64
 	for range db.Facts("event", 1) {
 		scanned++
 	}
@@ -174,11 +174,11 @@ func TestPredicateCountsMatchesFacts(t *testing.T) {
 	}
 	db := b.Build()
 
-	got := map[memory.PredArity]int{}
+	got := map[datalog.PredArity]int64{}
 	for pa, n := range db.PredicateCounts() {
 		got[pa] = n
 	}
-	want := map[memory.PredArity]int{
+	want := map[datalog.PredArity]int64{
 		{Name: "event", Arity: 1}: 3,
 		{Name: "proc", Arity: 2}:  1,
 	}
@@ -193,17 +193,71 @@ func TestPredicateCountsMatchesFacts(t *testing.T) {
 
 	// Cross-check against Predicates()/Facts() directly.
 	for name, arity := range db.Predicates() {
-		scanned := 0
+		var scanned int64
 		for range db.Facts(name, arity) {
 			scanned++
 		}
-		pa := memory.PredArity{Name: name, Arity: arity}
+		pa := datalog.PredArity{Name: name, Arity: arity}
 		if got[pa] != scanned {
 			t.Errorf("PredicateCounts[%v] = %d, but ranging over Facts gives %d", pa, got[pa], scanned)
 		}
 	}
 
-	if total := db.TotalFactCount(); total != len(facts) {
+	if total := db.TotalFactCount(); total != int64(len(facts)) {
 		t.Errorf("TotalFactCount() = %d, want %d", total, len(facts))
+	}
+}
+
+func TestZeroValueDatabaseAndBuilderIsolation(t *testing.T) {
+	// Zero-value *memory.Database never panics.
+	var zero memory.Database
+	if zero.FactCount("p", 1) != 0 || zero.TotalFactCount() != 0 {
+		t.Fatal("zero Database counts should be 0")
+	}
+	for range zero.Predicates() {
+		t.Fatal("zero Database should have no predicates")
+	}
+	for range zero.Facts("p", 1) {
+		t.Fatal("zero Database should have no facts")
+	}
+	for range zero.Query("p", datalog.Variable("X")) {
+		t.Fatal("zero Database should have no query matches")
+	}
+
+	// Builder rejects nil Constant and nil *Composite.
+	b := memory.NewBuilder()
+	if err := b.AddFact(datalog.Fact{Name: "p", Terms: []datalog.Constant{nil}}); err == nil {
+		t.Fatal("expected error for nil Constant")
+	}
+	var nilComp *datalog.Composite
+	if err := b.AddFact(datalog.Fact{Name: "p", Terms: []datalog.Constant{nilComp}}); err == nil {
+		t.Fatal("expected error for nil *Composite")
+	}
+
+	// Build() isolates the returned Database from subsequent Builder writes.
+	b.AddDeclaration(datalog.Declaration{Name: "p", Terms: []datalog.TermDeclaration{{Name: "x"}}})
+	b.AddDeclaration(datalog.Declaration{Name: "p", Terms: []datalog.TermDeclaration{{Name: "x"}}})
+	if err := b.AddFact(datalog.Fact{Name: "p", Terms: []datalog.Constant{datalog.Integer(1)}}); err != nil {
+		t.Fatal(err)
+	}
+	db1 := b.Build()
+
+	// Mutating b after Build() must not affect db1.
+	if err := b.AddFact(datalog.Fact{Name: "p", Terms: []datalog.Constant{datalog.Integer(2)}}); err != nil {
+		t.Fatal(err)
+	}
+	db2 := b.Build()
+
+	if db1.FactCount("p", 1) != 1 || db2.FactCount("p", 1) != 1 {
+		t.Fatalf("Builder isolation broken: db1=%d db2=%d", db1.FactCount("p", 1), db2.FactCount("p", 1))
+	}
+
+	// Declarations() deduplicates identical declarations.
+	declCount := 0
+	for range db1.Declarations() {
+		declCount++
+	}
+	if declCount != 1 {
+		t.Fatalf("expected 1 deduplicated declaration, got %d", declCount)
 	}
 }

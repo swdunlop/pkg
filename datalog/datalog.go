@@ -1,7 +1,9 @@
 package datalog
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"iter"
 	"sort"
@@ -21,12 +23,12 @@ func (Empty) Declarations() iter.Seq[Declaration] {
 }
 
 // Facts implements [Database] by yielding nothing.
-func (e Empty) Facts(pred string, arity int) iter.Seq[[]Constant] {
+func (Empty) Facts(pred string, arity int) iter.Seq[[]Constant] {
 	return func(yield func([]Constant) bool) {}
 }
 
 // Query implements [Database] by matching nothing.
-func (e Empty) Query(pred string, terms ...Term) iter.Seq[[]Constant] {
+func (Empty) Query(pred string, terms ...Term) iter.Seq[[]Constant] {
 	return func(yield func([]Constant) bool) {}
 }
 
@@ -62,6 +64,44 @@ type Fact struct {
 	Terms []Constant `json:"terms"`
 }
 
+// UnmarshalJSON decodes a JSON object {"name": "...", "terms": [...]} into f.
+// JSON scalars decode to [String], [Integer], [Uint], [Float], [Bool], or [Null];
+// nested JSON objects and arrays decode to [*Composite]. Note that [ID] terms
+// cannot be distinguished from integers in standard JSON and decode as [Integer]/[Uint].
+func (f *Fact) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		Name  string            `json:"name"`
+		Terms []json.RawMessage `json:"terms"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	terms := make([]Constant, len(raw.Terms))
+	for i, elem := range raw.Terms {
+		dec := json.NewDecoder(bytes.NewReader(elem))
+		dec.UseNumber()
+		v, err := decodeStrict(dec)
+		if err != nil {
+			return fmt.Errorf("term %d: %w", i, err)
+		}
+		if _, err := dec.Token(); err == nil {
+			return fmt.Errorf("term %d: unexpected trailing JSON data", i)
+		}
+		norm, err := normalizeJSON(v)
+		if err != nil {
+			return fmt.Errorf("term %d: %w", i, err)
+		}
+		c, ok := normalizedToConstant(norm)
+		if !ok {
+			return fmt.Errorf("term %d: unsupported JSON value %T", i, norm)
+		}
+		terms[i] = c
+	}
+	f.Name = raw.Name
+	f.Terms = terms
+	return nil
+}
+
 // A Declaration describes a predicate by naming its terms.
 //
 // A Declaration with DocOnly set is documentation-only: it names a
@@ -86,7 +126,7 @@ type Declaration struct {
 type TermDeclaration struct {
 	Name string   `json:"name"`           // the name of the term, empty for anonymous terms
 	Use  string   `json:"use"`            // markdown text explaining the term's meaning.
-	Type TermType `json:"type,omitempty"` // optional type constraint: "string", "integer", "float", "id", "json", "bool", "null", or "" (any)
+	Type TermType `json:"type,omitempty"` // optional type constraint: "string", "integer", "uint", "float", "id", "json", "bool", "null", or "" (any)
 }
 
 // TermType constrains the expected type of a term in a declaration.
@@ -132,8 +172,8 @@ func (typ TermType) CheckConstant(c Constant) bool {
 		_, ok := c.(ID)
 		return ok
 	case TermJSON:
-		_, ok := c.(*Composite)
-		return ok
+		v, ok := c.(*Composite)
+		return ok && v != nil && v.decoded != nil
 	case TermBool:
 		_, ok := c.(Bool)
 		return ok
@@ -157,22 +197,10 @@ func (typ TermType) CheckTerm(t Term) bool {
 	return typ.CheckConstant(c)
 }
 
-// declKey indexes a DeclarationSet by predicate name AND arity, matching how
-// the fact store itself is keyed (see internal/interned.PredArityI). Keying
-// by name alone would let a second declaration for the same name but a
-// different arity (e.g. p/1 then p/2) silently overwrite -- or, with the
-// first-wins rule below, silently lose to -- the first one, so the loader
-// would reject valid records under the dropped arity and CheckAtom would
-// fail compilation for rules that legitimately use it.
-type declKey struct {
-	Name  string
-	Arity int
-}
-
-// DeclarationSet indexes declarations by predicate name AND arity (see
-// [declKey]) for type checking. A predicate may have a distinct declaration
-// per arity it is used at; declaring name/1 does not affect checking for
-// name/2, and vice versa, and both are independently enforced.
+// DeclarationSet indexes declarations by predicate name AND arity ([PredArity])
+// for type checking. A predicate may have a distinct declaration per arity it
+// is used at; declaring name/1 does not affect checking for name/2, and vice
+// versa, and both are independently enforced.
 //
 // A (name, arity) pair with no matching declaration but with a declaration
 // for the same name at a DIFFERENT arity is an arity mismatch (CheckFact and
@@ -188,7 +216,11 @@ type declKey struct {
 // seminaive/transformer.go) sets DocOnly: true; [NewDeclarationSet] skips
 // DocOnly declarations entirely, so they cannot flag any arity of that
 // predicate as a mismatch.
-type DeclarationSet map[declKey]Declaration
+//
+// The zero value of DeclarationSet is valid and empty.
+type DeclarationSet struct {
+	decls map[PredArity]Declaration
+}
 
 // NewDeclarationSet builds a DeclarationSet from declarations, keyed by
 // (name, arity), for use with [DeclarationSet.CheckFact] and
@@ -199,17 +231,55 @@ type DeclarationSet map[declKey]Declaration
 // later ones with the same name and arity are ignored. Declarations for the
 // same name at different arities are independent and both kept.
 func NewDeclarationSet(decls iter.Seq[Declaration]) DeclarationSet {
-	ds := DeclarationSet{}
+	var m map[PredArity]Declaration
 	for d := range decls {
 		if d.DocOnly {
 			continue
 		}
-		k := declKey{d.Name, len(d.Terms)}
-		if _, exists := ds[k]; !exists {
-			ds[k] = d
+		if m == nil {
+			m = make(map[PredArity]Declaration)
+		}
+		k := PredArity{Name: d.Name, Arity: len(d.Terms)}
+		if _, exists := m[k]; !exists {
+			m[k] = d
 		}
 	}
-	return ds
+	return DeclarationSet{decls: m}
+}
+
+// Len returns the number of checking declarations in ds.
+func (ds DeclarationSet) Len() int {
+	return len(ds.decls)
+}
+
+// Lookup returns the declaration for (name, arity), if present.
+func (ds DeclarationSet) Lookup(name string, arity int) (Declaration, bool) {
+	d, ok := ds.decls[PredArity{Name: name, Arity: arity}]
+	return d, ok
+}
+
+// All iterates over all declarations in ds in deterministic (Name, Arity) order.
+func (ds DeclarationSet) All() iter.Seq[Declaration] {
+	return func(yield func(Declaration) bool) {
+		if len(ds.decls) == 0 {
+			return
+		}
+		keys := make([]PredArity, 0, len(ds.decls))
+		for k := range ds.decls {
+			keys = append(keys, k)
+		}
+		sort.Slice(keys, func(i, j int) bool {
+			if keys[i].Name != keys[j].Name {
+				return keys[i].Name < keys[j].Name
+			}
+			return keys[i].Arity < keys[j].Arity
+		})
+		for _, k := range keys {
+			if !yield(ds.decls[k]) {
+				return
+			}
+		}
+	}
 }
 
 // declaredArities returns the sorted, distinct arities that have a
@@ -218,7 +288,7 @@ func NewDeclarationSet(decls iter.Seq[Declaration]) DeclarationSet {
 // but the name is declared under some other arity -- see [DeclarationSet].
 func (ds DeclarationSet) declaredArities(name string) []int {
 	var arities []int
-	for k := range ds {
+	for k := range ds.decls {
 		if k.Name == name {
 			arities = append(arities, k.Arity)
 		}
@@ -233,7 +303,7 @@ func (ds DeclarationSet) declaredArities(name string) []int {
 // Returns an arity-mismatch error if f.Name is declared but only at other
 // arities; see [DeclarationSet].
 func (ds DeclarationSet) CheckFact(f Fact) error {
-	d, ok := ds[declKey{f.Name, len(f.Terms)}]
+	d, ok := ds.decls[PredArity{Name: f.Name, Arity: len(f.Terms)}]
 	if !ok {
 		if arities := ds.declaredArities(f.Name); len(arities) > 0 {
 			return fmt.Errorf("predicate %s: expected arity %v, got %d", f.Name, arities, len(f.Terms))
@@ -254,7 +324,7 @@ func (ds DeclarationSet) CheckFact(f Fact) error {
 // len(terms)) and all its checks pass. Returns an arity-mismatch error if
 // pred is declared but only at other arities; see [DeclarationSet].
 func (ds DeclarationSet) CheckAtom(pred string, terms []Term) error {
-	d, ok := ds[declKey{pred, len(terms)}]
+	d, ok := ds.decls[PredArity{Name: pred, Arity: len(terms)}]
 	if !ok {
 		if arities := ds.declaredArities(pred); len(arities) > 0 {
 			return fmt.Errorf("predicate %s: expected arity %v, got %d", pred, arities, len(terms))

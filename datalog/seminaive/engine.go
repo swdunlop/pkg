@@ -270,7 +270,7 @@ func (e *Engine) Compile(ruleset syntax.Ruleset) (datalog.Transformer, error) {
 			if err := checkRuleVarLimit(r.Head, r.Body); err != nil {
 				return nil, err
 			}
-			if len(e.decls) > 0 {
+			if e.decls.Len() > 0 {
 				if err := checkRuleTypes(r, e.decls); err != nil {
 					return nil, err
 				}
@@ -291,7 +291,7 @@ func (e *Engine) Compile(ruleset syntax.Ruleset) (datalog.Transformer, error) {
 		if err := checkRuleVarLimit(ar.Head, ar.Body); err != nil {
 			return nil, err
 		}
-		if len(e.decls) > 0 {
+		if e.decls.Len() > 0 {
 			if err := checkAggRuleTypes(ar, e.decls); err != nil {
 				return nil, err
 			}

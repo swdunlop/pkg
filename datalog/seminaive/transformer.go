@@ -189,6 +189,9 @@ var _ datalog.Transformer = (*transformer)(nil)
 
 // Declarations returns the merged set of input and derived predicate declarations.
 func (t *transformer) Declarations(ctx context.Context, input datalog.Database) iter.Seq[datalog.Declaration] {
+	if input == nil {
+		input = datalog.Empty{}
+	}
 	// Collect input declarations, deduped by (Name, arity) so a predicate
 	// legitimately declared at two arities (p/1 and p/2) is not collapsed
 	// to just the first one seen -- that would silently drop a real
@@ -236,6 +239,9 @@ func (t *transformer) Declarations(ctx context.Context, input datalog.Database) 
 // Transform reads facts from the input database, applies rules via semi-naive
 // evaluation, and returns a new database containing all input and derived facts.
 func (t *transformer) Transform(ctx context.Context, input datalog.Database) (datalog.Database, error) {
+	if input == nil {
+		input = datalog.Empty{}
+	}
 	pdb, isPushdown := input.(datalog.PushdownDatabase)
 	var (
 		dict     *interned.Dict

@@ -77,11 +77,11 @@ type PredArity struct {
 type CountedDatabase interface {
 	// FactCount returns the fact count for (pred, arity), or -1 if an exact
 	// count is unavailable without scanning.
-	FactCount(pred string, arity int) int
+	FactCount(pred string, arity int) int64
 
 	// PredicateCounts iterates each known (predicate, arity) pair and its fact
 	// count (or -1 if unavailable without scanning).
-	PredicateCounts() iter.Seq2[PredArity, int]
+	PredicateCounts() iter.Seq2[PredArity, int64]
 }
 
 // RowEstimator is an optional interface implemented by databases that can

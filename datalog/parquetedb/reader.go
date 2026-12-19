@@ -376,7 +376,7 @@ func (db *Database) Query(pred string, terms ...datalog.Term) iter.Seq[[]datalog
 // FactCount implements datalog.CountedDatabase in O(1) from Parquet footers
 // without reading data pages. Returns -1 when exact count cannot be determined
 // without scanning (e.g. omit_null, unnest, or unopened lazy partitions).
-func (db *Database) FactCount(pred string, arity int) int {
+func (db *Database) FactCount(pred string, arity int) int64 {
 	pb, ok := db.preds[datalog.PredArity{Name: pred, Arity: arity}]
 	if !ok {
 		return 0
@@ -395,12 +395,12 @@ func (db *Database) FactCount(pred string, arity int) int {
 		}
 		total += pf.NumRows()
 	}
-	return int(total)
+	return total
 }
 
 // PredicateCounts implements datalog.CountedDatabase.
-func (db *Database) PredicateCounts() iter.Seq2[datalog.PredArity, int] {
-	return func(yield func(datalog.PredArity, int) bool) {
+func (db *Database) PredicateCounts() iter.Seq2[datalog.PredArity, int64] {
+	return func(yield func(datalog.PredArity, int64) bool) {
 		for _, pa := range db.predOrder {
 			if !yield(pa, db.FactCount(pa.Name, pa.Arity)) {
 				return

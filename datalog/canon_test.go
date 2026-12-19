@@ -94,7 +94,6 @@ func TestNewCompositeErrors(t *testing.T) {
 		{"scalar string", "hello"},
 		{"scalar int", 42},
 		{"scalar nil", nil},
-		{"uint64 overflow", []any{uint64(math.MaxUint64)}},
 		{"unsupported type", []any{make(chan int)}},
 	}
 	for _, tc := range cases {

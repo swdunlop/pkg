@@ -81,7 +81,7 @@ func (wb *workbench) handleFacts(w http.ResponseWriter, r *http.Request) {
 	countedTotal := false
 	if cdb, ok := db.(datalog.CountedDatabase); ok {
 		if n := cdb.FactCount(name, arity); n >= 0 {
-			total = n
+			total = int(n)
 			countedTotal = true
 		}
 	}
@@ -460,7 +460,7 @@ func renderPredicates(sess *session, loading bool) (base, derived html.Content) 
 		// instead of scanning every fact of every predicate under wb.h.mu.
 		if cdb, ok := db.(datalog.CountedDatabase); ok {
 			for pa, n := range cdb.PredicateCounts() {
-				counts[key{pa.Name, pa.Arity}] = n
+				counts[key{pa.Name, pa.Arity}] = int(n)
 			}
 		}
 	}

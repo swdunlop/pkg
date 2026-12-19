@@ -36,33 +36,40 @@ func NewComposite(v any) (*Composite, error) {
 	return &Composite{canon: buf.String(), decoded: decoded}, nil
 }
 
-// NewCompositeTrusted builds a [Composite] directly from a value tree the
-// caller guarantees is already normalized -- every string valid UTF-8, every
-// number already an int64 or a non-NaN/non-Inf float64, every nested
-// object/array a plain map[string]any/[]any (no float32, json.Number, or
-// *Composite leaves) -- exactly the invariant NewComposite's normalizeJSON
-// pass establishes. It skips that pass (and the copy it makes) entirely, so
-// violating the invariant produces a Composite whose canonical form silently
-// disagrees with what NewComposite would have produced for equivalent JSON.
-//
-// This exists for callers that already hold a normalized subtree pulled
-// straight out of an existing Composite's decoded form -- e.g. seminaive's
-// @json_get/@json_each/@json_items builtins extract a map/slice value that
-// was already normalized when its parent Composite was built, so re-running
-// normalizeJSON's recursive copy-and-validate on every extraction in the
-// fixpoint's inner loop is pure waste. v must be a map[string]any or []any,
-// as NewComposite requires; NewCompositeTrusted panics otherwise, since by
-// construction a scalar leaf of a normalized tree never reaches here (callers
-// route scalars through jsonValue's own switch, not this constructor).
-func NewCompositeTrusted(v any) *Composite {
+// newCompositeTrusted builds a [Composite] directly from an already-normalized
+// map[string]any or []any subtree pulled from an existing Composite.
+func newCompositeTrusted(v any) *Composite {
 	switch v.(type) {
 	case map[string]any, []any:
 	default:
-		panic(fmt.Sprintf("datalog: NewCompositeTrusted requires a map[string]any or []any, got %T", v))
+		panic(fmt.Sprintf("datalog: newCompositeTrusted requires a map[string]any or []any, got %T", v))
 	}
 	var buf strings.Builder
 	encodeCanonical(&buf, v)
 	return &Composite{canon: buf.String(), decoded: v}
+}
+
+// normalizedToConstant converts a leaf or subtree from a Composite's decoded
+// form into a typed [Constant]. Nested containers reuse newCompositeTrusted
+// without re-running normalizeJSON.
+func normalizedToConstant(v any) (Constant, bool) {
+	switch val := v.(type) {
+	case nil:
+		return Null{}, true
+	case bool:
+		return Bool(val), true
+	case string:
+		return String(val), true
+	case int64:
+		return Integer(val), true
+	case uint64:
+		return Uint(val), true
+	case float64:
+		return Float(val), true
+	case map[string]any, []any:
+		return newCompositeTrusted(val), true
+	}
+	return nil, false
 }
 
 // ParseComposite decodes JSON text into a [Composite]. Unlike encoding/json,
@@ -174,10 +181,25 @@ func normalizeJSON(v any) (any, error) {
 		}
 		return s, nil
 	case *Composite:
-		if val == nil {
-			return nil, fmt.Errorf("composite cannot contain a nil *Composite")
+		if val == nil || val.decoded == nil {
+			return nil, fmt.Errorf("composite cannot contain a nil or uninitialized *Composite")
 		}
 		return val.decoded, nil
+	case Null:
+		return nil, nil
+	case Bool:
+		return bool(val), nil
+	case String:
+		if !utf8.ValidString(string(val)) {
+			return nil, fmt.Errorf("invalid UTF-8 in string value %q", string(val))
+		}
+		return string(val), nil
+	case Integer:
+		return int64(val), nil
+	case Uint:
+		return normalizeUint(uint64(val))
+	case Float:
+		return normalizeFloat(float64(val))
 	case float64:
 		return normalizeFloat(val)
 	case float32:
@@ -205,6 +227,9 @@ func normalizeJSON(v any) (any, error) {
 	case json.Number:
 		if i, err := val.Int64(); err == nil {
 			return i, nil
+		}
+		if u, err := strconv.ParseUint(val.String(), 10, 64); err == nil {
+			return normalizeUint(u)
 		}
 		f, err := val.Float64()
 		if err != nil {
@@ -250,10 +275,10 @@ func normalizeFloat(f float64) (any, error) {
 }
 
 func normalizeUint(u uint64) (any, error) {
-	if u > math.MaxInt64 {
-		return nil, fmt.Errorf("integer %d overflows int64", u)
+	if u <= math.MaxInt64 {
+		return int64(u), nil
 	}
-	return int64(u), nil
+	return u, nil
 }
 
 // encodeCanonical writes the canonical JSON encoding of a normalized value:
@@ -271,6 +296,8 @@ func encodeCanonical(buf *strings.Builder, v any) {
 		}
 	case int64:
 		buf.WriteString(strconv.FormatInt(val, 10))
+	case uint64:
+		buf.WriteString(strconv.FormatUint(val, 10))
 	case float64:
 		buf.WriteString(strconv.FormatFloat(val, 'g', -1, 64))
 	case string:

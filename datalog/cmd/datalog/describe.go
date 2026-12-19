@@ -27,7 +27,7 @@ type describeRuleRef struct {
 // position, including negated atoms and aggregate-rule bodies).
 type describeArity struct {
 	Arity       int                  `json:"arity"`
-	FactCount   int                  `json:"factCount"`
+	FactCount   int64                `json:"factCount"`
 	Declaration *datalog.Declaration `json:"declaration,omitempty"`
 	DerivedBy   []describeRuleRef    `json:"derivedBy,omitempty"`
 	ConsumedBy  []describeRuleRef    `json:"consumedBy,omitempty"`
@@ -78,7 +78,7 @@ func (s *session) describe(name string) (describeResult, error) {
 	}
 
 	arities := map[int]bool{}
-	factCounts := map[int]int{}
+	factCounts := map[int]int64{}
 	for pa, n := range cdb.PredicateCounts() {
 		if pa.Name != name {
 			continue

@@ -1222,7 +1222,7 @@ func (h *mcpHandlers) listPredicates(_ listPredicatesInput) (listPredicatesOutpu
 	}
 	counts := map[key]int{}
 	for pa, n := range cdb.PredicateCounts() {
-		counts[key{pa.Name, pa.Arity}] = n
+		counts[key{pa.Name, pa.Arity}] = int(n)
 	}
 	// IDB predicates: rule and aggregate-rule heads not already covered by
 	// loaded (EDB) facts.
@@ -1322,7 +1322,7 @@ func (h *mcpHandlers) sampleFacts(in sampleFactsInput) (sampleFactsOutput, error
 	// FactCount is O(1) (a fact-slice length or Parquet footer metadata), so
 	// Total no longer requires scanning past limit just to keep counting; the
 	// Facts range below stops as soon as it has enough rows.
-	total := cdb.FactCount(in.Predicate, in.Arity)
+	total := int(cdb.FactCount(in.Predicate, in.Arity))
 
 	var out [][]any
 	truncated := false
