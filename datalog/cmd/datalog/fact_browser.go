@@ -267,7 +267,12 @@ func renderFactRow(name string, arity int, row []datalog.Constant, showWhy bool,
 			cells[i] = compositeDetail(comp)
 			continue
 		}
-		cells[i] = html.Text(jsonScalarText(constantToJSON(c)))
+		text := jsonScalarText(constantToJSON(c))
+		if runes := []rune(text); len(runes) > longScalarSummaryLen {
+			cells[i] = view.CompositeDetail(string(runes[:longScalarSummaryLen])+"…", text)
+		} else {
+			cells[i] = html.Text(text)
+		}
 	}
 	if showWhy {
 		if lit, ok := factLiteral(name, row); ok {
@@ -276,7 +281,11 @@ func renderFactRow(name string, arity int, row []datalog.Constant, showWhy bool,
 			f := datalog.Fact{Name: name, Terms: row}
 			if fk, ok := prov.FactKey(f); ok {
 				cells = append(cells, view.WhyButtonWithKey(name, arity, fk, factDisplayLiteral(f)))
+			} else {
+				cells = append(cells, html.Group{})
 			}
+		} else {
+			cells = append(cells, html.Group{})
 		}
 	}
 	return cells
@@ -403,11 +412,13 @@ func jsonScalarText(v any) string {
 	return string(b)
 }
 
+const longScalarSummaryLen = 120
+
 func compositeDetail(c *datalog.Composite) html.Content {
 	canon := c.Canonical()
 	summary := canon
-	if len(summary) > compositeSummaryLen {
-		summary = summary[:compositeSummaryLen] + "…"
+	if runes := []rune(summary); len(runes) > compositeSummaryLen {
+		summary = string(runes[:compositeSummaryLen]) + "…"
 	}
 	full, err := json.MarshalIndent(c.Value(), "", "  ")
 	if err != nil {

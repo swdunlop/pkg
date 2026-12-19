@@ -104,7 +104,7 @@ func newConvButton(mode, label string) html.Content {
 }
 
 func railItem(it RailItem) html.Content {
-	li := tag.New("li.conv-item")
+	li := tag.New("li.conv-item").Set("data-conv-id", it.ID)
 	if it.Active {
 		li = li.Class("active")
 	}
@@ -112,15 +112,19 @@ func railItem(it RailItem) html.Content {
 	if title == "" {
 		title = "untitled"
 	}
-	// Delete is a plain form POST with a confirm() guard (design decision
-	// 2: "delete with confirm") — a real navigation back to /, not a
-	// Datastar patch, mirroring the create form above.
+	confirmMsg := "Delete conversation '" + jsSingleQuoteEscape(title) + "'?"
 	del := tag.New("form.conv-delete[method=post]").
 		Set("action", "/c/"+it.ID+"/delete").
-		Set("onsubmit", "return confirm('Delete this conversation?')").
-		Add(tag.New("button[title=delete]", html.Text("✕")))
+		Set("onsubmit", "return confirm('"+confirmMsg+"')").
+		Add(tag.New("button[title=Delete conversation]").
+			Set("aria-label", "Delete conversation "+title).
+			Add(html.Text("✕")))
+	link := tag.New("a.conv-link").Set("href", "/c/"+it.ID)
+	if it.Active {
+		link = link.Set("aria-current", "page")
+	}
 	return li.Add(
-		tag.New("a.conv-link").Set("href", "/c/"+it.ID).Add(
+		link.Add(
 			tag.New("span.conv-title", html.Text(title)),
 			tag.New("span.badge.mode-"+it.Mode, html.Text(it.Mode)),
 		),
@@ -128,14 +132,8 @@ func railItem(it RailItem) html.Content {
 	)
 }
 
-// Transcript renders the active conversation's transcript log div. Its id
-// (LogSelector) is the append target live turn entries patch into over
-// /events; entries carry their own ids so streamed updates morph in place
-// without touching siblings. history is the page-load rendering of the
-// conversation's persisted messages (conversations_http.go renders it from
-// the kit session tree).
 func Transcript(convID string, history ...html.Content) html.Content {
-	return tag.New("div.transcript").Set("id", logID(convID)).Add(history...)
+	return tag.New("div.transcript[role=log][aria-live=polite]").Set("id", logID(convID)).Add(history...)
 }
 
 // logID/LogSelector name one conversation's transcript log element —

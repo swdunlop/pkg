@@ -42,6 +42,7 @@ func DataBrowser() html.Content {
 				tag.New("div#data-files").Set("data-init", "@get('/data')"),
 				tag.New("input#data-filter").
 					Set("type", "search").
+					Set("aria-label", "Filter records").
 					Set("placeholder", "filter records…").
 					Set("data-on:input__debounce.300ms", "$_dataFilter = evt.target.value; "+filterAction),
 			),
@@ -172,7 +173,7 @@ func jsonNode(key string, v any) html.Content {
 // filter applied, matching what the filter input itself would fetch.
 func DataFileList(files []string) html.Content {
 	return tag.New("div#data-files").Add(
-		tag.New("select").
+		tag.New("select[aria-label=Select data file]").
 			Set("data-bind:data-file").
 			Set("data-on:change", "$dataFile && @get('/data/' + encodeURIComponent($dataFile) + '?filter=' + encodeURIComponent($_dataFilter))").
 			Add(
@@ -221,9 +222,10 @@ func DataRow(file string, row int, raw string, selected bool) html.Content {
 	if runes := []rune(preview); len(runes) > dataPreviewLen {
 		preview = string(runes[:dataPreviewLen]) + "…"
 	}
-	li := tag.New("li").
+	li := tag.New("li[role=button][tabindex=0]").
 		Set("id", fmt.Sprintf("data-row-%d", row)).
 		Set("data-on:click", fmt.Sprintf("@get('/data/select/%s/%d')", pathEscape(file), row)).
+		Set("data-on:keydown", fmt.Sprintf("(evt.key === 'Enter' || evt.key === ' ') && (evt.preventDefault(), @get('/data/select/%s/%d'))", pathEscape(file), row)).
 		Add(
 			tag.New("span.line-no", html.Text(fmt.Sprintf("%d", row))),
 			html.Text(preview),

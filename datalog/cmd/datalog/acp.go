@@ -46,6 +46,8 @@ type acpDriver struct {
 	mcpToken string
 
 	mu        sync.Mutex
+	convID    string
+	sessions  map[string]acp.SessionId
 	sessionID acp.SessionId
 	haveSess  bool
 
@@ -179,16 +181,47 @@ func newACPDriver(cfg agentConfig) (*acpDriver, error) {
 	return d, nil
 }
 
-// ensureSession creates the driver's one ACP session on first use, per the
-// design's "ONE ACP session per driver" — the whole conversation, across
-// every Prompt call this driver serves, is one session/new. cwd is the
-// server process's own working directory (acp-integration.md's handshake
-// step 3): the workbench is not a coding workspace, so there is no more
-// specific project root to offer.
+// SetConversation selects which workbench conversation owns subsequent Prompt
+// calls on this ACP subprocess so separate rail conversations never share one
+// ACP session or bleed context across modes.
+func (d *acpDriver) SetConversation(convID string) {
+	d.mu.Lock()
+	d.convID = convID
+	if sid, ok := d.sessions[convID]; ok {
+		d.sessionID = sid
+		d.haveSess = true
+	} else {
+		d.sessionID = ""
+		d.haveSess = false
+	}
+	d.mu.Unlock()
+}
+
+// DropConversation forgets the cached ACP session for convID (on delete).
+func (d *acpDriver) DropConversation(convID string) {
+	d.mu.Lock()
+	delete(d.sessions, convID)
+	if d.convID == convID {
+		d.sessionID = ""
+		d.haveSess = false
+	}
+	d.mu.Unlock()
+}
+
+// ensureSession creates an ACP session for the active conversation on first
+// use, keeping separate conversations isolated in d.sessions.
 func (d *acpDriver) ensureSession(ctx context.Context) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.haveSess {
+	if d.sessions == nil {
+		d.sessions = map[string]acp.SessionId{}
+	}
+	if sid, ok := d.sessions[d.convID]; ok {
+		d.sessionID = sid
+		d.haveSess = true
+		return nil
+	}
+	if d.haveSess && d.convID == "" {
 		return nil
 	}
 	cwd, err := os.Getwd()
@@ -207,6 +240,7 @@ func (d *acpDriver) ensureSession(ctx context.Context) error {
 		return fmt.Errorf("agent session/new: %w", err)
 	}
 	d.sessionID = resp.SessionId
+	d.sessions[d.convID] = resp.SessionId
 	d.haveSess = true
 	return nil
 }

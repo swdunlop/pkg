@@ -26,29 +26,48 @@ import (
 // evaluation simply has no container; the patch and scroll are then no-ops
 // and the reader still lands on the Facts tab.
 func FactsLink(name string, arity int, label string) html.Content {
-	return tag.New("a.pred-link").
-		Set("data-on:click", fmt.Sprintf(
+	return tag.New("a.pred-link[href=#][role=button]").
+		Set("data-on:click__prevent", fmt.Sprintf(
 			"$_browserTab = 'facts'; @get('/facts/%s/%d'); requestAnimationFrame(() => document.getElementById('%s')?.scrollIntoView({block: 'nearest'}))",
 			name, arity, factsContainerID(name, arity))).
 		Add(html.Text(label))
 }
 
 // RulesLink renders a rule group as a deep link into the Rules tab: the
-// click flips $_browserTab and loads the group's detail pane. A group
-// deleted since the link rendered lands on the detail pane's own in-pane
-// error (RuleGroupDetailError), not a broken page.
+// click flips $_browserTab and loads the group's detail pane.
 func RulesLink(head string, arity int, label string) html.Content {
-	return tag.New("a.pred-link").
-		Set("data-on:click", fmt.Sprintf(
+	return tag.New("a.pred-link[href=#][role=button]").
+		Set("data-on:click__prevent", fmt.Sprintf(
 			"$_browserTab = 'rules'; @get('/rules/%s/%d')", head, arity)).
 		Add(html.Text(label))
 }
 
-// SchemaLink renders a link that flips to the Schema tab — the coarse
-// navigation for schema-side surfaces (matchers, sources, declarations),
-// which have no per-item load endpoint; the tab itself is the detail.
+// SchemaLink renders a link that flips to the Schema tab.
 func SchemaLink(label string) html.Content {
-	return tag.New("a.pred-link").
-		Set("data-on:click", "$_browserTab = 'schema'").
+	return tag.New("a.pred-link[href=#][role=button]").
+		Set("data-on:click__prevent", "$_browserTab = 'schema'").
 		Add(html.Text(label))
+}
+
+// DataFileLink renders a source filename as a deep link into the Data tab,
+// selecting and loading that file's first chunk.
+func DataFileLink(file string) html.Content {
+	return tag.New("a.pred-link[href=#][role=button]").
+		Set("data-on:click__prevent", fmt.Sprintf(
+			"$_browserTab = 'data'; $dataFile = '%s'; @get('/data/%s?filter=' + encodeURIComponent($_dataFilter || ''))",
+			jsSingleQuoteEscape(file), pathEscape(file))).
+		Add(html.Text(file))
+}
+
+func jsSingleQuoteEscape(s string) string {
+	var b []byte
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '\\', '\'':
+			b = append(b, '\\', s[i])
+		default:
+			b = append(b, s[i])
+		}
+	}
+	return string(b)
 }

@@ -210,7 +210,7 @@ func (wb *workbench) handleAnswer(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	wb.consoleUpdate(pending.entryID, "permission",
-		permissionResolvedEntry(&pending.event, "answered: "+chosen))
+		permissionResolvedEntryWithDiff(&pending.event, "answered: "+chosen, pending.diff, pending.link))
 }
 
 // queryEcho renders the query text an entry responds to, so the transcript

@@ -102,10 +102,7 @@ func schemaMatcherInfo(m jsonfacts.Matcher) view.SchemaMatcherInfo {
 		if idx >= len(produced) { // defensive: alignment drift must not panic the page
 			return
 		}
-		p := view.SchemaPatternsInfo{Kind: kind, Produces: produced[idx], Patterns: patterns}
-		if from != "" {
-			p.Patterns = append([]string{"(from " + from + ")"}, patterns...)
-		}
+		p := view.SchemaPatternsInfo{Kind: kind, Produces: produced[idx], Patterns: patterns, FromFile: from}
 		info.Patterns = append(info.Patterns, p)
 		idx++
 	}
@@ -224,7 +221,7 @@ func legacyRulesPanel(rulesText string) html.Content {
 	if rulesText == "" {
 		return root.Add(tag.New("p.text-light", html.Text("no rules loaded")))
 	}
-	return root.Add(tag.New("pre.doc", html.Text(rulesText)))
+	return root.Add(tag.New("pre.doc", view.HighlightDatalog(rulesText)))
 }
 
 // renderRulesPanel builds the #rules-panel group list from the rule store,

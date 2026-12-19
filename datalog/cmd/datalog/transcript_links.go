@@ -108,7 +108,7 @@ func queryPredicateLinks(queryText string) html.Content {
 // approved edit and its transcript record link the same way.
 func toolBrowserLink(name, args string) html.Content {
 	switch name {
-	case "put_rule_group", "get_rule_group":
+	case "put_rule_group", "get_rule_group", "delete_rule_group":
 		var in struct {
 			Head  string `json:"head"`
 			Arity int    `json:"arity"`
@@ -123,6 +123,25 @@ func toolBrowserLink(name, args string) html.Content {
 	case "put_source", "delete_source", "put_matcher", "delete_matcher",
 		"put_declaration", "delete_declaration":
 		return linkRow("schema", []html.Content{view.SchemaLink("view schema")})
+	case "sample_facts", "describe", "predicate_deps":
+		var in struct {
+			Predicate string `json:"predicate"`
+			Arity     int    `json:"arity"`
+		}
+		if json.Unmarshal([]byte(args), &in) != nil || !isPredicateIdent(in.Predicate) || in.Arity < 0 {
+			return html.Group{}
+		}
+		return linkRow("predicate", []html.Content{
+			view.FactsLink(in.Predicate, in.Arity, ruleGroupLabel(in.Predicate, in.Arity)),
+		})
+	case "sample_input":
+		var in struct {
+			File string `json:"file"`
+		}
+		if json.Unmarshal([]byte(args), &in) != nil || in.File == "" {
+			return html.Group{}
+		}
+		return linkRow("data file", []html.Content{view.DataFileLink(in.File)})
 	case "explain", "explain_fact":
 		var in struct {
 			Fact string `json:"fact"`

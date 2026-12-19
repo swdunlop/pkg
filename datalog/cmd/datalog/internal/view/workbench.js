@@ -205,20 +205,27 @@
       whyObs.observe(whyOut, { childList: true });
     }
 
-    // Remember active rule group across #rules-panel SSE reloads.
+    // Remember active rule group across #rules-panel SSE reloads and highlight
+    // the active row in #rule-groups.
     const rulesContainer = document.getElementById('browser-rules');
     if (rulesContainer) {
       let lastRule = null;
-      const captureActive = () => {
+      const syncActiveRuleRow = () => {
         const detail = rulesContainer.querySelector('#rule-group-detail[data-head]');
-        if (detail && detail.dataset.head) {
+        const activeKey = detail && detail.dataset.head
+          ? `${detail.dataset.head}/${detail.dataset.arity}`
+          : '';
+        if (activeKey) {
           lastRule = { head: detail.dataset.head, arity: detail.dataset.arity };
+        }
+        for (const row of rulesContainer.querySelectorAll('#rule-groups .predicate-row')) {
+          row.classList.toggle('active', activeKey !== '' && row.dataset.ruleKey === activeKey);
         }
       };
       const rulesObs = new MutationObserver(() => {
         const detail = rulesContainer.querySelector('#rule-group-detail');
         if (detail && detail.dataset.head) {
-          captureActive();
+          syncActiveRuleRow();
           return;
         }
         if (detail && !detail.dataset.head && lastRule) {
@@ -232,6 +239,62 @@
         }
       });
       rulesObs.observe(rulesContainer, { childList: true, subtree: true });
+    }
+
+    // Re-apply .active & aria-current on the rail item matching the current
+    // conversation URL after publishRail() broadcasts a rail morph.
+    const rail = document.getElementById('conv-rail');
+    if (rail) {
+      const syncActiveConv = () => {
+        const m = /^\/c\/([^/?#]+)/.exec(window.location.pathname);
+        if (!m) return;
+        const activeId = m[1];
+        for (const li of rail.querySelectorAll('li.conv-item[data-conv-id]')) {
+          const isActive = li.dataset.convId === activeId;
+          li.classList.toggle('active', isActive);
+          const link = li.querySelector('a.conv-link');
+          if (link) {
+            if (isActive) link.setAttribute('aria-current', 'page');
+            else link.removeAttribute('aria-current');
+          }
+        }
+      };
+      const railObs = new MutationObserver(syncActiveConv);
+      railObs.observe(rail, { childList: true, subtree: true });
+    }
+
+    // Live client-side filters for Facts predicates and Rules groups.
+    const applyFactsFilter = () => {
+      const input = document.getElementById('facts-filter');
+      const hideEmpty = document.getElementById('facts-hide-empty');
+      if (!input && !hideEmpty) return;
+      const q = (input?.value || '').trim().toLowerCase();
+      const hide0 = Boolean(hideEmpty?.checked);
+      for (const entry of document.querySelectorAll('#browser-facts .predicate-entry')) {
+        const name = entry.dataset.predName || '';
+        const count = parseInt(entry.dataset.predCount || '0', 10);
+        const matchText = !q || name.includes(q);
+        const matchCount = !hide0 || count !== 0;
+        entry.hidden = !(matchText && matchCount);
+      }
+    };
+    document.addEventListener('input', (e) => {
+      if (e.target.id === 'facts-filter') applyFactsFilter();
+      if (e.target.id === 'rules-filter') {
+        const q = e.target.value.trim().toLowerCase();
+        for (const row of document.querySelectorAll('#rule-groups .predicate-row')) {
+          const hay = row.dataset.search || '';
+          row.hidden = Boolean(q) && !hay.includes(q);
+        }
+      }
+    });
+    document.addEventListener('change', (e) => {
+      if (e.target.id === 'facts-hide-empty') applyFactsFilter();
+    });
+    const factsPanel = document.getElementById('browser-facts');
+    if (factsPanel) {
+      const factsObs = new MutationObserver(applyFactsFilter);
+      factsObs.observe(factsPanel, { childList: true, subtree: true });
     }
 
     // Collapse all / Expand all toggle buttons for Why trees and JSON trees.

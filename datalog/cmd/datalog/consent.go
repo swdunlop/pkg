@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"sync"
 
+	html "github.com/swdunlop/html-go"
 	"gopkg.in/yaml.v3"
 	"swdunlop.dev/pkg/datalog/cmd/datalog/internal/view"
 	"swdunlop.dev/pkg/datalog/jsonfacts"
@@ -90,10 +92,12 @@ func (g *consentGate) Request(ctx context.Context, action, oldText, newText stri
 			{ID: "deny", Name: "Deny", Kind: "reject_once"},
 		},
 	}
+	diff := foldDiffContext(diffLines(oldText, newText), 3)
+	link := consentActionLink(action)
 	entryID := g.wb.consoleAppend(g.convID, "permission",
-		view.ConsentCard(action, diffLines(oldText, newText), consentButtons(ev, g.convID)))
+		view.ConsentCardWithLink(action, link, diff, consentButtons(ev, g.convID)))
 	g.wb.permMu.Lock()
-	g.wb.pendingPerm[ev.RequestID] = pendingPermission{entryID: entryID, event: ev, tab: g.convID}
+	g.wb.pendingPerm[ev.RequestID] = pendingPermission{entryID: entryID, event: ev, tab: g.convID, diff: diff, link: link}
 	g.wb.permMu.Unlock()
 	g.wb.publishApprovalState()
 
@@ -189,6 +193,69 @@ func diffLines(oldText, newText string) []view.DiffLine {
 		out = append(out, view.DiffLine{Kind: "+", Text: b[j]})
 	}
 	return out
+}
+
+// foldDiffContext collapses long runs of unchanged context lines so a small
+// edit near the bottom of a long rule group or schema source stays immediately
+// visible inside the consent card's scroll box.
+func foldDiffContext(lines []view.DiffLine, context int) []view.DiffLine {
+	if len(lines) == 0 {
+		return lines
+	}
+	changed := make([]bool, len(lines))
+	anyChange := false
+	for i, ln := range lines {
+		if ln.Kind == "+" || ln.Kind == "-" {
+			anyChange = true
+			for k := max(0, i-context); k <= min(len(lines)-1, i+context); k++ {
+				changed[k] = true
+			}
+		}
+	}
+	if !anyChange {
+		return lines
+	}
+	var out []view.DiffLine
+	for i := 0; i < len(lines); {
+		if changed[i] {
+			out = append(out, lines[i])
+			i++
+			continue
+		}
+		j := i
+		for j < len(lines) && !changed[j] {
+			j++
+		}
+		skipped := j - i
+		if skipped <= 2 {
+			out = append(out, lines[i:j]...)
+		} else {
+			out = append(out, view.DiffLine{Kind: "...", Text: fmt.Sprintf("… (%d unchanged lines) …", skipped)})
+		}
+		i = j
+	}
+	return out
+}
+
+// consentActionLink extracts a browser cross-link from a kit consent action
+// description (e.g. "edit rule group risky/2" -> RulesLink, schema edits -> SchemaLink).
+func consentActionLink(action string) html.Content {
+	for _, prefix := range []string{"edit rule group ", "delete rule group "} {
+		if rest, ok := strings.CutPrefix(action, prefix); ok {
+			head, arityStr, ok := strings.Cut(strings.Fields(rest)[0], "/")
+			if ok && isPredicateIdent(head) {
+				if arity, err := strconv.Atoi(arityStr); err == nil && arity >= 0 {
+					return linkRow("rule group", []html.Content{
+						view.RulesLink(head, arity, ruleGroupLabel(head, arity)),
+					})
+				}
+			}
+		}
+	}
+	if strings.Contains(action, "source") || strings.Contains(action, "matcher") || strings.Contains(action, "declaration") {
+		return linkRow("schema", []html.Content{view.SchemaLink("view schema")})
+	}
+	return nil
 }
 
 func splitLines(s string) []string {

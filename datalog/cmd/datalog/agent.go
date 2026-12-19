@@ -78,7 +78,9 @@ type agentPlanEntry struct {
 type pendingPermission struct {
 	entryID uint64
 	event   agentEvent
-	tab     string // conversation id whose transcript holds the entry
+	tab     string          // conversation id whose transcript holds the entry
+	diff    []view.DiffLine // retained on consent cards so resolved entries keep a collapsed diff
+	link    html.Content    // optional browser cross-link for kit consent cards
 }
 
 // agentDriver abstracts one conversational agent behind the chat pane
@@ -684,7 +686,7 @@ func (wb *workbench) runAgentTurn(ctx context.Context, driver agentDriver, text,
 	for _, p := range stale {
 		ev := p.event
 		wb.consoleUpdate(p.entryID, "permission",
-			permissionResolvedEntry(&ev, "cancelled: turn ended before the agent received an answer"))
+			permissionResolvedEntryWithDiff(&ev, "cancelled: turn ended before the agent received an answer", p.diff, p.link))
 	}
 }
 
@@ -714,6 +716,18 @@ func permissionSummary(ev agentEvent) string {
 // page) can still anchor its error entry to the transcript the button
 // lives in. Resolving morphs the entry to permissionResolvedEntry
 // instead, which drops the buttons.
+// normalizeMCPToolName strips common MCP adapter prefixes (mcp__datalog__,
+// datalog__, datalog:, datalog/, datalog.) so tool rendering and browser links
+// work identically for kit and external ACP adapters.
+func normalizeMCPToolName(name string) string {
+	for _, prefix := range []string{"mcp__datalog__", "datalog__", "datalog:", "datalog/", "datalog."} {
+		if trimmed, ok := strings.CutPrefix(name, prefix); ok {
+			return trimmed
+		}
+	}
+	return name
+}
+
 func permissionEntry(ev agentEvent, tab string) html.Content {
 	summary := permissionSummary(ev)
 	buttons := make(html.Group, 0, len(ev.Options))
@@ -725,41 +739,40 @@ func permissionEntry(ev agentEvent, tab string) html.Content {
 			class += " allow"
 		}
 		buttons = append(buttons, tag.New("button."+class).
-			Set("data-on:click", "@post('/answer?requestID="+urlQueryEscape(ev.RequestID)+
+			Set("data-on:click", "evt.currentTarget.closest('.permission-options')?.querySelectorAll('button').forEach(b => b.disabled = true); @post('/answer?requestID="+urlQueryEscape(ev.RequestID)+
 				"&optionID="+urlQueryEscape(opt.ID)+"&tab="+urlQueryEscape(tab)+"')").
 			Add(html.Text(opt.Name)))
 	}
 	return html.Group{
 		tag.New("p.permission-line",
 			html.Text("agent is waiting for permission: "+summary)),
-		// The gated write's browser referent (phase 4): a rule-group edit
-		// card links the group it would touch, so the operator can inspect
-		// the current state before answering.
-		toolBrowserLink(strings.TrimPrefix(ev.ToolName, "datalog__"), ev.ToolArgs),
+		toolBrowserLink(normalizeMCPToolName(ev.ToolName), ev.ToolArgs),
 		tag.New("div.permission-options", buttons),
 	}
 }
 
-// permissionResolvedEntry renders a request after it stops being pending —
-// either Answer succeeded (note names the chosen option) or the turn ended
-// with it still unanswered (runAgentTurn's cleanup, driver-side
-// cancellation per acp-integration.md work item 9). Both callers hold the
-// original event via wb.pendingPerm, so the resolved line still names the
-// tool it gated; ev is a pointer only to tolerate a future caller without
-// one, falling back to a generic subject.
 func permissionResolvedEntry(ev *agentEvent, note string) html.Content {
+	return permissionResolvedEntryWithDiff(ev, note, nil, nil)
+}
+
+func permissionResolvedEntryWithDiff(ev *agentEvent, note string, diff []view.DiffLine, extraLink html.Content) html.Content {
 	subject := "a pending permission request"
 	var link html.Content = html.Group{}
 	if ev != nil {
 		subject = "permission for " + permissionSummary(*ev)
-		// An approved edit's transcript record keeps its browser link
-		// (phase 4, design decision 2: "a rule group in an approved edit").
-		link = toolBrowserLink(strings.TrimPrefix(ev.ToolName, "datalog__"), ev.ToolArgs)
+		link = toolBrowserLink(normalizeMCPToolName(ev.ToolName), ev.ToolArgs)
 	}
-	return html.Group{
+	if extraLink != nil {
+		link = extraLink
+	}
+	parts := html.Group{
 		tag.New("p.permission-line", html.Text(subject+" — "+note)),
 		link,
 	}
+	if len(diff) > 0 {
+		parts = append(parts, view.CollapsedDiff("View diff", diff))
+	}
+	return parts
 }
 
 // urlQueryEscape escapes a value for inclusion in a query string built by
@@ -823,7 +836,7 @@ func thoughtEntry(text string) html.Content {
 // full documents. The query tool's body renders as a result table instead
 // of raw JSON.
 func toolEntry(ev agentEvent, done bool) html.Content {
-	name := strings.TrimPrefix(ev.ToolName, "datalog__")
+	name := normalizeMCPToolName(ev.ToolName)
 	headText := name + " " + argsSummary(name, ev.ToolArgs)
 	compact, elided := compactArgs(headText)
 	body := html.Group{}

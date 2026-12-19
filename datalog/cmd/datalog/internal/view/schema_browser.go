@@ -36,6 +36,7 @@ type SchemaPatternsInfo struct {
 	Kind     string
 	Produces string // the arity-2 match-kind predicate, e.g. "contains"
 	Patterns []string
+	FromFile string // non-empty when patterns load from an external *_from file
 }
 
 // SchemaMatcherInfo is one matcher: the (predicate, term) it reads, its
@@ -154,7 +155,7 @@ func schemaSourcesSection(sources []SchemaSourceInfo) html.Content {
 		tag.New("h3", html.Text("Sources")),
 		html.Map(sources, func(s SchemaSourceInfo) html.Content {
 			return tag.New("div.schema-item").Add(
-				tag.New("div.schema-item-head").Add(tag.New("code", html.Text(s.File))),
+				tag.New("div.schema-item-head").Add(DataFileLink(s.File)),
 				tag.New("ul.schema-mappings").Add(html.Map(s.Mappings, schemaMapping)...),
 			)
 		}),
@@ -212,15 +213,21 @@ func schemaMatcher(m SchemaMatcherInfo) html.Content {
 		line := tag.New("div.schema-patterns").Add(
 			tag.New("span.schema-arrow", html.Text("→ ")),
 			FactsLink(p.Produces, 2, p.Produces),
-			html.Text(fmt.Sprintf("/2 · %s (%d): ", p.Kind, len(p.Patterns))),
+			html.Text(fmt.Sprintf("/2 · %s", p.Kind)),
 		)
-		if len(p.Patterns) <= schemaPatternInlineMax {
-			line = line.Add(patternCodes(p.Patterns))
-		} else {
-			line = line.Add(tag.New("details").Add(
-				tag.New("summary", html.Text("show patterns")),
-				patternCodes(p.Patterns),
-			))
+		if p.FromFile != "" {
+			line = line.Add(html.Text(" "), tag.New("span.badge", html.Text("from "+p.FromFile)))
+		}
+		if len(p.Patterns) > 0 {
+			line = line.Add(html.Text(fmt.Sprintf(" (%d): ", len(p.Patterns))))
+			if len(p.Patterns) <= schemaPatternInlineMax {
+				line = line.Add(patternCodes(p.Patterns))
+			} else {
+				line = line.Add(tag.New("details").Add(
+					tag.New("summary", html.Text("show patterns")),
+					patternCodes(p.Patterns),
+				))
+			}
 		}
 		item = item.Add(line)
 	}
@@ -250,7 +257,7 @@ func schemaDeclsSection(decls []SchemaDeclInfo) html.Content {
 				}
 				span := tag.New("span", html.Text(t.Label))
 				if t.Use != "" {
-					span = span.Set("title", t.Use)
+					span = span.Class("schema-term-doc").Set("title", t.Use).Set("tabindex", "0")
 				}
 				terms = append(terms, span)
 			}
@@ -275,7 +282,7 @@ func schemaDeclsSection(decls []SchemaDeclInfo) html.Content {
 // knows the arity uses FactsLink (cross_links.go) instead, which also loads
 // and scrolls to the predicate's facts.
 func PredicateLink(name string) html.Content {
-	return tag.New("a.pred-link").
-		Set("data-on:click", "$_browserTab = 'facts'").
+	return tag.New("a.pred-link[href=#][role=button]").
+		Set("data-on:click__prevent", "$_browserTab = 'facts'").
 		Add(html.Text(name))
 }

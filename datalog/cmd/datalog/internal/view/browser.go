@@ -32,7 +32,7 @@ func Browser(schema, rules, baseFacts, derivedFacts html.Content) html.Content {
 }
 
 func browserTabBar() html.Content {
-	return tag.New("div#browser-tabs",
+	return tag.New("div#browser-tabs[role=tablist][aria-label=Browser panels]",
 		browserTabButton("data", "Data"),
 		browserTabButton("schema", "Schema"),
 		browserTabButton("rules", "Rules"),
@@ -41,24 +41,36 @@ func browserTabBar() html.Content {
 }
 
 func browserTabButton(tabName, label string) html.Content {
-	return tag.New("button.browser-tab").
+	return tag.New("button.browser-tab[type=button][role=tab]").
+		Set("id", "tab-"+tabName).
+		Set("aria-controls", "browser-"+tabName).
 		Set("data-tab", tabName).
 		Set("data-on:click", "$_browserTab = '"+tabName+"'").
 		Set("data-class:active", "$_browserTab === '"+tabName+"'").
+		Set("data-attr:aria-selected", "$_browserTab === '"+tabName+"' ? 'true' : 'false'").
 		Add(html.Text(label))
 }
 
 func browserPanel(tabName string, content html.Content) html.Content {
-	return tag.New("div.browser-panel#browser-"+tabName).
+	return tag.New("div.browser-panel[role=tabpanel]").
+		Set("id", "browser-"+tabName).
+		Set("aria-labelledby", "tab-"+tabName).
 		Set("data-show", "$_browserTab === '"+tabName+"'").
 		Add(content)
 }
 
-// factsPanel is the Facts tab: the v1 base and derived Fact Browser shells
-// stacked, plus the why? output surface (WhyOutput) their derived-fact
-// rows' why? buttons render into.
+// factsPanel is the Facts tab: a quick filter bar, the why? output surface,
+// and the Base and Derived Fact Browser panes.
 func factsPanel(baseFacts, derivedFacts html.Content) html.Content {
+	filterBar := tag.New("div.facts-filter-bar",
+		tag.New("input#facts-filter[type=search][placeholder=Filter predicates…][aria-label=Filter predicates]"),
+		tag.New("label.facts-hide-empty",
+			tag.New("input#facts-hide-empty[type=checkbox]"),
+			html.Text(" Hide empty"),
+		),
+	)
 	return html.Group{
+		filterBar,
 		tag.New("div#why-output"),
 		FactBrowser("base", "Base Facts", baseFacts),
 		FactBrowser("derived", "Derived Facts", derivedFacts),

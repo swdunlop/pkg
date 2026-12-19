@@ -10,6 +10,7 @@ import (
 	"time"
 
 	html "github.com/swdunlop/html-go"
+	"swdunlop.dev/pkg/datalog"
 	"swdunlop.dev/pkg/datalog/cmd/datalog/internal/view"
 )
 
@@ -177,5 +178,60 @@ func TestWave1_ReloadErrorAndUnknownFactCountDisplay(t *testing.T) {
 	}
 	if !strings.Contains(predHTML, "count unknown") || !strings.Contains(predHTML, "~1200 facts") {
 		t.Fatalf("expected unknown/estimated count labels, got:\n%s", predHTML)
+	}
+}
+
+func TestWave3_ToolPrefixNormalizationDiffFoldingAndAccessibility(t *testing.T) {
+	for raw, want := range map[string]string{
+		"mcp__datalog__query":          "query",
+		"datalog__put_rule_group":      "put_rule_group",
+		"datalog:explain":              "explain",
+		"datalog/sample_facts":         "sample_facts",
+		"datalog.get_rule_group":       "get_rule_group",
+		"list_predicates":              "list_predicates",
+	} {
+		if got := normalizeMCPToolName(raw); got != want {
+			t.Fatalf("normalizeMCPToolName(%q) = %q, want %q", raw, got, want)
+		}
+	}
+
+	// Long unchanged prefix/suffix should fold into a hunk marker.
+	oldLines := strings.Repeat("same\n", 12) + "old_line\n" + strings.Repeat("tail\n", 10)
+	newLines := strings.Repeat("same\n", 12) + "new_line\n" + strings.Repeat("tail\n", 10)
+	folded := foldDiffContext(diffLines(oldLines, newLines), 2)
+	sawHunk := false
+	for _, ln := range folded {
+		if ln.Kind == "..." && strings.Contains(ln.Text, "unchanged lines") {
+			sawHunk = true
+		}
+	}
+	if !sawHunk {
+		t.Fatalf("expected foldDiffContext to collapse long unchanged runs, got %d lines", len(folded))
+	}
+
+	// Cross-links must be keyboard-focusable (href + role=button).
+	for name, node := range map[string]html.Content{
+		"FactsLink":    view.FactsLink("edge", 2, "edge"),
+		"RulesLink":    view.RulesLink("reach", 2, "reach/2"),
+		"SchemaLink":   view.SchemaLink("schema"),
+		"DataFileLink": view.DataFileLink("logs/events.jsonl"),
+	} {
+		out := string(html.Append(nil, node))
+		if !strings.Contains(out, "href='#'") || !strings.Contains(out, "role='button'") {
+			t.Fatalf("%s must be keyboard-focusable with href and role=button, got:\n%s", name, out)
+		}
+	}
+
+	// renderFactRow must keep column count aligned even when showWhy is true
+	// for a row whose terms cannot round-trip (datalog.ID) and prov is nil,
+	// and must truncate long UTF-8 strings safely by runes.
+	longUTF8 := strings.Repeat("é", 150)
+	cells := renderFactRow("risk", 2, []datalog.Constant{datalog.ID(42), datalog.String(longUTF8)}, true, nil)
+	if len(cells) != 3 {
+		t.Fatalf("expected 3 cells (2 terms + trailing why slot), got %d", len(cells))
+	}
+	cellHTML := string(html.Append(nil, cells[1]))
+	if !strings.Contains(cellHTML, "composite-detail") || !strings.Contains(cellHTML, "…") {
+		t.Fatalf("expected long scalar string to collapse into <details>, got:\n%s", cellHTML)
 	}
 }

@@ -16,7 +16,7 @@ import (
 // of thing — a turn waiting on the human.
 
 // DiffLine is one rendered diff row. Kind is " " (context), "-" (removed),
-// or "+" (added).
+// "+" (added), or "..." (collapsed unchanged context marker).
 type DiffLine struct {
 	Kind string
 	Text string
@@ -33,10 +33,7 @@ type ConsentOption struct {
 	Tab       string
 }
 
-// ConsentCard renders the blocked write: the action line (mirroring the
-// permission entry's "agent is waiting for permission" phrasing), the
-// diff, and the option buttons.
-func ConsentCard(action string, diff []DiffLine, options []ConsentOption) html.Content {
+func renderDiffPre(diff []DiffLine) html.Content {
 	rows := make(html.Group, 0, len(diff))
 	for _, ln := range diff {
 		class := "diff-line"
@@ -48,10 +45,31 @@ func ConsentCard(action string, diff []DiffLine, options []ConsentOption) html.C
 		case "+":
 			class += " add"
 			prefix = "+ "
+		case "...":
+			class += " hunk"
+			prefix = ""
 		}
 		rows = append(rows, tag.New("div."+class, html.Text(prefix+ln.Text)))
 	}
+	return tag.New("pre.consent-diff", rows)
+}
 
+// CollapsedDiff renders a diff inside a collapsed <details> archive so
+// resolved consent cards keep an auditable record without cluttering scrollback.
+func CollapsedDiff(summary string, diff []DiffLine) html.Content {
+	return tag.New("details.consent-diff-archive",
+		tag.New("summary", html.Text(summary)),
+		renderDiffPre(diff),
+	)
+}
+
+// ConsentCard renders the blocked write: the action line, optional browser
+// link, line diff, and double-click-guarded Approve/Deny buttons.
+func ConsentCard(action string, diff []DiffLine, options []ConsentOption) html.Content {
+	return ConsentCardWithLink(action, nil, diff, options)
+}
+
+func ConsentCardWithLink(action string, link html.Content, diff []DiffLine, options []ConsentOption) html.Content {
 	buttons := make(html.Group, 0, len(options))
 	for _, opt := range options {
 		class := "permission-option"
@@ -61,15 +79,21 @@ func ConsentCard(action string, diff []DiffLine, options []ConsentOption) html.C
 			class += " allow"
 		}
 		buttons = append(buttons, tag.New("button."+class).
-			Set("data-on:click", "@post('/answer?requestID="+url.QueryEscape(opt.RequestID)+
+			Set("data-on:click", "evt.currentTarget.closest('.permission-options')?.querySelectorAll('button').forEach(b => b.disabled = true); @post('/answer?requestID="+url.QueryEscape(opt.RequestID)+
 				"&optionID="+url.QueryEscape(opt.OptionID)+"&tab="+url.QueryEscape(opt.Tab)+"')").
 			Add(html.Text(opt.Label)))
 	}
 
-	return html.Group{
+	parts := html.Group{
 		tag.New("p.permission-line",
 			html.Text("agent is waiting for approval: "+action)),
-		tag.New("pre.consent-diff", rows),
-		tag.New("div.permission-options", buttons),
 	}
+	if link != nil {
+		parts = append(parts, link)
+	}
+	parts = append(parts,
+		renderDiffPre(diff),
+		tag.New("div.permission-options", buttons),
+	)
+	return parts
 }

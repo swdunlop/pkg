@@ -36,7 +36,10 @@ func RulesPanel(groups []RuleGroupItem) html.Content {
 	}
 	return root.Add(
 		tag.New("div.rules-columns").Add(
-			tag.New("div#rule-groups").Add(html.Map(groups, ruleGroupRow)...),
+			tag.New("div#rule-groups-col",
+				tag.New("input#rules-filter[type=search][placeholder=Filter rule groups…][aria-label=Filter rule groups]"),
+				tag.New("div#rule-groups").Add(html.Map(groups, ruleGroupRow)...),
+			),
 			tag.New("div#rule-group-detail").Add(
 				tag.New("p.text-light", html.Text("select a rule group")),
 			),
@@ -46,9 +49,11 @@ func RulesPanel(groups []RuleGroupItem) html.Content {
 
 func ruleGroupRow(g RuleGroupItem) html.Content {
 	key := fmt.Sprintf("%s/%d", g.Head, g.Arity)
-	row := tag.New("div.predicate-row").
+	row := tag.New("div.predicate-row[role=button][tabindex=0]").
 		Set("data-rule-key", key).
+		Set("data-search", strings.ToLower(key+" "+g.File)).
 		Set("data-on:click", fmt.Sprintf("@get('/rules/%s/%d')", g.Head, g.Arity)).
+		Set("data-on:keydown", fmt.Sprintf("(evt.key === 'Enter' || evt.key === ' ') && (evt.preventDefault(), @get('/rules/%s/%d'))", g.Head, g.Arity)).
 		Add(
 			html.Text(key),
 		)
@@ -101,7 +106,7 @@ func RuleGroupDetail(info RuleGroupDetailInfo) html.Content {
 		head = head.Add(tag.New("span.badge", html.Text("lattice")))
 	}
 	head = head.Add(
-		tag.New("span.count", html.Text(fmt.Sprintf("%d facts", info.Facts))),
+		FactsLink(info.Head, info.Arity, fmt.Sprintf("%d facts", info.Facts)),
 		tag.New("code.rule-detail-file", html.Text(fmt.Sprintf("%s · rev %d", info.File, info.Revision))),
 	)
 	root := tag.New("div#rule-group-detail").

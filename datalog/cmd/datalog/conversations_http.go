@@ -154,6 +154,7 @@ func (wb *workbench) handleConversationCreate(w http.ResponseWriter, r *http.Req
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	wb.publishRail()
 	http.Redirect(w, r, "/c/"+info.ID, http.StatusSeeOther)
 }
 
@@ -177,11 +178,13 @@ func (wb *workbench) handleConversationDelete(w http.ResponseWriter, r *http.Req
 	wb.cmdMu.Lock()
 	delete(wb.pendingCmds, id)
 	delete(wb.reloadSeen, id)
+	delete(wb.modePreambled, id)
 	wb.cmdMu.Unlock()
 	if err := wb.conversations.Delete(id); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	wb.publishRail()
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
@@ -327,9 +330,12 @@ func (wb *workbench) conversationDriver(id string, mode conversationMode) (agent
 		return wb.agent, nil
 	}
 	if wb.agentCfg.AgentCommand != "" {
-		// The shared ACP driver is conversation-agnostic; reuse it across
-		// switches rather than respawning the subprocess per conversation.
+		// Reuse the ACP subprocess across switches, but bind each workbench
+		// conversation to its own ACP session so context/modes never bleed.
 		if wb.agent != nil {
+			if ad, ok := wb.agent.(*acpDriver); ok {
+				ad.SetConversation(id)
+			}
 			wb.agentConvID = id
 			return wb.agent, nil
 		}
@@ -337,6 +343,7 @@ func (wb *workbench) conversationDriver(id string, mode conversationMode) (agent
 		if err != nil {
 			return nil, err
 		}
+		d.SetConversation(id)
 		wb.agent, wb.agentConvID = d, id
 		return d, nil
 	}
@@ -360,6 +367,11 @@ func (wb *workbench) conversationDriver(id string, mode conversationMode) (agent
 func (wb *workbench) dropConversationDriver(id string) {
 	wb.agentMu.Lock()
 	var d agentDriver
+	if ad, ok := wb.agent.(*acpDriver); ok && ad != nil {
+		ad.DropConversation(id)
+		wb.agentMu.Unlock()
+		return
+	}
 	if wb.agent != nil && wb.agentConvID == id {
 		d, wb.agent, wb.agentConvID = wb.agent, nil, ""
 	}

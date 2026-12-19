@@ -3,6 +3,7 @@ package view
 import (
 	"fmt"
 	"net/url"
+	"strings"
 
 	html "github.com/swdunlop/html-go"
 	"github.com/swdunlop/html-go/tag"
@@ -106,17 +107,28 @@ func predicateEntry(e PredicateEntry) html.Content {
 	case e.Estimated:
 		countText = fmt.Sprintf(" (~%d facts)", e.Facts)
 	}
-	header := tag.New("div.predicate-row").
-		Set("data-on:click", fmt.Sprintf("@get('/facts/%s/%d')", e.Name, e.Arity)).
+	toggleExpr := fmt.Sprintf("const c = document.getElementById('%s'); if (c && c.childElementCount > 0) { c.replaceChildren(); evt.currentTarget.classList.remove('expanded'); } else { evt.currentTarget.classList.add('expanded'); @get('/facts/%s/%d'); }", id, e.Name, e.Arity)
+	header := tag.New("div.predicate-row[role=button][tabindex=0]").
+		Set("data-on:click", toggleExpr).
+		Set("data-on:keydown", "(evt.key === 'Enter' || evt.key === ' ') && (evt.preventDefault(), evt.currentTarget.click())").
 		Add(
+			tag.New("span.pred-chevron", html.Text("▸ ")),
 			html.Text(fmt.Sprintf("%s/%d", e.Name, e.Arity)),
 			tag.New("span.badge", html.Text(" "+label)),
 			tag.New("span.count", html.Text(countText)),
 		)
-	return tag.New("div.predicate-entry",
-		header,
-		tag.New("div").Set("id", id),
-	)
+	if e.Derived {
+		header = header.Add(html.Text(" "), tag.New("span.pred-rule-jump").
+			Set("onclick", "event.stopPropagation()").
+			Add(RulesLink(e.Name, e.Arity, "rule")))
+	}
+	return tag.New("div.predicate-entry").
+		Set("data-pred-name", strings.ToLower(fmt.Sprintf("%s/%d", e.Name, e.Arity))).
+		Set("data-pred-count", fmt.Sprintf("%d", e.Facts)).
+		Add(
+			header,
+			tag.New("div").Set("id", id),
+		)
 }
 
 // factsContainerID names the div a predicate's paged fact table renders
@@ -148,19 +160,20 @@ func FactsContainerID(name string, arity int) string { return factsContainerID(n
 // renders whatever strings it is given, keeping view engine-type-agnostic).
 func FactsTable(name string, arity int, header []string, rows [][]html.Content, offset, total int, hasMore bool, use string) html.Content {
 	id := factsContainerID(name, arity)
-	tbody := TableBody.Set("id", tbodyID(name, arity)).Add(factRowContents(rows)...)
-
-	table := Table.Add(
-		TableHead.Add(TableRow.Add(headerCells(header)...)),
-		tbody,
-	)
-
 	children := []html.Content{}
 	if use != "" {
 		children = append(children, tag.New("p.predicate-use", html.Text(use)))
 	}
-	children = append(children, table, loadMoreControl(name, arity, offset, len(rows), total, hasMore))
-
+	tbody := TableBody.Set("id", tbodyID(name, arity)).Add(factRowContents(rows)...)
+	table := Table.Add(
+		TableHead.Add(TableRow.Add(headerCells(header)...)),
+		tbody,
+	)
+	children = append(children, table)
+	if len(rows) == 0 && offset == 0 {
+		children = append(children, tag.New("p.query-empty.text-light", html.Text("No facts")))
+	}
+	children = append(children, loadMoreControl(name, arity, offset, len(rows), total, hasMore))
 	return tag.New("div").Set("id", id).Add(children...)
 }
 

@@ -352,7 +352,8 @@ form.conv-delete button {
   padding: var(--space-1);
   visibility: hidden;
 }
-li.conv-item:hover form.conv-delete button {
+li.conv-item:hover form.conv-delete button,
+li.conv-item:focus-within form.conv-delete button {
   visibility: visible;
 }
 form.conv-delete button:hover {
@@ -690,10 +691,10 @@ details.json-node > summary {
   font-family: var(--font-mono);
   padding: var(--space-1) var(--space-2);
 }
-#data-table-body li:not(#data-load-more) {
+#data-table-body li:not(.data-empty) {
   cursor: pointer;
 }
-#data-table-body li:not(#data-load-more):hover {
+#data-table-body li:not(.data-empty):hover {
   background: var(--faint);
 }
 /* The row currently selected as the jsonfacts Editor's test target. */
@@ -702,9 +703,19 @@ details.json-node > summary {
 }
 
 /* Schema tab (workbench-v2 design decision 9): structural sources/
- * matchers/declarations. */
+ * matchers/declarations inside matching card chrome. */
 #schema-panel {
   font-size: var(--text-7);
+  background: var(--card);
+  color: var(--card-foreground);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-large);
+  padding: var(--space-4);
+}
+.schema-term-doc {
+  text-decoration: underline dotted;
+  text-underline-offset: 2px;
+  cursor: help;
 }
 .schema-section > h3 {
   margin: var(--space-3) 0 var(--space-2);
@@ -762,14 +773,18 @@ a.pred-link {
   text-decoration-color: rgb(from var(--primary) r g b / 0.4);
 }
 
-/* Rules tab: group list left, group detail right — same nested-scroll
- * shape as the Data tab's master-detail. */
+/* Rules tab: group list left, group detail right — inside matching card chrome. */
 #rules-panel {
   flex: 1 1 auto;
   min-height: 0;
   display: flex;
   flex-direction: column;
   font-size: var(--text-7);
+  background: var(--card);
+  color: var(--card-foreground);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-large);
+  padding: var(--space-4);
 }
 .rules-columns {
   flex: 1 1 auto;
@@ -778,10 +793,55 @@ a.pred-link {
   grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
   gap: var(--space-3);
 }
-.rules-columns > #rule-groups,
+#rule-groups-col {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-height: 0;
+}
+#rules-filter {
+  flex: none;
+  font-size: var(--text-7);
+}
+#rule-groups-col > #rule-groups,
 .rules-columns > #rule-group-detail {
   min-height: 0;
   overflow-y: auto;
+}
+#rule-groups .predicate-row.active {
+  background: var(--accent);
+}
+.facts-filter-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  font-size: var(--text-7);
+}
+.facts-filter-bar #facts-filter {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: var(--text-7);
+}
+.facts-hide-empty {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  color: var(--muted-foreground);
+  cursor: pointer;
+}
+.pred-chevron {
+  display: inline-block;
+  color: var(--muted-foreground);
+  transition: transform 120ms ease;
+}
+.predicate-row.expanded .pred-chevron {
+  transform: rotate(90deg);
+}
+.pred-rule-jump {
+  margin-inline-start: var(--space-2);
+  font-size: var(--text-8, 0.7rem);
 }
 #rule-group-detail {
   border-inline-start: 1px solid var(--border);
@@ -1225,6 +1285,20 @@ pre.consent-diff {
   text-decoration: line-through;
   text-decoration-thickness: 1px;
 }
+.diff-line.hunk {
+  color: var(--muted-foreground);
+  font-style: italic;
+  padding-block: 2px;
+}
+details.consent-diff-archive {
+  margin-top: var(--space-1);
+  border: none;
+  background: transparent;
+}
+details.consent-diff-archive > summary {
+  color: var(--muted-foreground);
+  cursor: pointer;
+}
 
 /* why? tree (workbench-v2 phase 4): bounded card above Facts panes so deep
  * derivation trees never squash the Base/Derived predicate lists. */
@@ -1283,13 +1357,13 @@ details.why-node > .why-body {
   margin: var(--space-1) 0;
 }
 .why-detail code {
-  color: var(--text-light);
+  color: var(--muted-foreground);
 }
 .why-sample {
   margin: var(--space-1) 0;
 }
 .why-sample-label {
-  color: var(--text-light);
+  color: var(--muted-foreground);
   font-style: italic;
   margin-right: var(--space-1);
 }
@@ -1299,6 +1373,6 @@ details.why-node > .why-body {
  * entries, and permission cards. */
 .result-links {
   font-size: var(--text-7);
-  color: var(--text-light);
+  color: var(--muted-foreground);
   margin: var(--space-1) 0;
 }
