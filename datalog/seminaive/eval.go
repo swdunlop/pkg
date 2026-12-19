@@ -1161,6 +1161,10 @@ func recoverEvalError(ctx context.Context, err *error) {
 // can name which rule fired in a way that survives stratification's
 // regrouping. It is unused when ev.rec is nil.
 func (ev *evaluator) evalRules(ctx context.Context, rules []syntax.Rule, ruleIdx []int, existing interned.InternedFactSet, maxIter int) (factCount int, iterations int, err error) {
+	return ev.evalRulesWithHook(ctx, rules, ruleIdx, existing, maxIter, nil)
+}
+
+func (ev *evaluator) evalRulesWithHook(ctx context.Context, rules []syntax.Rule, ruleIdx []int, existing interned.InternedFactSet, maxIter int, onIter func(iter int, delta interned.InternedFactSet) error) (factCount int, iterations int, err error) {
 	defer recoverEvalError(ctx, &err)
 
 	var latStore *latticeStore
@@ -1288,6 +1292,15 @@ func (ev *evaluator) evalRules(ctx context.Context, rules []syntax.Rule, ruleIdx
 			delta = emitted
 			emitted = interned.NewLightInternedFactSet()
 			latStore.flushToExistingAndDelta(existing, delta)
+		}
+		if onIter != nil {
+			probeSource := delta
+			if iterations == 0 {
+				probeSource = existing
+			}
+			if perr := onIter(iterations, probeSource); perr != nil {
+				return factCount, iterations, perr
+			}
 		}
 
 		for _, cr := range compiled {

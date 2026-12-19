@@ -351,14 +351,30 @@ func (t *transformer) Transform(ctx context.Context, input datalog.Database) (da
 				return fmt.Errorf("stratum [%s]: %w", strings.Join(preds, " "), err)
 			}
 
+			evalStratum := s
+			var recursiveEDB []datalog.PredArity
+			var stratumFetched map[datalog.PredArity]bool
 			if ps != nil && (len(s.rules) > 0 || len(s.aggRules) > 0) {
-				if err := t.materializeStratumEDB(ctx, ps, s, dict, existing); err != nil {
-					return nil, stratumErr(err)
+				var serr error
+				evalStratum, serr = t.rewriteStratumSubqueries(ctx, ps, s, dict, existing)
+				if serr != nil {
+					return nil, stratumErr(serr)
+				}
+				var merr error
+				recursiveEDB, stratumFetched, merr = t.materializeStratumEDB(ctx, ps, evalStratum, dict, existing)
+				if merr != nil {
+					return nil, stratumErr(merr)
 				}
 			}
 
-			if len(s.rules) > 0 {
-				factCount, iterations, err := ev.evalRules(ctx, s.rules, s.ruleIdx, existing, t.maxIter)
+			if len(evalStratum.rules) > 0 {
+				var onIter func(int, interned.InternedFactSet) error
+				if len(recursiveEDB) > 0 {
+					onIter = func(iter int, delta interned.InternedFactSet) error {
+						return t.probeRecursiveStratumEDB(ctx, ps, evalStratum, recursiveEDB, stratumFetched, iter, dict, existing, delta)
+					}
+				}
+				factCount, iterations, err := ev.evalRulesWithHook(ctx, evalStratum.rules, evalStratum.ruleIdx, existing, t.maxIter, onIter)
 				if err != nil {
 					return nil, stratumErr(err)
 				}
@@ -387,12 +403,14 @@ func (t *transformer) Transform(ctx context.Context, input datalog.Database) (da
 			if ps != nil {
 				for _, r := range s.rules {
 					pa := datalog.PredArity{Name: r.Head.Pred, Arity: len(r.Head.Terms)}
+					ps.derivedDone[pa] = true
 					if !ps.edbPreds[pa] || ps.fullLoaded[pa] {
 						ps.readyPreds[pa] = true
 					}
 				}
 				for _, ar := range s.aggRules {
 					pa := datalog.PredArity{Name: ar.Head.Pred, Arity: len(ar.Head.Terms)}
+					ps.derivedDone[pa] = true
 					if !ps.edbPreds[pa] || ps.fullLoaded[pa] {
 						ps.readyPreds[pa] = true
 					}
@@ -444,6 +462,8 @@ func (t *transformer) Transform(ctx context.Context, input datalog.Database) (da
 		var edbFallback datalog.Database
 		if isPushdown {
 			edbFallback = pdb
+		} else if hasExplainableBackend(input) {
+			edbFallback = input
 		}
 		prov = newProvenanceSnapshot(t.rules, t.ruleOrigIdx, t.aggRules, t.aggRuleOrigIdx, t.lattices, dict, rec.witnesses, existing, edbFallback)
 	}

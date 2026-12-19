@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"sort"
 	"strconv"
@@ -83,9 +84,12 @@ func ParseJSON(data []byte) (Constant, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Ensure no trailing tokens after the value.
-	if _, err := dec.Token(); err == nil {
-		return nil, fmt.Errorf("unexpected data after JSON value")
+	// Ensure no trailing tokens or syntax garbage after the value.
+	if _, err := dec.Token(); err != io.EOF {
+		if err == nil {
+			return nil, fmt.Errorf("unexpected data after JSON value")
+		}
+		return nil, fmt.Errorf("unexpected data after JSON value: %w", err)
 	}
 	norm, err := normalizeJSON(v)
 	if err != nil {

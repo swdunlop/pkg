@@ -43,7 +43,11 @@ var _ Database = Empty{}
 
 // A Database contains facts organized by predicates that may be queried by presenting terms.
 type Database interface {
-	// Predicates iterates through all predicate name/arity pairs that have at least one fact.
+	// Predicates iterates through known predicate name/arity pairs. Eager
+	// in-memory databases report predicates with at least one fact; lazy or
+	// remote [PushdownDatabase] implementations should advertise every servable
+	// (pred, arity) pair (even if currently empty or unopened) so routers like
+	// [Federated] and evaluators can dispatch queries without scanning.
 	Predicates() iter.Seq2[string, int]
 
 	// Declarations iterates through ordered distinct declarations of predicates.
@@ -67,10 +71,13 @@ type Transformer interface {
 
 	// Transform derives information from the input database to produce an output database.
 	//
-	// Lifecycle: when input implements [PushdownDatabase], the returned output
-	// database (and any attached provenance recorder) may retain input for lazy
-	// reads. Callers must keep input open until all queries and provenance
-	// lookups against the returned output database have finished.
+	// Lifecycle: when input implements [PushdownDatabase] (or, with provenance
+	// enabled, implements or wraps an explainable backend such as inside a
+	// [*Federated]), the returned output database and any attached provenance
+	// recorder retain input without taking ownership of closing it. Callers must
+	// keep input (and its child backends) open until all queries and provenance
+	// lookups against the returned output database have finished, and remain
+	// responsible for closing input afterward.
 	Transform(ctx context.Context, input Database) (output Database, err error)
 }
 

@@ -2,9 +2,12 @@ package seminaive
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"iter"
+	"math"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -295,11 +298,15 @@ func (r *recorder) replace(_, newFK uint64, w witness) {
 // fresh *Provenance to its own output database, compiled Transformers remain
 // stateless and safe for concurrent Transform calls.
 //
-// Lifecycle: when Transform runs against a [datalog.PushdownDatabase] input,
-// Provenance retains that input to verify untouched base EDB facts on demand.
-// Callers must keep the input database open until all Explain/ExplainTree
-// calls on this Provenance have finished, and should prefer [ExplainContext] /
-// [ExplainTreeContext] when propagating cancellation or surfacing EDB errors.
+// Lifecycle: when Transform runs against a [datalog.PushdownDatabase] or
+// [ExplainableDatabase] input (including via [*datalog.Federated]), Provenance
+// retains a non-owning reference to that input to verify untouched base EDB
+// facts and expand remote derivations on demand. Provenance never closes the
+// input database; callers own its lifecycle and must keep it open until all
+// Explain/ExplainTree calls on this Provenance have finished. Prefer
+// [ExplainContext] / [ExplainTreeContext] (or [ExplainByKeyContext] /
+// [ExplainTreeByKeyContext]) when propagating cancellation, deadlines, auth or
+// tracing metadata, or surfacing EDB errors.
 type Provenance struct {
 	mu sync.RWMutex
 
@@ -409,9 +416,12 @@ func (p *provenanceDB) PredicateCounts() iter.Seq2[datalog.PredArity, int64] {
 // successful Transform attaches an immutable [*Provenance] to its returned
 // output database, retrievable via [ProvenanceOf].
 //
-// Lifecycle: when Transform's input implements [datalog.PushdownDatabase], the
-// returned Provenance retains input for lazy base-fact verification; callers
-// must keep input open until all Explain/ExplainTree calls complete.
+// Lifecycle: when Transform's input implements [datalog.PushdownDatabase] or
+// [ExplainableDatabase] (directly or inside [*datalog.Federated]), the returned
+// Provenance retains a non-owning reference to input for lazy base-fact
+// verification and remote derivation expansion; callers remain responsible for
+// closing input and must keep it open until all Explain/ExplainTree calls
+// complete.
 //
 // When WithProvenance is not enabled, the disabled path costs a single nil
 // check at the emit seam — no allocation, no extra bookkeeping.
@@ -536,39 +546,57 @@ func (p *Provenance) aggRuleIdentity(idx int) (origIdx int, source string, line 
 	return origIdx, p.aggRules[idx].Source, p.aggRules[idx].Line
 }
 
+// ExplainableDatabase is an optional interface implemented by remote or
+// federated databases (such as a remote Datalog HTTP server) that can return a
+// derivation subtree for facts they produced.
+//
+// When [Provenance.ExplainContext] or [Provenance.ExplainTreeContext] reaches
+// an EDB leaf with no local witness, it checks whether the retained input
+// database (or the owning child inside a [*datalog.Federated]) implements
+// ExplainableDatabase and delegates with the caller's ctx (carrying deadlines,
+// cancellation, OTEL spans, and auth metadata) and the remaining depth/node
+// budget.
+type ExplainableDatabase interface {
+	ExplainFact(ctx context.Context, fact datalog.Fact, opts ...TreeOption) (Derivation, bool, error)
+}
+
 // Derivation is one step of a witness-provenance explanation: the resolved
 // fact, the rule that derived it (rendered as text -- and, once the
 // predicate-docs feature lands, as Doc), the ground detail lines for its
 // non-join body items, and its resolved body facts (each itself explainable,
 // recursively, via ExplainTree).
+//
+// Derivation carries JSON struct tags so remote servers implementing
+// [ExplainableDatabase] can serialize and deserialize derivation subtrees
+// directly over HTTP.
 type Derivation struct {
-	Fact datalog.Fact // the resolved derived fact this derivation explains
+	Fact datalog.Fact `json:"fact"` // the resolved derived fact this derivation explains
 
 	// Base is true when Fact has no recorded witness -- it was asserted
 	// directly in the ruleset or loaded from the input database. Rule, Doc,
 	// Detail, and Body are all zero/empty when Base is true; there is
 	// nothing further to explain.
-	Base bool
+	Base bool `json:"base,omitempty"`
 
-	Rule    string // the deriving rule's rendered text, doc block excluded (empty when Base)
-	Doc     string // the deriving rule's %% doc text (or .lattice %% doc when the rule itself is undocumented)
-	Lattice string // non-empty when Fact belongs to a .lattice predicate (e.g. "min(hops)")
+	Rule    string `json:"rule,omitempty"`    // the deriving rule's rendered text, doc block excluded (empty when Base)
+	Doc     string `json:"doc,omitempty"`     // the deriving rule's %% doc text (or .lattice %% doc when the rule itself is undocumented)
+	Lattice string `json:"lattice,omitempty"` // non-empty when Fact belongs to a .lattice predicate (e.g. "min(hops)")
 
 	// RuleIndex identifies the deriving rule within the syntax.Ruleset passed
 	// to Compile: 0-based index into Ruleset.Rules when Aggregate is false, or
 	// into Ruleset.AggRules when Aggregate is true. Set to -1 for nodes without
 	// a deriving rule (Base facts, Repeated back-references, or synthetic
 	// aggregate sample containers).
-	RuleIndex int
+	RuleIndex int `json:"rule_index"`
 
 	// RuleSource and RuleLine carry the deriving rule's source file path and
 	// 1-based line number from syntax.Rule / syntax.AggregateRule, when set.
-	RuleSource string
-	RuleLine   int
+	RuleSource string `json:"rule_source,omitempty"`
+	RuleLine   int    `json:"rule_line,omitempty"`
 
-	Detail []string // ground renderings of constraints, is-expressions, builtins, and negated atoms
+	Detail []string `json:"detail,omitempty"` // ground renderings of constraints, is-expressions, builtins, and negated atoms
 
-	Body []Derivation // the resolved body facts, each explained one level; see ExplainTree for recursion/sharing/cap semantics
+	Body []Derivation `json:"body,omitempty"` // the resolved body facts, each explained one level; see ExplainTree for recursion/sharing/cap semantics
 
 	// Aggregate is true when this Derivation explains an aggregate head
 	// rather than a plain-rule head. GroupCount and Sampled are only
@@ -577,36 +605,56 @@ type Derivation struct {
 	// aggregate.go), each marked with AggregateSolution: true and holding the
 	// aggregate condition's ground body facts under that sample's substitution
 	// -- explainable recursively exactly like a plain rule's body facts.
-	Aggregate bool
+	Aggregate bool `json:"aggregate,omitempty"`
 
 	// AggregateSolution is true on the synthetic child Derivation nodes inside
 	// an Aggregate Derivation's Body: each such node represents one sampled
 	// contributor solution of the aggregate above it (carrying that solution's
 	// ground Detail and Body facts, with RuleIndex == -1).
-	AggregateSolution bool
+	AggregateSolution bool `json:"aggregate_solution,omitempty"`
 
 	// GroupCount is the aggregate group's true solution count -- e.g. "3"
 	// in "S = 87 aggregated over 3 solutions" -- independent of how many
 	// contributor tuples were actually sampled (Body's length). Zero when
 	// Aggregate is false.
-	GroupCount int
+	GroupCount int `json:"group_count,omitempty"`
 
 	// Sampled is true when GroupCount exceeds len(Body): the rendered
 	// explanation must say "first N shown" rather than "all shown". False
 	// when Aggregate is false, or when every group solution fit under
 	// witnessSampleCap and Body already lists them all.
-	Sampled bool
+	Sampled bool `json:"sampled,omitempty"`
 
 	// Repeated is true when ExplainTree has already rendered this exact fact
 	// elsewhere in the tree and this node is a back-reference to it (see
 	// ExplainTree's doc comment on shared subtrees). Body is empty on a
 	// repeated node -- the full derivation is the earlier occurrence.
-	Repeated bool
+	Repeated bool `json:"repeated,omitempty"`
 
 	// Truncated is true when ExplainTree stopped recursing into this node's
 	// body because MaxDepth or MaxNodes was reached; Body is empty (or
 	// partially filled, see ExplainTree) in that case too.
-	Truncated bool
+	Truncated bool `json:"truncated,omitempty"`
+}
+
+// UnmarshalJSON decodes a Derivation from JSON, defaulting an omitted
+// rule_index field to -1 (no deriving rule) rather than 0 (the first rule).
+func (d *Derivation) UnmarshalJSON(data []byte) error {
+	type alias Derivation
+	var wire struct {
+		alias
+		RuleIndex *int `json:"rule_index"`
+	}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	*d = Derivation(wire.alias)
+	if wire.RuleIndex == nil {
+		d.RuleIndex = -1
+	} else {
+		d.RuleIndex = *wire.RuleIndex
+	}
+	return nil
 }
 
 // Explain resolves one step of fact's derivation: the rule that produced it
@@ -624,9 +672,9 @@ func (p *Provenance) Explain(fact datalog.Fact) (Derivation, bool) {
 
 // ExplainContext is the context-aware form of [Explain]. When a fact is not in
 // the in-memory witness snapshot and Transform ran over a
-// [datalog.PushdownDatabase], it queries the retained input database with ctx
-// (without holding p.mu) and surfaces any I/O, cancellation, or closed-DB error
-// instead of silently returning ok=false.
+// [datalog.PushdownDatabase] or [ExplainableDatabase], it queries the retained
+// input database with ctx (without holding p.mu) and surfaces any I/O,
+// cancellation, or closed-DB error instead of silently returning ok=false.
 func (p *Provenance) ExplainContext(ctx context.Context, fact datalog.Fact) (Derivation, bool, error) {
 	if p == nil {
 		return Derivation{}, false, nil
@@ -637,17 +685,31 @@ func (p *Provenance) ExplainContext(ctx context.Context, fact datalog.Fact) (Der
 		return Derivation{}, false, nil
 	}
 	fk, ok := p.resolveKey(fact)
+	edb := p.edbFallback
 	if ok {
 		d := p.explainLocked(fk, fact)
 		p.mu.RUnlock()
+		if d.Base && edb != nil && hasExplainableOwner(edb, fact.Name, len(fact.Terms)) {
+			if remoteD, rok, rerr := explainRemoteFact(ctx, edb, fact, WithMaxDepth(1)); rerr != nil {
+				return Derivation{}, false, rerr
+			} else if rok && !remoteD.Base {
+				return remoteD, true, nil
+			}
+		}
 		return d, true, nil
 	}
 	_, isLattice := p.lattices[latticeKey{pred: fact.Name, arity: len(fact.Terms)}]
-	edb := p.edbFallback
 	p.mu.RUnlock()
 
 	if isLattice || edb == nil {
 		return Derivation{}, false, nil
+	}
+	if hasExplainableOwner(edb, fact.Name, len(fact.Terms)) {
+		if remoteD, rok, rerr := explainRemoteFact(ctx, edb, fact, WithMaxDepth(1)); rerr != nil {
+			return Derivation{}, false, rerr
+		} else if rok {
+			return remoteD, true, nil
+		}
 	}
 	found, err := hasBaseFactInEDB(ctx, edb, fact)
 	if err != nil {
@@ -679,49 +741,88 @@ func (p *Provenance) FactKey(fact datalog.Fact) (uint64, bool) {
 // ExplainByKey resolves one step of the derivation for a fact previously
 // addressed via [Provenance.FactKey].
 func (p *Provenance) ExplainByKey(key uint64) (Derivation, bool) {
+	d, ok, _ := p.ExplainByKeyContext(context.Background(), key)
+	return d, ok
+}
+
+// ExplainByKeyContext is the context-aware form of [ExplainByKey]. Like
+// [ExplainContext], it expands [ExplainableDatabase] leaves lock-free with ctx
+// and surfaces any remote or cancellation errors.
+func (p *Provenance) ExplainByKeyContext(ctx context.Context, key uint64) (Derivation, bool, error) {
 	if p == nil {
-		return Derivation{}, false
+		return Derivation{}, false, nil
 	}
 	p.mu.RLock()
-	defer p.mu.RUnlock()
 	if p.dict == nil {
-		return Derivation{}, false
+		p.mu.RUnlock()
+		return Derivation{}, false, nil
 	}
 	if _, ok := p.present[key]; !ok {
-		return Derivation{}, false
+		p.mu.RUnlock()
+		return Derivation{}, false, nil
 	}
 	ifact, ok := p.factsByKey[key]
 	if !ok {
-		return Derivation{}, false
+		p.mu.RUnlock()
+		return Derivation{}, false, nil
 	}
-	return p.explainLocked(key, p.dict.DeInternFact(ifact)), true
+	fact := p.dict.DeInternFact(ifact)
+	d := p.explainLocked(key, fact)
+	edb := p.edbFallback
+	p.mu.RUnlock()
+
+	if d.Base && edb != nil && hasExplainableOwner(edb, fact.Name, len(fact.Terms)) {
+		if remoteD, rok, rerr := explainRemoteFact(ctx, edb, fact, WithMaxDepth(1)); rerr != nil {
+			return Derivation{}, false, rerr
+		} else if rok && !remoteD.Base {
+			return remoteD, true, nil
+		}
+	}
+	return d, true, nil
 }
 
 // ExplainTreeByKey recursively resolves the full derivation tree for a fact
 // previously addressed via [Provenance.FactKey].
 func (p *Provenance) ExplainTreeByKey(key uint64, opts ...TreeOption) (Derivation, bool) {
+	d, ok, _ := p.ExplainTreeByKeyContext(context.Background(), key, opts...)
+	return d, ok
+}
+
+// ExplainTreeByKeyContext is the context-aware form of [ExplainTreeByKey].
+// Like [ExplainTreeContext], it expands [ExplainableDatabase] leaves lock-free
+// with ctx and surfaces any remote or cancellation errors.
+func (p *Provenance) ExplainTreeByKeyContext(ctx context.Context, key uint64, opts ...TreeOption) (Derivation, bool, error) {
 	if p == nil {
-		return Derivation{}, false
+		return Derivation{}, false, nil
 	}
-	cfg := treeConfig{maxDepth: defaultMaxDepth, maxNodes: defaultMaxNodes}
-	for _, o := range opts {
-		o(&cfg)
-	}
+	cfg := ResolveTreeOptions(opts...)
 	p.mu.RLock()
-	defer p.mu.RUnlock()
 	if p.dict == nil {
-		return Derivation{}, false
+		p.mu.RUnlock()
+		return Derivation{}, false, nil
 	}
 	if _, ok := p.present[key]; !ok {
-		return Derivation{}, false
+		p.mu.RUnlock()
+		return Derivation{}, false, nil
 	}
 	ifact, ok := p.factsByKey[key]
 	if !ok {
-		return Derivation{}, false
+		p.mu.RUnlock()
+		return Derivation{}, false, nil
 	}
 	nodes := 1
 	seen := map[uint64]bool{}
-	return p.explainTreeLocked(key, p.dict.DeInternFact(ifact), 0, &cfg, &nodes, seen), true
+	d := p.explainTreeLocked(key, p.dict.DeInternFact(ifact), 0, &cfg, &nodes, seen)
+	edb := p.edbFallback
+	p.mu.RUnlock()
+
+	if edb != nil && hasExplainableBackend(edb) {
+		remoteSeen := make(map[string]remoteLeafState)
+		if err := expandRemoteLeaves(ctx, &d, edb, 0, &cfg, &nodes, remoteSeen); err != nil {
+			return Derivation{}, false, err
+		}
+	}
+	return d, true, nil
 }
 
 func hasBaseFactInEDB(ctx context.Context, edb datalog.Database, fact datalog.Fact) (bool, error) {
@@ -879,25 +980,55 @@ const (
 	defaultMaxNodes = 200
 )
 
-// TreeOption configures ExplainTree.
-type TreeOption func(*treeConfig)
+// TreeConfig holds resolved traversal budgets for [Provenance.ExplainTree] and
+// [ExplainableDatabase.ExplainFact]. Remote [ExplainableDatabase]
+// implementations can call [ResolveTreeOptions] to extract concrete depth and
+// node limits for JSON transport, and remote servers can convert a received
+// TreeConfig back into options via [TreeConfig.Options].
+type TreeConfig struct {
+	MaxDepth int `json:"max_depth"`
+	MaxNodes int `json:"max_nodes"`
+}
 
-type treeConfig struct {
-	maxDepth int
-	maxNodes int
+// TreeOption configures ExplainTree and [ExplainableDatabase.ExplainFact].
+type TreeOption func(*TreeConfig)
+
+// ResolveTreeOptions applies opts on top of the default ExplainTree budgets
+// and returns the resolved [TreeConfig].
+func ResolveTreeOptions(opts ...TreeOption) TreeConfig {
+	cfg := TreeConfig{MaxDepth: defaultMaxDepth, MaxNodes: defaultMaxNodes}
+	for _, o := range opts {
+		if o != nil {
+			o(&cfg)
+		}
+	}
+	return cfg
+}
+
+// Options converts cfg back into [TreeOption] values suitable for passing to
+// [Provenance.ExplainTreeContext] or [ExplainableDatabase.ExplainFact].
+// MaxDepth is always included (0 is a valid depth cap); MaxNodes is included
+// when positive (leaving 0 to fall back to the default node budget).
+func (c TreeConfig) Options() []TreeOption {
+	opts := make([]TreeOption, 0, 2)
+	opts = append(opts, WithMaxDepth(c.MaxDepth))
+	if c.MaxNodes > 0 {
+		opts = append(opts, WithMaxNodes(c.MaxNodes))
+	}
+	return opts
 }
 
 // WithMaxDepth caps how many levels ExplainTree recurses into a derivation's
 // body before marking further nodes Truncated. The root fact is depth 0.
 func WithMaxDepth(n int) TreeOption {
-	return func(c *treeConfig) { c.maxDepth = n }
+	return func(c *TreeConfig) { c.MaxDepth = n }
 }
 
 // WithMaxNodes caps the total number of Derivation nodes ExplainTree will
 // materialize (including repeated-reference nodes) across the whole tree,
 // regardless of depth.
 func WithMaxNodes(n int) TreeOption {
-	return func(c *treeConfig) { c.maxNodes = n }
+	return func(c *TreeConfig) { c.MaxNodes = n }
 }
 
 // ExplainTree recursively resolves fact's full derivation tree. Shared
@@ -921,10 +1052,7 @@ func (p *Provenance) ExplainTreeContext(ctx context.Context, fact datalog.Fact, 
 	if p == nil {
 		return Derivation{}, false, nil
 	}
-	cfg := treeConfig{maxDepth: defaultMaxDepth, maxNodes: defaultMaxNodes}
-	for _, o := range opts {
-		o(&cfg)
-	}
+	cfg := ResolveTreeOptions(opts...)
 
 	p.mu.RLock()
 	if p.dict == nil {
@@ -932,19 +1060,32 @@ func (p *Provenance) ExplainTreeContext(ctx context.Context, fact datalog.Fact, 
 		return Derivation{}, false, nil
 	}
 	fk, ok := p.resolveKey(fact)
+	edb := p.edbFallback
 	if ok {
 		nodes := 1
 		seen := map[uint64]bool{}
 		d := p.explainTreeLocked(fk, fact, 0, &cfg, &nodes, seen)
 		p.mu.RUnlock()
+		if edb != nil && hasExplainableBackend(edb) {
+			remoteSeen := make(map[string]remoteLeafState)
+			if err := expandRemoteLeaves(ctx, &d, edb, 0, &cfg, &nodes, remoteSeen); err != nil {
+				return Derivation{}, false, err
+			}
+		}
 		return d, true, nil
 	}
 	_, isLattice := p.lattices[latticeKey{pred: fact.Name, arity: len(fact.Terms)}]
-	edb := p.edbFallback
 	p.mu.RUnlock()
 
 	if isLattice || edb == nil {
 		return Derivation{}, false, nil
+	}
+	if hasExplainableOwner(edb, fact.Name, len(fact.Terms)) {
+		if remoteD, rok, rerr := explainRemoteFact(ctx, edb, fact, opts...); rerr != nil {
+			return Derivation{}, false, rerr
+		} else if rok {
+			return remoteD, true, nil
+		}
 	}
 	found, err := hasBaseFactInEDB(ctx, edb, fact)
 	if err != nil {
@@ -956,15 +1097,294 @@ func (p *Provenance) ExplainTreeContext(ctx context.Context, fact datalog.Fact, 
 	return Derivation{}, false, nil
 }
 
+// hasExplainableBackend reports whether edb or any nested backend implements
+// ExplainableDatabase or carries a Provenance snapshot.
+func hasExplainableBackend(edb datalog.Database) bool {
+	if edb == nil {
+		return false
+	}
+	if _, ok := edb.(ExplainableDatabase); ok {
+		return true
+	}
+	if pd, ok := edb.(ProvenanceDatabase); ok && pd.Provenance() != nil {
+		return true
+	}
+	if fed, ok := edb.(*datalog.Federated); ok {
+		for _, b := range fed.Backends() {
+			if hasExplainableBackend(b) {
+				return true
+			}
+		}
+	}
+	if ld, ok := edb.(*layeredDatabase); ok {
+		return hasExplainableBackend(ld.edb)
+	}
+	return false
+}
+
+// hasExplainableOwner reports whether any backend owning (pred, arity) can
+// provide remote or chained provenance explanations.
+func hasExplainableOwner(edb datalog.Database, pred string, arity int) bool {
+	if edb == nil {
+		return false
+	}
+	if _, ok := edb.(ExplainableDatabase); ok {
+		return true
+	}
+	if pd, ok := edb.(ProvenanceDatabase); ok && pd.Provenance() != nil {
+		return true
+	}
+	if fed, ok := edb.(*datalog.Federated); ok {
+		for _, b := range fed.BackendsFor(pred, arity) {
+			if hasExplainableOwner(b, pred, arity) {
+				return true
+			}
+		}
+		return false
+	}
+	if ld, ok := edb.(*layeredDatabase); ok {
+		pa := datalog.PredArity{Name: pred, Arity: arity}
+		if ld.pureEDB[pa] || ld.mixedPreds[pa] {
+			return hasExplainableOwner(ld.edb, pred, arity)
+		}
+		return false
+	}
+	return false
+}
+
+// explainRemoteFact delegates fact explanation to any ExplainableDatabase or
+// ProvenanceDatabase owning fact (directly, via *datalog.Federated.BackendsFor,
+// or via a *layeredDatabase). Callers must NOT hold p.mu.
+func explainRemoteFact(ctx context.Context, edb datalog.Database, fact datalog.Fact, opts ...TreeOption) (Derivation, bool, error) {
+	if edb == nil {
+		return Derivation{}, false, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return Derivation{}, false, err
+	}
+	if ex, ok := edb.(ExplainableDatabase); ok {
+		return ex.ExplainFact(ctx, fact, opts...)
+	}
+	if pd, ok := edb.(ProvenanceDatabase); ok && pd.Provenance() != nil {
+		return pd.Provenance().ExplainTreeContext(ctx, fact, opts...)
+	}
+	if fed, ok := edb.(*datalog.Federated); ok {
+		var baseFallback Derivation
+		var hasBase bool
+		for _, b := range fed.BackendsFor(fact.Name, len(fact.Terms)) {
+			d, found, err := explainRemoteFact(ctx, b, fact, opts...)
+			if err != nil {
+				return Derivation{}, false, err
+			}
+			if found {
+				if !d.Base {
+					return d, true, nil
+				}
+				if !hasBase {
+					baseFallback = d
+					hasBase = true
+				}
+			}
+		}
+		if hasBase {
+			return baseFallback, true, nil
+		}
+		return Derivation{}, false, nil
+	}
+	if ld, ok := edb.(*layeredDatabase); ok {
+		pa := datalog.PredArity{Name: fact.Name, Arity: len(fact.Terms)}
+		if ld.pureEDB[pa] || ld.mixedPreds[pa] {
+			return explainRemoteFact(ctx, ld.edb, fact, opts...)
+		}
+	}
+	return Derivation{}, false, nil
+}
+
+type remoteLeafState uint8
+
+const (
+	remoteUnseen remoteLeafState = iota
+	remoteExpanded
+	remoteConfirmedBase
+)
+
+func canonicalFactKey(f datalog.Fact) string {
+	var buf strings.Builder
+	buf.WriteString(strconv.Itoa(len(f.Name)))
+	buf.WriteByte(':')
+	buf.WriteString(f.Name)
+	buf.WriteByte('(')
+	for i, c := range f.Terms {
+		if i > 0 {
+			buf.WriteByte(',')
+		}
+		writeCanonicalConstantKey(&buf, c)
+	}
+	buf.WriteByte(')')
+	return buf.String()
+}
+
+func writeCanonicalConstantKey(buf *strings.Builder, c datalog.Constant) {
+	switch v := c.(type) {
+	case nil:
+		buf.WriteString("Z:")
+	case datalog.Null:
+		buf.WriteString("N:")
+	case datalog.Bool:
+		if v {
+			buf.WriteString("B:1")
+		} else {
+			buf.WriteString("B:0")
+		}
+	case datalog.Integer:
+		buf.WriteString("I:")
+		buf.WriteString(strconv.FormatInt(int64(v), 10))
+	case datalog.Uint:
+		buf.WriteString("U:")
+		buf.WriteString(strconv.FormatUint(uint64(v), 10))
+	case datalog.Float:
+		buf.WriteString("F:")
+		buf.WriteString(strconv.FormatUint(math.Float64bits(float64(v)), 16))
+	case datalog.String:
+		buf.WriteString("S:")
+		buf.WriteString(strconv.Itoa(len(v)))
+		buf.WriteByte(':')
+		buf.WriteString(string(v))
+	case datalog.ID:
+		s := v.String()
+		buf.WriteString("D:")
+		buf.WriteString(strconv.Itoa(len(s)))
+		buf.WriteByte(':')
+		buf.WriteString(s)
+	case *datalog.Composite:
+		if v == nil {
+			buf.WriteString("C:nil")
+			return
+		}
+		s := v.String()
+		buf.WriteString("C:")
+		buf.WriteString(strconv.Itoa(len(s)))
+		buf.WriteByte(':')
+		buf.WriteString(s)
+	default:
+		s := fmt.Sprintf("%T:%v", c, c)
+		buf.WriteString("X:")
+		buf.WriteString(strconv.Itoa(len(s)))
+		buf.WriteByte(':')
+		buf.WriteString(s)
+	}
+}
+
+func recordRemoteSeen(d *Derivation, remoteSeen map[string]remoteLeafState) {
+	if d == nil || d.Repeated {
+		return
+	}
+	if !d.AggregateSolution && d.Fact.Name != "" {
+		key := canonicalFactKey(d.Fact)
+		if d.Base {
+			if remoteSeen[key] == remoteUnseen {
+				remoteSeen[key] = remoteConfirmedBase
+			}
+		} else {
+			remoteSeen[key] = remoteExpanded
+		}
+	}
+	for i := range d.Body {
+		recordRemoteSeen(&d.Body[i], remoteSeen)
+	}
+}
+
+// expandRemoteLeaves walks a locally-built derivation tree lock-free and
+// expands any Base leaves owned by an ExplainableDatabase, enforcing the
+// caller's depth/node budgets and deduplicating repeated remote facts.
+func expandRemoteLeaves(
+	ctx context.Context,
+	d *Derivation,
+	edb datalog.Database,
+	depth int,
+	cfg *TreeConfig,
+	nodes *int,
+	remoteSeen map[string]remoteLeafState,
+) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if d.Repeated {
+		return nil
+	}
+	if d.Base {
+		if !hasExplainableOwner(edb, d.Fact.Name, len(d.Fact.Terms)) {
+			return nil
+		}
+		key := canonicalFactKey(d.Fact)
+		switch remoteSeen[key] {
+		case remoteExpanded:
+			d.Base = false
+			d.Repeated = true
+			return nil
+		case remoteConfirmedBase:
+			return nil
+		}
+		if depth >= cfg.MaxDepth || *nodes >= cfg.MaxNodes {
+			if depth > 0 {
+				d.Base = false
+				d.Truncated = true
+				return nil
+			}
+		}
+		remDepth := cfg.MaxDepth - depth
+		if remDepth < 0 {
+			remDepth = 0
+		}
+		remNodes := cfg.MaxNodes - *nodes + 1
+		if remNodes < 1 {
+			remNodes = 1
+		}
+		remoteD, ok, err := explainRemoteFact(ctx, edb, d.Fact, WithMaxDepth(remDepth), WithMaxNodes(remNodes))
+		if err != nil {
+			return err
+		}
+		if ok && !remoteD.Base {
+			recordRemoteSeen(&remoteD, remoteSeen)
+			added := countDerivationNodes(remoteD) - 1
+			if added > 0 {
+				*nodes += added
+			}
+			*d = remoteD
+		} else {
+			remoteSeen[key] = remoteConfirmedBase
+		}
+		return nil
+	}
+
+	nextDepth := depth + 1
+	if d.AggregateSolution {
+		nextDepth = depth
+	}
+	for i := range d.Body {
+		if err := expandRemoteLeaves(ctx, &d.Body[i], edb, nextDepth, cfg, nodes, remoteSeen); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func countDerivationNodes(d Derivation) int {
+	n := 1
+	for _, c := range d.Body {
+		n += countDerivationNodes(c)
+	}
+	return n
+}
+
 // explainTreeLocked is ExplainTree's recursive worker. Callers must hold
 // p.mu (for reading). seen tracks fact keys already fully rendered elsewhere
 // in this call's tree, so a later occurrence becomes a Repeated
 // back-reference instead of re-expanding (and re-counting against nodes)
 // the same subtree.
-func (p *Provenance) explainTreeLocked(fk uint64, fact datalog.Fact, depth int, cfg *treeConfig, nodes *int, seen map[uint64]bool) Derivation {
+func (p *Provenance) explainTreeLocked(fk uint64, fact datalog.Fact, depth int, cfg *TreeConfig, nodes *int, seen map[uint64]bool) Derivation {
 	w, hasWitness := p.witnesses[fk]
 	if !hasWitness {
-		seen[fk] = true
 		return Derivation{Fact: fact, Base: true, RuleIndex: -1}
 	}
 
@@ -994,14 +1414,14 @@ func (p *Provenance) explainTreeLocked(fk uint64, fact datalog.Fact, depth int, 
 		Detail:     slices.Clone(w.detail),
 	}
 
-	if depth >= cfg.maxDepth || *nodes >= cfg.maxNodes {
+	if depth >= cfg.MaxDepth || *nodes >= cfg.MaxNodes {
 		d.Truncated = true
 		return d
 	}
 
 	d.Body = make([]Derivation, 0, len(w.body))
 	for _, bw := range w.body {
-		if *nodes >= cfg.maxNodes {
+		if *nodes >= cfg.MaxNodes {
 			d.Truncated = true
 			break
 		}
@@ -1026,7 +1446,7 @@ func (p *Provenance) explainTreeLocked(fk uint64, fact datalog.Fact, depth int, 
 // synthetic node (Fact set to the aggregate head, Detail/Body from the
 // sample) and only its constituent body facts participate in seen/Repeated
 // sharing -- matching explainAggLocked's one-step shape.
-func (p *Provenance) explainTreeAggLocked(w witness, fact datalog.Fact, depth int, cfg *treeConfig, nodes *int, seen map[uint64]bool) Derivation {
+func (p *Provenance) explainTreeAggLocked(w witness, fact datalog.Fact, depth int, cfg *TreeConfig, nodes *int, seen map[uint64]bool) Derivation {
 	ruleIdx, ruleSrc, ruleLine := p.aggRuleIdentity(w.rule)
 	d := Derivation{
 		Fact:       fact,
@@ -1040,21 +1460,21 @@ func (p *Provenance) explainTreeAggLocked(w witness, fact datalog.Fact, depth in
 		Sampled:    w.groupCount > len(w.sample),
 	}
 
-	if depth >= cfg.maxDepth || *nodes >= cfg.maxNodes {
+	if depth >= cfg.MaxDepth || *nodes >= cfg.MaxNodes {
 		d.Truncated = true
 		return d
 	}
 
 	d.Body = make([]Derivation, 0, len(w.sample))
 	for _, s := range w.sample {
-		if *nodes >= cfg.maxNodes {
+		if *nodes >= cfg.MaxNodes {
 			d.Truncated = true
 			break
 		}
 		*nodes++
 		sb := make([]Derivation, 0, len(s.body))
 		for _, bw := range s.body {
-			if *nodes >= cfg.maxNodes {
+			if *nodes >= cfg.MaxNodes {
 				d.Truncated = true
 				break
 			}

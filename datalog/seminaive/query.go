@@ -15,9 +15,12 @@ import (
 // was created with [WithProvenance].
 //
 // Lifecycle: when provenance is enabled and the input database implements
-// [datalog.PushdownDatabase], QueryResult retains that input database (through
-// Provenance) to verify base EDB facts on demand. Callers must keep the input
-// database open until all ExplainRow / Provenance calls have finished.
+// [datalog.PushdownDatabase] or [ExplainableDatabase] (directly or inside
+// [*datalog.Federated]), QueryResult retains a non-owning reference to that
+// input database (through Provenance) to verify base EDB facts and expand
+// remote derivations on demand. QueryResult never closes input; callers must
+// keep the input database open until all ExplainRow / Provenance calls have
+// finished.
 type QueryResult struct {
 	// Vars lists the projected variable names in the order they first appear in
 	// positive atoms of the query body, excluding anonymous variables (? / ?N)
@@ -129,8 +132,8 @@ func (e *Engine) Query(ctx context.Context, ruleset syntax.Ruleset, query syntax
 	resolvedQuery := resolved.Queries[0]
 
 	// Pick a synthetic head predicate name that does not collide with anything
-	// in the ruleset or declarations.
-	queryPred := freshQueryPredicate(resolved, eng.decls)
+	// in the ruleset, declarations, or input database.
+	queryPred := freshQueryPredicate(resolved, eng.decls, input)
 	isBoolean := len(vars) == 0
 	var headTerms []datalog.Term
 	if isBoolean {
@@ -230,7 +233,7 @@ func extractQueryProjectedVars(body []syntax.Atom) []string {
 	return vars
 }
 
-func freshQueryPredicate(rs syntax.Ruleset, decls datalog.DeclarationSet) string {
+func freshQueryPredicate(rs syntax.Ruleset, decls datalog.DeclarationSet, input datalog.Database) string {
 	used := make(map[string]bool)
 	for _, r := range rs.Rules {
 		used[r.Head.Pred] = true
@@ -254,6 +257,11 @@ func freshQueryPredicate(rs syntax.Ruleset, decls datalog.DeclarationSet) string
 	}
 	for d := range decls.All() {
 		used[d.Name] = true
+	}
+	if input != nil {
+		for pred := range input.Predicates() {
+			used[pred] = true
+		}
 	}
 	if !used["_query"] {
 		return "_query"
