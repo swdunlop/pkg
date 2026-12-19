@@ -942,3 +942,80 @@ func TestParseStatementRejectsTrailingAndSafetyHelpers(t *testing.T) {
 		t.Fatal("ToFact on non-ground rule should return ok=false")
 	}
 }
+
+func TestParseEdgeCasesAggregateLookaheadUnaryMinusEscapeUTF8(t *testing.T) {
+	t.Run("aggregate lookahead does not hijack Var = count/min/max/sum comparisons", func(t *testing.T) {
+		for _, src := range []string{
+			`r(X) :- X = count, p(X, count).`,
+			`r(X) :- X = sum, p(X, sum).`,
+			`r(X) :- X = min, p(X, min).`,
+			`r(X) :- X = max, p(X, max).`,
+		} {
+			stmt, err := syntax.ParseStatement(src)
+			if err != nil {
+				t.Fatalf("ParseStatement(%q): %v", src, err)
+			}
+			r, ok := stmt.(*syntax.Rule)
+			if !ok {
+				t.Fatalf("ParseStatement(%q) returned %T, want *syntax.Rule", src, stmt)
+			}
+			if len(r.Body) != 2 || r.Body[0].Pred != "=" {
+				t.Fatalf("ParseStatement(%q) body = %+v", src, r.Body)
+			}
+		}
+	})
+
+	t.Run("unary minus edge cases", func(t *testing.T) {
+		// Spaced unary minus before MinInt64 must succeed.
+		stmt, err := syntax.ParseStatement(`p(- 9223372036854775808).`)
+		if err != nil {
+			t.Fatalf("p(- 9223372036854775808). failed: %v", err)
+		}
+		r := stmt.(*syntax.Rule)
+		if got := r.Head.Terms[0]; got != datalog.Integer(-9223372036854775808) {
+			t.Fatalf("got %T(%v), want MinInt64", got, got)
+		}
+
+		// Spaced unary minus starting a comparison query must succeed.
+		stmt, err = syntax.ParseStatement(`- 5 < X, p(X)?`)
+		if err != nil {
+			t.Fatalf("- 5 < X, p(X)? failed: %v", err)
+		}
+		q := stmt.(*syntax.Query)
+		if len(q.Body) != 2 || q.Body[0].Pred != "<" || q.Body[0].Terms[0] != datalog.Integer(-5) {
+			t.Fatalf("query body = %+v", q.Body)
+		}
+
+		// Double minus in term positions must be rejected.
+		for _, bad := range []string{
+			`p(- -5).`,
+			`p(- -9223372036854775808).`,
+			`p(- -1.5).`,
+		} {
+			if _, err := syntax.ParseStatement(bad); err == nil {
+				t.Fatalf("expected error for double-minus %q, got nil", bad)
+			}
+		}
+	})
+
+	t.Run("tokInvalidEscape in parseTerm reports escape error directly", func(t *testing.T) {
+		_, err := syntax.ParseStatement(`p("bad\q").`)
+		if err == nil {
+			t.Fatal("expected error for invalid escape")
+		}
+		if !strings.Contains(err.Error(), `unknown escape sequence \q`) {
+			t.Fatalf("unexpected error for invalid escape: %v", err)
+		}
+	})
+
+	t.Run("UTF-8 rune-based column and caret alignment", func(t *testing.T) {
+		// "café" is 4 runes (5 UTF-8 bytes): p("café", @) -> '@' is at rune column 12.
+		_, err := syntax.ParseStatement(`p("café", @).`)
+		if err == nil {
+			t.Fatal("expected error")
+		}
+		if !strings.Contains(err.Error(), "line 1, column 11:") {
+			t.Fatalf("expected rune column 11, got:\n%v", err)
+		}
+	})
+}

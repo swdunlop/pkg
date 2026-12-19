@@ -710,12 +710,14 @@ func (p *parser) errorf(pos int, format string, args ...any) error {
 		end += pos
 	}
 	src := input[start:end]
-	col := pos - start
+	byteCol := pos - start
+	prefix := src[:byteCol]
+	runeCol := utf8.RuneCountInString(prefix)
 
 	// Mirror tabs in the caret line so it aligns under the source line.
-	caret := make([]byte, 0, col+1)
-	for _, b := range []byte(src[:col]) {
-		if b == '\t' {
+	caret := make([]byte, 0, runeCol+1)
+	for _, r := range prefix {
+		if r == '\t' {
 			caret = append(caret, '\t')
 		} else {
 			caret = append(caret, ' ')
@@ -724,7 +726,7 @@ func (p *parser) errorf(pos int, format string, args ...any) error {
 	caret = append(caret, '^')
 
 	return fmt.Errorf("line %d, column %d: %s\n\t%s\n\t%s",
-		line, col+1, fmt.Sprintf(format, args...), src, caret)
+		line, runeCol+1, fmt.Sprintf(format, args...), src, caret)
 }
 
 func kindName(k tokenKind) string {
@@ -938,30 +940,25 @@ func (p *parser) parseStatement() (Statement, error) {
 				aggName := p.current.val
 				kind, ok := parseAggKind(aggName)
 				if ok {
-					// The lookahead genuinely matched the aggregate shape
-					// (Var = aggkind), so parseAggregateBody owns this
-					// region. A non-nil error here is the real defect
-					// (e.g. count takes no term, empty body, stray parens)
-					// and must surface directly — falling through to the
-					// comparison-body parse re-parses Var = aggkind(...)
-					// and dies at a different location, misdirecting the
-					// user. The fallback below is only for a non-aggregate
-					// Var = ident (e.g. R = X), which never reaches here
-					// because parseAggKind returned false.
-					switch varTok.val {
-					case "true", "false", "null":
-						// Same reserved constant literals as parseTerm and
-						// parseIsAtom: the aggregate result variable is a
-						// binding position, and `true = count : ...` makes
-						// no more sense than `true is 1+1`. Without this
-						// guard the reserved word is silently accepted as a
-						// (discarded) result-variable name, the one place a
-						// bare `true`/`false`/`null` from source text does
-						// not flow through parseTerm.
-						return nil, p.errorf(varTok.pos, "expected variable on left of aggregate '=', got reserved literal %q", varTok.val)
+					p.advance() // consume aggName to peek the following token
+					// Only commit to aggregate syntax when followed by ':' (count)
+					// or '(' (sum/min/max, or malformed count(X)). Otherwise this
+					// is an ordinary equality comparison such as `X = count, p(count).`.
+					if p.current.kind == tokColon || p.current.kind == tokLParen {
+						switch varTok.val {
+						case "true", "false", "null":
+							// Same reserved constant literals as parseTerm and
+							// parseIsAtom: the aggregate result variable is a
+							// binding position, and `true = count : ...` makes
+							// no more sense than `true is 1+1`. Without this
+							// guard the reserved word is silently accepted as a
+							// (discarded) result-variable name, the one place a
+							// bare `true`/`false`/`null` from source text does
+							// not flow through parseTerm.
+							return nil, p.errorf(varTok.pos, "expected variable on left of aggregate '=', got reserved literal %q", varTok.val)
+						}
+						return p.parseAggregateBody(head, varTok.val, kind, doc)
 					}
-					p.advance()
-					return p.parseAggregateBody(head, varTok.val, kind, doc)
 				}
 			}
 		}
@@ -1187,7 +1184,7 @@ func (p *parser) parseAtom() (Atom, error) {
 	// Detect inline constraint or is-expression: T1 op T2, or Var is Expr
 	if !negated {
 		switch p.current.kind {
-		case tokString, tokInt, tokFloat:
+		case tokString, tokInt, tokFloat, tokMinus:
 			return p.parseComparisonAtom()
 		case tokIdent:
 			// Peek ahead to distinguish predicate(args) from variable comparisons/is-expressions.
@@ -1516,7 +1513,7 @@ func (p *parser) parsePrimaryExpr() (Expr, error) {
 
 func (p *parser) parseTerm() (datalog.Term, error) {
 	switch p.current.kind {
-	case tokError, tokUnterminatedString:
+	case tokError, tokUnterminatedString, tokInvalidEscape:
 		return nil, p.errorTok(p.current)
 	case tokIdent:
 		name := p.advance().val
@@ -1569,22 +1566,29 @@ func (p *parser) parseTerm() (datalog.Term, error) {
 		return datalog.Float(f), nil
 	case tokMinus:
 		// Unary minus for negative literal constants.
+		minusPos := p.current.pos
 		p.advance()
 		switch p.current.kind {
 		case tokInt:
 			val := p.advance().val
-			n, err := strconv.ParseInt(val, 10, 64)
-			if err != nil {
-				return nil, p.errorf(p.prev.pos, "invalid integer %q: %v", val, err)
+			if strings.HasPrefix(val, "-") {
+				return nil, p.errorf(minusPos, "unexpected double '-' before integer")
 			}
-			return datalog.Integer(-n), nil
+			n, err := strconv.ParseInt("-"+val, 10, 64)
+			if err != nil {
+				return nil, p.errorf(p.prev.pos, "invalid integer %q: %v", "-"+val, err)
+			}
+			return datalog.Integer(n), nil
 		case tokFloat:
 			val := p.advance().val
-			f, err := strconv.ParseFloat(val, 64)
-			if err != nil {
-				return nil, p.errorf(p.prev.pos, "invalid float %q: %v", val, err)
+			if strings.HasPrefix(val, "-") {
+				return nil, p.errorf(minusPos, "unexpected double '-' before float")
 			}
-			return datalog.Float(-f), nil
+			f, err := strconv.ParseFloat("-"+val, 64)
+			if err != nil {
+				return nil, p.errorf(p.prev.pos, "invalid float %q: %v", "-"+val, err)
+			}
+			return datalog.Float(f), nil
 		default:
 			return nil, p.errorf(p.current.pos, "expected number after '-'")
 		}
