@@ -1,4 +1,4 @@
-# Hacking on the Workbench UI with Headless Chromium (`flake.nix`)
+# Hacking on the Workbench UI with Headless Chromium
 
 Unit tests in `cmd/datalog` catch Go/SSE/HTML regressions, but they cannot see
 CSS specificity battles (`oat.css` overriding `[hidden]` or `.badge`),
@@ -6,61 +6,23 @@ Datastar attribute coercions (`data-attr:disabled=""`), horizontal table
 wrapping, or half-screen layout crushes. Always run a real headless Chromium
 pass whenever you change `cmd/datalog/internal/view/` or any SSE handler.
 
-## 1. Pinning Headless Chromium in `flake.nix`
+## 1. Enter the Dev Shell
 
-Pin Chromium, Node (22+ for built-in `WebSocket` and `fetch`, so CDP scripts
-need zero npm dependencies), and a baseline font set in your dev shell so
-screenshots render deterministically across machines:
+The repository's [flake.nix](../flake.nix) pins `go`, `nodejs` (built-in
+`WebSocket` + `fetch`, zero npm dependencies), headless `chromium`, and a
+deterministic `FONTCONFIG_FILE` (with `CHROMIUM_BIN` pre-wired):
 
-```nix
-{
-  description = "Datalog Workbench UI dev shell";
-
-  inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-  };
-
-  outputs = { self, nixpkgs }:
-    let
-      systems = [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" "x86_64-darwin" ];
-      forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
-    in {
-      devShells = forAllSystems (pkgs: {
-        default = pkgs.mkShell {
-          packages = with pkgs; [
-            go
-            nodejs_22 # built-in WebSocket + fetch for zero-dep CDP scripts
-          ] ++ lib.optionals stdenv.isLinux [
-            chromium
-            fontconfig
-            dejavu_fonts
-            noto-fonts
-          ];
-
-          # Point UI scripts at the pinned browser binary.
-          CHROMIUM_BIN =
-            if pkgs.stdenv.isLinux then "${pkgs.chromium}/bin/chromium"
-            else "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
-
-          # Give headless Chromium a deterministic fontconfig in pure shells.
-          FONTCONFIG_FILE = pkgs.lib.optionalString pkgs.stdenv.isLinux (
-            pkgs.makeFontsConf {
-              fontDirectories = [ pkgs.dejavu_fonts pkgs.noto-fonts ];
-            }
-          );
-        };
-      });
-    };
-}
+```bash
+nix develop
 ```
 
-> **Note on Linux sandboxes & CI:** In containers or unprivileged user
-> namespaces where Chromium's SUID/userns sandbox isn't available, launch with
-> `--headless=new --disable-gpu --no-sandbox`. On macOS, `nixpkgs`'s Linux
-> `chromium` derivation isn't built; either point `CHROMIUM_BIN` at Chrome/
-> Playwright's bundled Chromium or use `playwright-driver.browsers`.
+> **Note on Linux sandboxes & macOS:** `scripts/ui-smoke.mjs` launches Chromium
+> with `--headless=new --disable-gpu --no-sandbox` so it works inside
+> containers and unprivileged namespaces. On macOS, `CHROMIUM_BIN` defaults to
+> `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome` (override
+> `CHROMIUM_BIN` if using another Chromium binary).
 
-## 2. Running the Zero-Dependency UI Smoke & Screenshot Pass
+## 2. Run the UI Smoke & Screenshot Pass
 
 1. Start the workbench against a scratch copy of `examples/mordor` (so
    `.datalog/sessions/` doesn't dirty the repo):
@@ -82,8 +44,8 @@ screenshots render deterministically across machines:
    node scripts/ui-smoke.mjs http://127.0.0.1:8080 "$tmp/shots"
    ```
 
-   It drives the pinned `CHROMIUM_BIN` (default `chromium`) over CDP with zero
-   npm installs and checks:
+   It drives the pinned `CHROMIUM_BIN` over CDP with zero npm installs and
+   checks:
    - **Zero JS exceptions** (`Runtime.exceptionThrown`)
    - **Zero console warnings/errors** (catches Datastar `PatchElementsNoTargetsFound`, signal errors, etc.)
    - **Zero 4xx/5xx responses** (including missing assets or `/favicon.ico`)
@@ -104,10 +66,10 @@ screenshots render deterministically across machines:
 - **Datastar boolean attributes:** `data-attr:disabled="$busy && ..."` sets
   `disabled=""` (truthy in HTML!) when `$busy` is `""`. Always coerce to strict
   boolean (`Boolean($busy) && ...`).
-- **Narrow transcript tables:** Put `overflow-x: auto` on a scroll wrapper
+- **Narrow transcript tables:** Put `overflow-x: auto` on `.query-table-scroll`
   around a `width: max-content; min-width: 100%` table with `white-space: nowrap`
   cells so hostnames and Windows paths scroll instead of wrapping into 3-letter
-  vertical columns.
+  vertical columns, while `.table-meta` (`Copy TSV`) stays pinned underneath.
 - **Observer targets across Datastar morphs:** When `publishRail()` or
   `publishSessionChanged()` replaces an element by ID, attach any
   `MutationObserver` to a stable ancestor (e.g. `#conversations` or
