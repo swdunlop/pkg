@@ -4,7 +4,7 @@ go 1.26.0
 
 require (
 	github.com/parquet-go/parquet-go v0.34.0
-	swdunlop.dev/pkg/datalog v0.0.0
+	swdunlop.dev/pkg/datalog v0.1.0
 )
 
 require (
@@ -18,5 +18,3 @@ require (
 	golang.org/x/sys v0.48.0 // indirect
 	google.golang.org/protobuf v1.36.12 // indirect
 )
-
-replace swdunlop.dev/pkg/datalog => ..
