@@ -6,6 +6,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -71,6 +72,7 @@ func writeParquetFile[T any](t *testing.T, path string, rows []T, opts ...parque
 }
 
 func simOpener(dir string, cfg s3sim.Config) (parquetedb.SourceOpener, map[string]*s3sim.ReaderAt) {
+	var mu sync.Mutex
 	sims := map[string]*s3sim.ReaderAt{}
 	opener := func(ctx context.Context, rel string) (rangereader.Source, error) {
 		full := filepath.Join(dir, rel)
@@ -83,7 +85,9 @@ func simOpener(dir string, cfg s3sim.Config) (parquetedb.SourceOpener, map[strin
 			_ = f.Close()
 			return nil, err
 		}
+		mu.Lock()
 		sims[rel] = sim
+		mu.Unlock()
 		return sim, nil
 	}
 	return opener, sims

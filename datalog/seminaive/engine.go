@@ -68,6 +68,7 @@ type Engine struct {
 	decls         datalog.DeclarationSet
 	profile       func([]StratumStats)
 	provenance    bool
+	goals         []datalog.PredArity
 }
 
 var _ syntax.Engine = (*Engine)(nil)
@@ -238,6 +239,15 @@ func (e *Engine) Compile(ruleset syntax.Ruleset) (datalog.Transformer, error) {
 		return nil, err
 	}
 
+	var sliceRuleOrigIdx []int
+	var sliceAggOrigIdx []int
+	if len(e.goals) > 0 {
+		sr := e.sliceResolved(ruleset, e.goals)
+		ruleset = sr.ruleset
+		sliceRuleOrigIdx = sr.ruleOrigIdx
+		sliceAggOrigIdx = sr.aggOrigIdx
+	}
+
 	for name, ep := range e.externals {
 		if ep.fn == nil {
 			return nil, fmt.Errorf("external predicate %s: nil function", name)
@@ -315,10 +325,18 @@ func (e *Engine) Compile(ruleset syntax.Ruleset) (datalog.Transformer, error) {
 				}
 			}
 			rules = append(rules, r)
-			ruleOrigIdx = append(ruleOrigIdx, i)
+			orig := i
+			if sliceRuleOrigIdx != nil {
+				orig = sliceRuleOrigIdx[i]
+			}
+			ruleOrigIdx = append(ruleOrigIdx, orig)
 		}
 	}
-	for _, ar := range ruleset.AggRules {
+	var aggRuleOrigIdx []int
+	if len(ruleset.AggRules) > 0 {
+		aggRuleOrigIdx = make([]int, len(ruleset.AggRules))
+	}
+	for i, ar := range ruleset.AggRules {
 		if err := checkRuleArity(ar.Head, ar.Body); err != nil {
 			return nil, err
 		}
@@ -336,6 +354,11 @@ func (e *Engine) Compile(ruleset syntax.Ruleset) (datalog.Transformer, error) {
 				return nil, err
 			}
 		}
+		orig := i
+		if sliceAggOrigIdx != nil {
+			orig = sliceAggOrigIdx[i]
+		}
+		aggRuleOrigIdx[i] = orig
 	}
 
 	// Validate .lattice declarations before compiling rules.
@@ -360,10 +383,11 @@ func (e *Engine) Compile(ruleset syntax.Ruleset) (datalog.Transformer, error) {
 	}
 
 	return &transformer{
-		rules:         rules,
-		ruleOrigIdx:   ruleOrigIdx,
-		aggRules:      ruleset.AggRules,
-		lattices:      lattices,
+		rules:          rules,
+		ruleOrigIdx:    ruleOrigIdx,
+		aggRules:       ruleset.AggRules,
+		aggRuleOrigIdx: aggRuleOrigIdx,
+		lattices:       lattices,
 		latticeList:   ruleset.Lattices,
 		strata:        strata,
 		facts:         facts,

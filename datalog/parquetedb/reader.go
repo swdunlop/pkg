@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/parquet-go/parquet-go"
 	"swdunlop.dev/pkg/datalog"
@@ -38,8 +39,10 @@ type inMemoryMarker interface {
 // Config. Callers supply this to plug in *os.File, zip archives, or an AWS
 // S3 GetObject range client.
 //
-// Lifecycle: [OpenSources] retains every returned Source for the lifetime of
-// the [*Database] and invokes ReadAt / [rangereader.BatchReader.ReadRanges]
+// Lifecycle: [OpenSources] may invoke a SourceOpener concurrently across tables
+// and partitions (bounded by [Options.MaxFileConcurrency]), so openers must be
+// safe for concurrent use. [OpenSources] retains every returned Source for the
+// lifetime of the [*Database] and invokes ReadAt / [rangereader.BatchReader.ReadRanges]
 // concurrently across queries. [Database.Close] closes each returned Source
 // that implements [io.Closer]. Note that if the opener pre-wraps an underlying
 // io.Closer inside a [*rangereader.Cache], Cache.Close releases cached extents
@@ -161,9 +164,9 @@ func (fh *fileHandle) ensureOpen(ctx context.Context, opener SourceOpener, cache
 	return fh.pf, fh.cache, nil
 }
 
-// resolveCols resolves pb.cols by name against this file's own Parquet schema
-// (handling column reordering, extra columns, and missing optional columns
-// across partitioned files while rejecting incompatible type drift).
+// resolveCols resolves pb's columns by name against this file's own Parquet
+// schema (handling column reordering, extra columns, and missing optional
+// columns across partitioned files while rejecting incompatible type drift).
 func (fh *fileHandle) resolveCols(pb *predBinding) ([]columnInfo, error) {
 	fh.mu.Lock()
 	defer fh.mu.Unlock()
@@ -174,8 +177,12 @@ func (fh *fileHandle) resolveCols(pb *predBinding) ([]columnInfo, error) {
 		return nil, fmt.Errorf("parquetedb: file %s is not open", fh.path)
 	}
 	root := fh.pf.Root()
-	cols := make([]columnInfo, len(pb.cols))
-	for i, exp := range pb.cols {
+	baseCols, err := pb.ensureBaseCols(root)
+	if err != nil {
+		return nil, fmt.Errorf("parquetedb: file %s: %w", fh.path, err)
+	}
+	cols := make([]columnInfo, len(baseCols))
+	for i, exp := range baseCols {
 		ci, err := resolveColumn(root, exp.name)
 		if err != nil {
 			// Check whether the column is simply absent in this drifted partition file.
@@ -239,9 +246,47 @@ type predBinding struct {
 	partitionColumn string // non-empty => term 0 is virtual partition key (TermString)
 	cols            []columnInfo
 	omitNull        bool
+	unnestCol       string
 	unnestIdx       int // index into cols (-1 if none)
 	files           []*fileHandle
 	decl            datalog.Declaration
+
+	// baseCols holds the resolved Parquet column metadata for schema-drift
+	// validation across partitions. For eager tables it is populated in
+	// OpenSources (schemaReady == true); for Options.LazyTables it is resolved
+	// lazily on the first file open under schemaMu.
+	schemaReady atomic.Bool
+	schemaMu    sync.Mutex
+	baseCols    []columnInfo
+}
+
+func (pb *predBinding) ensureBaseCols(root *parquet.Column) ([]columnInfo, error) {
+	if pb.schemaReady.Load() {
+		return pb.baseCols, nil
+	}
+	pb.schemaMu.Lock()
+	defer pb.schemaMu.Unlock()
+	if pb.schemaReady.Load() {
+		return pb.baseCols, nil
+	}
+	cols := make([]columnInfo, len(pb.cols))
+	for i, c := range pb.cols {
+		ci, err := resolveColumn(root, c.name)
+		if err != nil {
+			return nil, fmt.Errorf("predicate %s: %w", pb.name, err)
+		}
+		if pb.unnestCol != "" && c.name == pb.unnestCol {
+			if !ci.repeated {
+				return nil, fmt.Errorf("predicate %s: unnest column %q is not a repeated/LIST column", pb.name, c.name)
+			}
+		} else if ci.repeated {
+			return nil, fmt.Errorf("predicate %s: column %q is a repeated/LIST column; specify unnest: %q or omit it from columns", pb.name, c.name, c.name)
+		}
+		cols[i] = ci
+	}
+	pb.baseCols = cols
+	pb.schemaReady.Store(true)
+	return pb.baseCols, nil
 }
 
 // Database is a lazy, S3-friendly Parquet extensional database implementing
@@ -466,6 +511,13 @@ func OpenSources(ctx context.Context, cfg Config, opener SourceOpener, opts Opti
 
 	cleanupOnErr := func() { _ = db.Close() }
 
+	// Pass 1: register all file handles and identify which tables need eager
+	// footer opens vs. which can stay lazy (Options.LazyTables when every
+	// predicate on the table declares explicit Columns).
+	tableHandles := make([][]*fileHandle, len(cfg.Tables))
+	tableLazy := make([]bool, len(cfg.Tables))
+	var eagerHandles []*fileHandle
+
 	for ti, tbl := range cfg.Tables {
 		var handles []*fileHandle
 		if tbl.File != "" {
@@ -486,22 +538,110 @@ func OpenSources(ctx context.Context, cfg Config, opener SourceOpener, opts Opti
 				db.files = append(db.files, fh)
 			}
 		}
+		tableHandles[ti] = handles
 
-		// Open the first file's footer to inspect the Parquet schema and build
-		// typed datalog.Declaration entries. For partitioned tables, remaining
-		// partitions stay lazy until matched by a query unless EagerFooters is set.
+		canBeLazy := opts.LazyTables && !opts.EagerFooters
+		if canBeLazy {
+			for _, pspec := range tbl.Predicates {
+				if len(pspec.Columns) == 0 {
+					canBeLazy = false
+					break
+				}
+			}
+		}
+		tableLazy[ti] = canBeLazy
+		if !canBeLazy {
+			eagerHandles = append(eagerHandles, handles[0])
+			if opts.EagerFooters && len(handles) > 1 {
+				eagerHandles = append(eagerHandles, handles[1:]...)
+			}
+		}
+	}
+
+	// Open all eager footers concurrently (bounded by MaxFileConcurrency) so
+	// multi-table configs complete in parallel rather than N sequential RTTs.
+	if len(eagerHandles) > 0 {
+		if err := db.openFilesConcurrently(ctx, eagerHandles); err != nil {
+			cleanupOnErr()
+			return nil, fmt.Errorf("parquetedb: open tables: %w", err)
+		}
+	}
+
+	// Pass 2: build predicate bindings from either opened Parquet schemas or
+	// explicit config column lists (for lazy tables).
+	for ti, tbl := range cfg.Tables {
+		handles := tableHandles[ti]
+		if tableLazy[ti] {
+			for _, pspec := range tbl.Predicates {
+				colNames := pspec.Columns
+				arity := len(colNames)
+				if tbl.PartitionColumn != "" {
+					arity++
+				}
+				if arity > maxArity {
+					cleanupOnErr()
+					return nil, fmt.Errorf("parquetedb: predicate %s has arity %d, exceeds maximum %d (define explicit narrow columns)", pspec.Name, arity, maxArity)
+				}
+				pa := datalog.PredArity{Name: pspec.Name, Arity: arity}
+				if _, dup := db.preds[pa]; dup {
+					cleanupOnErr()
+					return nil, fmt.Errorf("parquetedb: duplicate predicate %s/%d", pa.Name, pa.Arity)
+				}
+
+				cols := make([]columnInfo, len(colNames))
+				unnestIdx := -1
+				for i, name := range colNames {
+					cols[i] = columnInfo{name: name, leafIndex: -1, termType: datalog.TermAny}
+					if pspec.Unnest != "" && name == pspec.Unnest {
+						unnestIdx = i
+					}
+				}
+				if pspec.Unnest != "" && unnestIdx < 0 {
+					cleanupOnErr()
+					return nil, fmt.Errorf("parquetedb: predicate %s: unnest column %q not found in columns", pspec.Name, pspec.Unnest)
+				}
+
+				termDecls := make([]datalog.TermDeclaration, 0, arity)
+				if tbl.PartitionColumn != "" {
+					termDecls = append(termDecls, datalog.TermDeclaration{
+						Name: tbl.PartitionColumn,
+						Type: datalog.TermString,
+					})
+				}
+				for _, ci := range cols {
+					termDecls = append(termDecls, datalog.TermDeclaration{
+						Name: ci.name,
+						Type: datalog.TermAny,
+					})
+				}
+
+				pb := &predBinding{
+					name:            pspec.Name,
+					use:             pspec.Use,
+					arity:           arity,
+					partitionColumn: tbl.PartitionColumn,
+					cols:            cols,
+					omitNull:        pspec.OmitNull,
+					unnestCol:       pspec.Unnest,
+					unnestIdx:       unnestIdx,
+					files:           handles,
+					decl: datalog.Declaration{
+						Name:  pspec.Name,
+						Use:   pspec.Use,
+						Terms: termDecls,
+					},
+				}
+				db.preds[pa] = pb
+				db.predOrder = append(db.predOrder, pa)
+			}
+			continue
+		}
+
 		firstPF, _, err := handles[0].ensureOpen(ctx, opener, db.cacheOpts)
 		if err != nil {
 			cleanupOnErr()
 			return nil, fmt.Errorf("parquetedb: table %d: %w", ti, err)
 		}
-		if opts.EagerFooters && len(handles) > 1 {
-			if err := db.openFilesConcurrently(ctx, handles[1:]); err != nil {
-				cleanupOnErr()
-				return nil, fmt.Errorf("parquetedb: table %d eager open: %w", ti, err)
-			}
-		}
-
 		root := firstPF.Root()
 		for _, pspec := range tbl.Predicates {
 			colNames := pspec.Columns
@@ -572,7 +712,9 @@ func OpenSources(ctx context.Context, cfg Config, opener SourceOpener, opts Opti
 				arity:           arity,
 				partitionColumn: tbl.PartitionColumn,
 				cols:            cols,
+				baseCols:        cols,
 				omitNull:        pspec.OmitNull,
+				unnestCol:       pspec.Unnest,
 				unnestIdx:       unnestIdx,
 				files:           handles,
 				decl: datalog.Declaration{
@@ -581,6 +723,7 @@ func OpenSources(ctx context.Context, cfg Config, opener SourceOpener, opts Opti
 					Terms: termDecls,
 				},
 			}
+			pb.schemaReady.Store(true)
 			db.preds[pa] = pb
 			db.predOrder = append(db.predOrder, pa)
 		}

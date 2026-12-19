@@ -12,6 +12,8 @@ import (
 	"github.com/fsnotify/fsnotify"
 	"swdunlop.dev/pkg/datalog"
 	"swdunlop.dev/pkg/datalog/jsonfacts"
+	"swdunlop.dev/pkg/datalog/memory"
+	"swdunlop.dev/pkg/datalog/parquetedb"
 	"swdunlop.dev/pkg/datalog/seminaive"
 )
 
@@ -264,14 +266,7 @@ func (wb *workbench) reloadRules() ([]string, error) {
 		// re-evaluate.
 		return nil, nil
 	}
-	if err := wb.h.sess.loadRuleStore(fresh); err != nil {
-		// loadRuleStore (the store loader above) already parsed and
-		// validated every file, so the session rebuild re-parsing the same
-		// text cannot fail in practice; surfacing rather than swallowing it
-		// keeps a future divergence loud. The session may be partially
-		// rebuilt here (session.loadRuleStore's documented contract) — the
-		// same trial-compile-free startup posture, which fails loudly at
-		// the next evaluation rather than silently dropping derivations.
+	if err := wb.h.reloadRuleStoreAllLocked(fresh); err != nil {
 		return nil, fmt.Errorf("rebuilding session from %s: %w", wb.h.rules.Dir, err)
 	}
 	wb.h.rules = fresh
@@ -302,23 +297,41 @@ func (wb *workbench) reloadSchema() (changed []string, swapped bool, err error) 
 		return nil, false, nil // echo of our own write, or a no-op save
 	}
 
+	entries := wb.h.hostEntries()
 	if isParquetConfig(data, path) {
-		pdb, pcfg, err := loadParquetData(context.Background(), data, path, wb.h.dataDir)
-		if err != nil {
-			return nil, false, fmt.Errorf("%s: %w", path, err)
+		type loadedParquet struct {
+			he   *hostEntry
+			pdb  *parquetedb.Database
+			pcfg parquetedb.Config
+		}
+		loaded := make([]loadedParquet, 0, len(entries))
+		closeLoaded := func() {
+			for _, l := range loaded {
+				_ = l.pdb.Close()
+			}
+		}
+		for _, he := range entries {
+			pdb, pcfg, err := loadParquetData(context.Background(), data, path, he.dataDir)
+			if err != nil {
+				closeLoaded()
+				return nil, false, fmt.Errorf("%s: %w", path, err)
+			}
+			loaded = append(loaded, loadedParquet{he: he, pdb: pdb, pcfg: pcfg})
 		}
 		wb.h.mu.Lock()
 		defer wb.h.mu.Unlock()
 		cur, rerr := os.ReadFile(path)
 		if rerr != nil {
-			_ = pdb.Close()
+			closeLoaded()
 			return nil, false, fmt.Errorf("re-reading %s: %w", path, rerr)
 		}
 		if string(cur) != text || text == wb.h.sess.schemaText {
-			_ = pdb.Close()
+			closeLoaded()
 			return nil, false, nil
 		}
-		wb.h.sess.setParquetData(text, pcfg, pdb)
+		for _, l := range loaded {
+			l.he.sess.setParquetData(text, l.pcfg, l.pdb)
+		}
 		wb.h.schemaRev = newSchemaRevisions(wb.h.sess.authoringCfg)
 		return []string{"parquet tables reloaded"}, true, nil
 	}
@@ -327,9 +340,19 @@ func (wb *workbench) reloadSchema() (changed []string, swapped bool, err error) 
 	if filepath.Ext(path) == ".json" {
 		format = "json"
 	}
-	authoring, runtime, db, err := prepareSchema(text, format, wb.h.fsys, wb.h.confine)
-	if err != nil {
-		return nil, false, fmt.Errorf("%s: %w", path, err)
+	type loadedJSON struct {
+		he        *hostEntry
+		authoring jsonfacts.Config
+		runtime   jsonfacts.Config
+		db        *memory.Database
+	}
+	loaded := make([]loadedJSON, 0, len(entries))
+	for _, he := range entries {
+		authoring, runtime, db, err := prepareSchema(text, format, he.fsys, he.confine)
+		if err != nil {
+			return nil, false, fmt.Errorf("%s: %w", path, err)
+		}
+		loaded = append(loaded, loadedJSON{he: he, authoring: authoring, runtime: runtime, db: db})
 	}
 
 	wb.h.mu.Lock()
@@ -351,11 +374,10 @@ func (wb *workbench) reloadSchema() (changed []string, swapped bool, err error) 
 
 	oldCfg := wb.h.sess.authoringCfg
 	oldRevs := wb.h.schemaRev
-	// Commit directly via commitSchemaLocked (not applySchemaLocked) so
-	// reloadFromDisk runs a single synchronous autoReevaluate() instead of
-	// racing a second background re-evaluation via h.onChange().
-	wb.h.commitSchemaLocked(text, authoring, runtime, db)
-	newRevs, changed := reconcileSchemaRevisions(oldRevs, oldCfg, authoring)
+	for _, l := range loaded {
+		commitSessionSchemaLocked(l.he.sess, text, l.authoring, l.runtime, l.db)
+	}
+	newRevs, changed := reconcileSchemaRevisions(oldRevs, oldCfg, loaded[0].authoring)
 	wb.h.schemaRev = newRevs
 	return changed, true, nil
 }

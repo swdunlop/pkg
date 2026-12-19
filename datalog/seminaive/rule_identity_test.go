@@ -94,8 +94,19 @@ hit_count(N) :- N = count : hit(X).
 		t.Errorf("hit_count(2): Aggregate=%v RuleIndex=%d RuleSource=%q RuleLine=%d, want true, 0, %q, 4",
 			dc.Aggregate, dc.RuleIndex, dc.RuleSource, dc.RuleLine, mainFile)
 	}
-	// Synthetic aggregate sample container must have RuleIndex == -1.
-	if len(dc.Body) != 2 || dc.Body[0].RuleIndex != -1 {
-		t.Errorf("hit_count(2) sample nodes = %+v, want 2 samples with RuleIndex=-1", dc.Body)
+	// Synthetic aggregate sample container must have RuleIndex == -1 and AggregateSolution == true.
+	if dc.AggregateSolution {
+		t.Errorf("hit_count(2) root must not have AggregateSolution=true")
+	}
+	if len(dc.Body) != 2 || dc.Body[0].RuleIndex != -1 || !dc.Body[0].AggregateSolution || !dc.Body[1].AggregateSolution {
+		t.Errorf("hit_count(2) sample nodes = %+v, want 2 samples with RuleIndex=-1 and AggregateSolution=true", dc.Body)
+	}
+	if len(dc.Body[0].Body) != 1 || dc.Body[0].Body[0].AggregateSolution {
+		t.Errorf("hit_count(2) sample child must not have AggregateSolution=true: %+v", dc.Body[0].Body)
+	}
+	// One-step Explain must also mark aggregate solution nodes with AggregateSolution=true.
+	dc1, ok := prov.Explain(datalog.Fact{Name: "hit_count", Terms: []datalog.Constant{datalog.Integer(2)}})
+	if !ok || len(dc1.Body) != 2 || !dc1.Body[0].AggregateSolution || !dc1.Body[1].AggregateSolution {
+		t.Errorf("Explain hit_count(2) sample nodes = %+v, want AggregateSolution=true", dc1.Body)
 	}
 }

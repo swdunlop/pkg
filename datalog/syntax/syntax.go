@@ -36,13 +36,30 @@ func (a Atom) Arity() int {
 }
 
 func (a Atom) String() string {
+	var buf strings.Builder
+	a.writeString(&buf, nil)
+	return buf.String()
+}
+
+func (a Atom) writeString(buf *strings.Builder, singleAnon map[string]bool) {
 	if a.Pred == "is" && len(a.Terms) == 1 && a.Expr != nil {
-		return a.Terms[0].String() + " is " + a.Expr.String()
+		// Left-hand side of 'is' requires an identifier token ('_' is accepted
+		// as anonymous, whereas bare '?' cannot start an atom).
+		buf.WriteString(formatTermWithAnon(a.Terms[0], singleAnon, "_"))
+		buf.WriteString(" is ")
+		writeExpr(buf, a.Expr, singleAnon)
+		return
 	}
 	if isComparisonPred(a.Pred) && len(a.Terms) == 2 {
-		return a.Terms[0].String() + " " + a.Pred + " " + a.Terms[1].String()
+		// Left-hand side of an inline comparison requires an identifier or literal
+		// ('_' is accepted as anonymous, whereas bare '?' cannot start an atom).
+		buf.WriteString(formatTermWithAnon(a.Terms[0], singleAnon, "_"))
+		buf.WriteByte(' ')
+		buf.WriteString(a.Pred)
+		buf.WriteByte(' ')
+		buf.WriteString(formatTerm(a.Terms[1], singleAnon))
+		return
 	}
-	var buf strings.Builder
 	if a.Negated {
 		buf.WriteString("not ")
 	}
@@ -55,18 +72,123 @@ func (a Atom) String() string {
 			}
 			buf.WriteString(na.Name)
 			buf.WriteString(": ")
-			buf.WriteString(na.Term.String())
+			buf.WriteString(formatTerm(na.Term, singleAnon))
 		}
 	} else {
 		for i, t := range a.Terms {
 			if i > 0 {
 				buf.WriteString(", ")
 			}
-			buf.WriteString(t.String())
+			buf.WriteString(formatTerm(t, singleAnon))
 		}
 	}
 	buf.WriteByte(')')
-	return buf.String()
+}
+
+func formatTerm(t datalog.Term, singleAnon map[string]bool) string {
+	return formatTermWithAnon(t, singleAnon, "?")
+}
+
+func formatTermWithAnon(t datalog.Term, singleAnon map[string]bool, anon string) string {
+	if len(singleAnon) > 0 {
+		if v, ok := t.(datalog.Variable); ok && singleAnon[string(v)] {
+			return anon
+		}
+	}
+	return t.String()
+}
+
+func writeExpr(buf *strings.Builder, expr Expr, singleAnon map[string]bool) {
+	switch e := expr.(type) {
+	case TermExpr:
+		buf.WriteString(formatTerm(e.Term, singleAnon))
+	case BinExpr:
+		buf.WriteByte('(')
+		writeExpr(buf, e.Left, singleAnon)
+		buf.WriteByte(' ')
+		buf.WriteString(e.Op)
+		buf.WriteByte(' ')
+		writeExpr(buf, e.Right, singleAnon)
+		buf.WriteByte(')')
+	default:
+		buf.WriteString(expr.String())
+	}
+}
+
+func isParserAnonVar(name string) bool {
+	if len(name) < 2 || name[0] != '?' {
+		return false
+	}
+	for i := 1; i < len(name); i++ {
+		if name[i] < '0' || name[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// singleAnonVars returns the set of parser-generated anonymous variables (?0, ?1, ...)
+// that appear exactly once across the given head, extra terms (e.g. aggregate result/term),
+// and body atoms. Multi-occurrence ?N variables (such as pattern-destructuring intermediates)
+// are omitted so they continue to render with their distinguishing numbers.
+func singleAnonVars(head *Atom, extra []datalog.Term, body []Atom) map[string]bool {
+	var counts map[string]int
+	addTerm := func(t datalog.Term) {
+		v, ok := t.(datalog.Variable)
+		if !ok {
+			return
+		}
+		name := string(v)
+		if !isParserAnonVar(name) {
+			return
+		}
+		if counts == nil {
+			counts = make(map[string]int)
+		}
+		counts[name]++
+	}
+	var addExpr func(expr Expr)
+	addExpr = func(expr Expr) {
+		switch e := expr.(type) {
+		case TermExpr:
+			addTerm(e.Term)
+		case BinExpr:
+			addExpr(e.Left)
+			addExpr(e.Right)
+		}
+	}
+	addAtom := func(a Atom) {
+		for _, t := range a.Terms {
+			addTerm(t)
+		}
+		for _, na := range a.NamedArgs {
+			addTerm(na.Term)
+		}
+		if a.Expr != nil {
+			addExpr(a.Expr)
+		}
+	}
+	if head != nil {
+		addAtom(*head)
+	}
+	for _, t := range extra {
+		if t != nil {
+			addTerm(t)
+		}
+	}
+	for _, a := range body {
+		addAtom(a)
+	}
+	var single map[string]bool
+	for name, n := range counts {
+		if n == 1 {
+			if single == nil {
+				single = make(map[string]bool)
+			}
+			single[name] = true
+		}
+	}
+	return single
 }
 
 func isComparisonPred(pred string) bool {
@@ -126,16 +248,17 @@ type Rule struct {
 }
 
 func (r Rule) String() string {
+	singleAnon := singleAnonVars(&r.Head, nil, r.Body)
 	var buf strings.Builder
 	writeDoc(&buf, r.Doc)
-	buf.WriteString(r.Head.String())
+	r.Head.writeString(&buf, singleAnon)
 	if len(r.Body) > 0 {
 		buf.WriteString(" :- ")
 		for i, a := range r.Body {
 			if i > 0 {
 				buf.WriteString(", ")
 			}
-			buf.WriteString(a.String())
+			a.writeString(&buf, singleAnon)
 		}
 	}
 	buf.WriteByte('.')
@@ -180,13 +303,14 @@ type Query struct {
 func (Query) isStatement() {}
 
 func (q Query) String() string {
+	singleAnon := singleAnonVars(nil, nil, q.Body)
 	var buf strings.Builder
 	writeDoc(&buf, q.Doc)
 	for i, a := range q.Body {
 		if i > 0 {
 			buf.WriteString(", ")
 		}
-		buf.WriteString(a.String())
+		a.writeString(&buf, singleAnon)
 	}
 	buf.WriteByte('?')
 	return buf.String()
@@ -241,22 +365,25 @@ type AggregateRule struct {
 func (AggregateRule) isStatement() {}
 
 func (ar AggregateRule) String() string {
+	singleAnon := singleAnonVars(&ar.Head, []datalog.Term{ar.ResultVar, ar.AggTerm}, ar.Body)
 	var buf strings.Builder
 	writeDoc(&buf, ar.Doc)
-	buf.WriteString(ar.Head.String())
+	ar.Head.writeString(&buf, singleAnon)
 	buf.WriteString(" :- ")
-	buf.WriteString(string(ar.ResultVar))
+	buf.WriteString(formatTermWithAnon(ar.ResultVar, singleAnon, "_"))
 	buf.WriteString(" = ")
 	buf.WriteString(ar.Kind.String())
 	if ar.Kind != AggCount {
-		fmt.Fprintf(&buf, "(%s)", ar.AggTerm.String())
+		buf.WriteByte('(')
+		buf.WriteString(formatTerm(ar.AggTerm, singleAnon))
+		buf.WriteByte(')')
 	}
 	buf.WriteString(" : ")
 	for i, a := range ar.Body {
 		if i > 0 {
 			buf.WriteString(", ")
 		}
-		buf.WriteString(a.String())
+		a.writeString(&buf, singleAnon)
 	}
 	buf.WriteByte('.')
 	return buf.String()

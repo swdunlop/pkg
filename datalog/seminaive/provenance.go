@@ -317,8 +317,9 @@ type Provenance struct {
 	// rule field (isAgg true). stratify.go's stratum.aggRuleIdx carries this
 	// same flat numbering through stratification's regrouping, exactly like
 	// ruleIdx does for plain rules.
-	aggRules    []syntax.AggregateRule
-	ruleOrigIdx []int // original index of each rules[i] in syntax.Ruleset.Rules
+	aggRules       []syntax.AggregateRule
+	ruleOrigIdx    []int // original index of each rules[i] in syntax.Ruleset.Rules
+	aggRuleOrigIdx []int // original index of each aggRules[i] in syntax.Ruleset.AggRules
 
 	// dict is the frozen Dict from the evaluation that produced the current
 	// witnesses. It is immutable after publish (see internal/interned's
@@ -418,7 +419,7 @@ func WithProvenance() Option {
 	return func(e *Engine) { e.provenance = true }
 }
 
-func newProvenanceSnapshot(rules []syntax.Rule, ruleOrigIdx []int, aggRules []syntax.AggregateRule, lattices map[latticeKey]syntax.LatticeDecl, dict *interned.Dict, witnesses map[uint64]witness, existing interned.InternedFactSet, edbFallback datalog.Database) *Provenance {
+func newProvenanceSnapshot(rules []syntax.Rule, ruleOrigIdx []int, aggRules []syntax.AggregateRule, aggRuleOrigIdx []int, lattices map[latticeKey]syntax.LatticeDecl, dict *interned.Dict, witnesses map[uint64]witness, existing interned.InternedFactSet, edbFallback datalog.Database) *Provenance {
 	factsByKey := make(map[uint64]interned.InternedFact, len(existing.Index))
 	for pa := range existing.ByPred {
 		for _, f := range existing.Get(pa.Pred, pa.Arity) {
@@ -426,7 +427,7 @@ func newProvenanceSnapshot(rules []syntax.Rule, ruleOrigIdx []int, aggRules []sy
 		}
 	}
 	p := &Provenance{}
-	p.install(rules, ruleOrigIdx, aggRules, lattices, dict, witnesses, existing.Index, factsByKey, edbFallback)
+	p.install(rules, ruleOrigIdx, aggRules, aggRuleOrigIdx, lattices, dict, witnesses, existing.Index, factsByKey, edbFallback)
 	return p
 }
 
@@ -435,51 +436,19 @@ func newProvenanceSnapshot(rules []syntax.Rule, ruleOrigIdx []int, aggRules []sy
 // Nothing about a failed or in-progress Transform is ever visible through p:
 // the caller's *Provenance is only mutated here, at the very end of a
 // successful run.
-func (p *Provenance) install(rules []syntax.Rule, ruleOrigIdx []int, aggRules []syntax.AggregateRule, lattices map[latticeKey]syntax.LatticeDecl, dict *interned.Dict, witnesses map[uint64]witness, present map[uint64]struct{}, factsByKey map[uint64]interned.InternedFact, edbFallback datalog.Database) {
+func (p *Provenance) install(rules []syntax.Rule, ruleOrigIdx []int, aggRules []syntax.AggregateRule, aggRuleOrigIdx []int, lattices map[latticeKey]syntax.LatticeDecl, dict *interned.Dict, witnesses map[uint64]witness, present map[uint64]struct{}, factsByKey map[uint64]interned.InternedFact, edbFallback datalog.Database) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.rules = rules
 	p.ruleOrigIdx = ruleOrigIdx
 	p.aggRules = aggRules
+	p.aggRuleOrigIdx = aggRuleOrigIdx
 	p.lattices = lattices
 	p.dict = dict
 	p.witnesses = witnesses
 	p.present = present
 	p.factsByKey = factsByKey
 	p.edbFallback = edbFallback
-}
-
-// denoiseAnonAtoms returns a shallow copy of body with single-occurrence
-// parser-generated anonymous variables (?0, ?1, ...) replaced by bare "?" so
-// rendered rule text in .why output stays readable. Multi-occurrence pattern
-// intermediates (?N appearing >= 2 times) are preserved verbatim.
-func denoiseAnonAtoms(head *syntax.Atom, aggTerm datalog.Term, body []syntax.Atom) []syntax.Atom {
-	counts := countVarOccurrences(head, aggTerm, body)
-	wildcards := wildcardVarSet(counts, false)
-	if len(wildcards) == 0 {
-		return body
-	}
-	out := make([]syntax.Atom, len(body))
-	for i, a := range body {
-		out[i] = a
-		if len(a.Terms) == 0 {
-			continue
-		}
-		var copied []datalog.Term
-		for j, t := range a.Terms {
-			if v, ok := t.(datalog.Variable); ok && wildcards[string(v)] {
-				if copied == nil {
-					copied = make([]datalog.Term, len(a.Terms))
-					copy(copied, a.Terms)
-				}
-				copied[j] = datalog.Variable("?")
-			}
-		}
-		if copied != nil {
-			out[i].Terms = copied
-		}
-	}
-	return out
 }
 
 // latticeMeta returns the lattice badge (e.g. "min(hops)") and %% doc text for
@@ -514,7 +483,6 @@ func (p *Provenance) ruleText(idx int) string {
 	// Doc carries the doc -- so strip the doc before rendering.
 	r := p.rules[idx]
 	r.Doc = ""
-	r.Body = denoiseAnonAtoms(&r.Head, nil, r.Body)
 	return r.String()
 }
 
@@ -535,7 +503,6 @@ func (p *Provenance) aggRuleText(idx int) string {
 	}
 	r := p.aggRules[idx]
 	r.Doc = ""
-	r.Body = denoiseAnonAtoms(&r.Head, r.AggTerm, r.Body)
 	return r.String()
 }
 
@@ -562,7 +529,11 @@ func (p *Provenance) aggRuleIdentity(idx int) (origIdx int, source string, line 
 	if idx < 0 || idx >= len(p.aggRules) {
 		return -1, "", 0
 	}
-	return idx, p.aggRules[idx].Source, p.aggRules[idx].Line
+	origIdx = idx
+	if idx < len(p.aggRuleOrigIdx) {
+		origIdx = p.aggRuleOrigIdx[idx]
+	}
+	return origIdx, p.aggRules[idx].Source, p.aggRules[idx].Line
 }
 
 // Derivation is one step of a witness-provenance explanation: the resolved
@@ -603,10 +574,16 @@ type Derivation struct {
 	// rather than a plain-rule head. GroupCount and Sampled are only
 	// meaningful when Aggregate is true; Body then holds the sampled
 	// contributor tuples (up to witnessSampleCap of them, see
-	// aggregate.go), each itself a Derivation of the aggregate condition's
-	// ground body facts under that sample's substitution -- explainable
-	// recursively exactly like a plain rule's body facts.
+	// aggregate.go), each marked with AggregateSolution: true and holding the
+	// aggregate condition's ground body facts under that sample's substitution
+	// -- explainable recursively exactly like a plain rule's body facts.
 	Aggregate bool
+
+	// AggregateSolution is true on the synthetic child Derivation nodes inside
+	// an Aggregate Derivation's Body: each such node represents one sampled
+	// contributor solution of the aggregate above it (carrying that solution's
+	// ground Detail and Body facts, with RuleIndex == -1).
+	AggregateSolution bool
 
 	// GroupCount is the aggregate group's true solution count -- e.g. "3"
 	// in "S = 87 aggregated over 3 solutions" -- independent of how many
@@ -869,7 +846,13 @@ func (p *Provenance) explainAggLocked(w witness, fact datalog.Fact, bodyDerive f
 		for j, bw := range s.body {
 			sb[j] = bodyDerive(bw)
 		}
-		samples[i] = Derivation{Fact: fact, RuleIndex: -1, Detail: slices.Clone(s.detail), Body: sb}
+		samples[i] = Derivation{
+			Fact:              fact,
+			RuleIndex:         -1,
+			AggregateSolution: true,
+			Detail:            slices.Clone(s.detail),
+			Body:              sb,
+		}
 	}
 	ruleIdx, ruleSrc, ruleLine := p.aggRuleIdentity(w.rule)
 	return Derivation{
@@ -1079,7 +1062,13 @@ func (p *Provenance) explainTreeAggLocked(w witness, fact datalog.Fact, depth in
 			bfact := p.dict.DeInternFact(bw.fact)
 			sb = append(sb, p.explainTreeLocked(bw.key, bfact, depth+1, cfg, nodes, seen))
 		}
-		d.Body = append(d.Body, Derivation{Fact: fact, RuleIndex: -1, Detail: slices.Clone(s.detail), Body: sb})
+		d.Body = append(d.Body, Derivation{
+			Fact:              fact,
+			RuleIndex:         -1,
+			AggregateSolution: true,
+			Detail:            slices.Clone(s.detail),
+			Body:              sb,
+		})
 	}
 	return d
 }

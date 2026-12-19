@@ -1019,3 +1019,55 @@ func TestParseEdgeCasesAggregateLookaheadUnaryMinusEscapeUTF8(t *testing.T) {
 		}
 	})
 }
+
+func TestStringPrintsSingleAnonAsQuestionMark(t *testing.T) {
+	cases := []struct {
+		src  string
+		want string
+	}{
+		{
+			src:  `q(X) :- p(X, ?, ?).`,
+			want: `q(X) :- p(X, ?, ?).`,
+		},
+		{
+			src:  `q(X) :- p(X, _, _).`,
+			want: `q(X) :- p(X, ?, ?).`,
+		},
+		{
+			src:  `p(X, ?, _)?`,
+			want: `p(X, ?, ?)?`,
+		},
+		{
+			src:  `c(X, N) :- N = count : p(X, ?, ?).`,
+			want: `c(X, N) :- N = count : p(X, ?, ?).`,
+		},
+		{
+			src:  `q(X) :- p(a: X, b: ?, c: _).`,
+			want: `q(X) :- p(a: X, b: ?, c: ?).`,
+		},
+		{
+			// Multi-occurrence pattern intermediate ?0 must keep its number while
+			// single-occurrence ?1 renders as ?.
+			src:  `q(N) :- ev(?, {name: N}).`,
+			want: `q(N) :- ev(?, ?1), @json_get(?1, "name", N).`,
+		},
+	}
+	for _, tc := range cases {
+		stmt, err := syntax.ParseStatement(tc.src)
+		if err != nil {
+			t.Fatalf("ParseStatement(%q): %v", tc.src, err)
+		}
+		got := stmt.String()
+		if got != tc.want {
+			t.Errorf("ParseStatement(%q).String() =\n  %q\nwant:\n  %q", tc.src, got, tc.want)
+		}
+		// Reparsing the printed text must round-trip cleanly to the same string.
+		reparsed, err := syntax.ParseStatement(got)
+		if err != nil {
+			t.Fatalf("reparse(%q): %v", got, err)
+		}
+		if reparsed.String() != got {
+			t.Errorf("round-trip mismatch:\n  first:  %q\n  second: %q", got, reparsed.String())
+		}
+	}
+}

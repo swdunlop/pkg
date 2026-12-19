@@ -1,6 +1,8 @@
 package view
 
 import (
+	"encoding/json"
+
 	html "github.com/swdunlop/html-go"
 	"github.com/swdunlop/html-go/tag"
 )
@@ -44,6 +46,13 @@ func ConversationPane(rail, transcript, composer html.Content) html.Content {
 // ? / ! syntax hint so solo querying is discoverable even when the rail is
 // collapsed).
 func ConversationPaneWithHeader(rail, header, transcript, composer html.Content) html.Content {
+	return ConversationPaneWithPrompt(rail, header, transcript, composer, "")
+}
+
+// ConversationPaneWithPrompt is [ConversationPaneWithHeader] with an optional
+// initial value pre-filled into the $prompt Datastar signal (used by /?q=...
+// deep links without auto-submitting).
+func ConversationPaneWithPrompt(rail, header, transcript, composer html.Content, initialPrompt string) html.Content {
 	main := tag.New("div#conv-main")
 	if header != nil {
 		main = main.Add(header)
@@ -53,8 +62,16 @@ func ConversationPaneWithHeader(rail, header, transcript, composer html.Content)
 		tag.New("button#scroll-latest[type=button][hidden]", html.Text("↓ Latest")),
 		composer,
 	)
+	signals := `{prompt: ''}`
+	if initialPrompt != "" {
+		if raw, err := json.Marshal(struct {
+			Prompt string `json:"prompt"`
+		}{Prompt: initialPrompt}); err == nil {
+			signals = string(raw)
+		}
+	}
 	return tag.New("section#conversations").
-		Set("data-signals", `{prompt: ''}`).
+		Set("data-signals", signals).
 		Add(rail, main)
 }
 
@@ -156,6 +173,12 @@ func Composer(convID string) html.Content {
 // ComposerFor renders the active conversation's input with a mode- and
 // agent-aware placeholder so solo users immediately see `?` / `!` syntax.
 func ComposerFor(convID, mode string, hasAgent bool) html.Content {
+	return ComposerWithPrompt(convID, mode, hasAgent, "")
+}
+
+// ComposerWithPrompt is [ComposerFor] with an optional initial prompt text
+// pre-filled into the textarea (matching the $prompt Datastar signal).
+func ComposerWithPrompt(convID, mode string, hasAgent bool, initialPrompt string) html.Content {
 	own := "($busy === 'agent' || $busy === 'query') && $busyConv === '" + convID + "'"
 	placeholder := "Ask the agent or type ? predicate(X, Y)?…"
 	switch {
@@ -166,17 +189,21 @@ func ComposerFor(convID, mode string, hasAgent bool) html.Content {
 	case mode == "facts":
 		placeholder = "Ask the agent, ? query, or ! expr against selected Data row…"
 	}
+	ta := tag.New("textarea#prompt[rows=2]").
+		Set("placeholder", placeholder).
+		Set("aria-label", "Prompt or Datalog query").
+		Set("data-conv-id", convID).
+		Set("spellcheck", "false").
+		Set("data-bind:prompt").
+		Set("data-on:keydown", "evt.key === 'Enter' && !evt.shiftKey && !evt.isComposing && (evt.preventDefault(), !$busy && @post('/c/"+convID+"/send'))")
+	if initialPrompt != "" {
+		ta = ta.Add(html.Text(initialPrompt))
+	}
 	return tag.New("div#composer",
 		activityLine(convID),
 		turnElsewhereNote(convID),
 		tag.New("div.prompt-box",
-			tag.New("textarea#prompt[rows=2]").
-				Set("placeholder", placeholder).
-				Set("aria-label", "Prompt or Datalog query").
-				Set("data-conv-id", convID).
-				Set("spellcheck", "false").
-				Set("data-bind:prompt").
-				Set("data-on:keydown", "evt.key === 'Enter' && !evt.shiftKey && !evt.isComposing && (evt.preventDefault(), !$busy && @post('/c/"+convID+"/send'))"),
+			ta,
 			tag.New("button#send").
 				Set("data-attr:disabled", "Boolean($busy) && !("+own+")").
 				Set("data-attr:title", own+" ? 'stop the running job' : 'send'").

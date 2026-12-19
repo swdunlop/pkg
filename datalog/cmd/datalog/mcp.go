@@ -1,9 +1,9 @@
 package main
 
 import (
-	"archive/zip"
 	"bufio"
 	"context"
+	"errors"
 	stdflag "flag"
 	"fmt"
 	"io"
@@ -22,6 +22,7 @@ import (
 	"swdunlop.dev/pkg/datalog"
 	"swdunlop.dev/pkg/datalog/jsonfacts"
 	"swdunlop.dev/pkg/datalog/memory"
+	"swdunlop.dev/pkg/datalog/parquetedb"
 	"swdunlop.dev/pkg/datalog/seminaive"
 	"swdunlop.dev/pkg/datalog/syntax"
 )
@@ -38,7 +39,8 @@ import (
 // main's subcommand switch must never share flag state.
 func runMCP(args []string) {
 	flags := stdflag.NewFlagSet("mcp", stdflag.ExitOnError)
-	dataDir := flags.String("d", "", "data directory or .zip file (required unless --proxy is given; the security boundary for all file access)")
+	var dataSources dataSourceList
+	flags.Var(&dataSources, "d", "data directory or .zip file (required unless --proxy is given; repeat as -d name=path for multiple named hosts)")
 	configPath := flags.String("c", "", "path to a JSON or YAML jsonfacts or parquetedb config file to preload")
 	rulesDir := flags.String("rules", "", "path to an editable rules/ directory store (one <head>_<arity>.dl file per rule group); positional rule files layer beneath it as read-only base rules")
 	timeout := flags.Duration("timeout", 60*time.Second, "per-query evaluation timeout; 0 disables the deadline")
@@ -60,12 +62,12 @@ func runMCP(args []string) {
 		return
 	}
 
-	if *dataDir == "" {
-		fmt.Fprintln(os.Stderr, "datalog mcp: -d <data directory or .zip> is required")
+	if err := dataSources.validate(); err != nil {
+		fmt.Fprintf(os.Stderr, "datalog mcp: %v\n", err)
 		os.Exit(1)
 	}
 
-	h, closeFn, err := newMCPHandlers(*dataDir, *configPath, flags.Args(), *rulesDir, *timeout, *maxFacts, false, *provenance)
+	h, closeFn, err := newMultiHostMCPHandlers(dataSources, *configPath, flags.Args(), *rulesDir, *timeout, *maxFacts, false, *provenance)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "datalog mcp: %v\n", err)
 		os.Exit(1)
@@ -144,6 +146,12 @@ type mcpHandlers struct {
 	configPath string
 	dataDir    string
 
+	// Multi-host state (populated when -d name=path is used). In multi-host
+	// mode, sess/fsys/confine/dataDir alias the first host in hostOrder while
+	// hosts + hostOrder track all configured hosts sharing configPath & rules.
+	hosts     map[string]*hostEntry
+	hostOrder []string
+
 	// schemaRev is the in-memory, per-process revision bookkeeping for every
 	// keyed schema item (schema_crud.go's schemaRevisions) — the schema
 	// CRUD surface's counterpart to h.rules' per-group Revision field.
@@ -168,6 +176,12 @@ func (h *mcpHandlers) lockedSnapshot() (querySnapshot, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return h.sess.snapshotForQuery()
+}
+
+func (h *mcpHandlers) lockedSnapshotFor(he *hostEntry) (querySnapshot, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return he.sess.snapshotForQuery()
 }
 
 // cacheDerivedQuery writes a freshly computed base fixpoint (the query
@@ -199,6 +213,10 @@ func (h *mcpHandlers) lockedSnapshot() (querySnapshot, error) {
 // database means refusing its recorder too, so a cache-admission refusal
 // drops both together, never one without the other.
 func (h *mcpHandlers) cacheDerivedQuery(base datalog.Database, prov *seminaive.Provenance, snapGen uint64) {
+	h.cacheDerivedQueryFor(h.sess, base, prov, snapGen)
+}
+
+func (h *mcpHandlers) cacheDerivedQueryFor(sess *session, base datalog.Database, prov *seminaive.Provenance, snapGen uint64) {
 	if base == nil {
 		return
 	}
@@ -207,10 +225,10 @@ func (h *mcpHandlers) cacheDerivedQuery(base datalog.Database, prov *seminaive.P
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.sess.gen == snapGen {
-		h.sess.derivedDB = base
-		h.sess.derivedProv = prov
-		if h.onChange != nil {
+	if sess.gen == snapGen {
+		sess.derivedDB = base
+		sess.derivedProv = prov
+		if h.onChange != nil && sess == h.sess {
 			h.onChange()
 		}
 	}
@@ -254,182 +272,173 @@ func (h *mcpHandlers) cacheDerivedQuery(base datalog.Database, prov *seminaive.P
 // the Rules pane) assume h.sess.rules/aggRules are populated the moment the
 // handlers exist.
 func newMCPHandlers(dataDir, configPath string, ruleFiles []string, rulesDir string, timeout time.Duration, maxFacts int, deferConfigLoad, provenance bool) (*mcpHandlers, func() error, error) {
-	var (
-		fsys    fs.FS
-		confine confineRef
-		closeFn = func() error { return nil }
-	)
+	return newMultiHostMCPHandlers(dataSourceList{{Path: dataDir}}, configPath, ruleFiles, rulesDir, timeout, maxFacts, deferConfigLoad, provenance)
+}
 
-	if strings.HasSuffix(strings.ToLower(dataDir), ".zip") {
-		r, err := zip.OpenReader(dataDir)
-		if err != nil {
-			return nil, nil, fmt.Errorf("opening data zip %s: %w", dataDir, err)
-		}
-		fsys = &r.Reader
-		confine = func(ref string) (string, error) {
-			if ref == "" {
-				return "", fmt.Errorf("empty file reference")
-			}
-			if !fs.ValidPath(ref) {
-				return "", fmt.Errorf("%s: escapes data zip", ref)
-			}
-			return ref, nil
-		}
-		closeFn = r.Close
-	} else {
-		root, err := openDataRoot(dataDir)
-		if err != nil {
-			return nil, nil, err
-		}
-		fsys = root.FS()
-		confine = root.Confine
-		closeFn = root.Close
+func newMultiHostMCPHandlers(sources dataSourceList, configPath string, ruleFiles []string, rulesDir string, timeout time.Duration, maxFacts int, deferConfigLoad, provenance bool) (*mcpHandlers, func() error, error) {
+	if err := sources.validate(); err != nil {
+		return nil, nil, err
 	}
 
-	// WithFactLimit(maxFacts) (sandbox.go) is the default engine option for
-	// every seminaive.Engine this session's methods build — set here, once,
-	// rather than at each of the several Compile call sites (session.go's
-	// setRules/setRulesWithQueries/evaluateSnapshot/runQuery, rules_editor.go's
-	// handleRulesCheck), so a query's two Transform stages (the base ruleset
-	// and the synthetic _q_ rule) and every other evaluation path share one
-	// mid-evaluation cap with no risk of a new call site forgetting it. Both
-	// `datalog mcp` (runMCP) and `datalog serve` (newWorkbench) build their
-	// session through this constructor, so both get the cap; the bare REPL
-	// (repl.go's newREPL) is a separate, uncapped surface not in scope here.
-	// maxFacts <= 0 ("no cap, rely on Stop + OOM" — doc/features/
-	// workbench-scale.md design decision 1) omits WithFactLimit from
-	// engineOpts entirely rather than passing it a non-positive limit, which
-	// would either panic or (worse) silently cap at zero depending on
-	// WithFactLimit's own validation.
-	// provenanceEnabled follows the --provenance / -provenance flag, default
-	// on for every cmd/datalog session (doc/features/provenance.md "Session
-	// policy"). That default was justified for a workload within the old
-	// 1,000-fact cap; at --max-facts scale provenance is ~1 map entry plus a
-	// []uint64 per derived fact on top of the base load, so
-	// doc/features/workbench-scale.md design decision 4 makes it an operator
-	// switch — trade the why? drawer for headroom. Both `datalog mcp`
-	// (runMCP) and `datalog serve` (newWorkbench) build their session
-	// through this constructor, so the flag covers both; the library
-	// default (seminaive.WithProvenance never used unless a caller opts in)
-	// is unchanged for callers outside cmd/datalog.
 	var engineOpts []seminaive.Option
 	if maxFacts > 0 {
 		engineOpts = []seminaive.Option{seminaive.WithFactLimit(maxFacts)}
 	}
-	sess := &session{
-		engineOpts:        engineOpts,
-		provenanceEnabled: provenance,
-	}
-	baseClose := closeFn
-	closeFn = func() error {
-		err1 := sess.close()
-		err2 := baseClose()
-		if err1 != nil {
-			return err1
+
+	entries := make([]*hostEntry, 0, len(sources))
+	cleanupEntries := func() error {
+		var errs []error
+		for _, he := range entries {
+			if he.sess != nil {
+				if err := he.sess.close(); err != nil {
+					errs = append(errs, err)
+				}
+			}
+			if he.closeFn != nil {
+				if err := he.closeFn(); err != nil {
+					errs = append(errs, err)
+				}
+			}
 		}
-		return err2
+		return errors.Join(errs...)
+	}
+
+	for _, spec := range sources {
+		fsys, confine, baseClose, err := openDataSource(spec.Path)
+		if err != nil {
+			_ = cleanupEntries()
+			return nil, nil, err
+		}
+		sess := &session{
+			engineOpts:        engineOpts,
+			provenanceEnabled: provenance,
+		}
+		he := &hostEntry{
+			name:    spec.Name,
+			dataDir: spec.Path,
+			sess:    sess,
+			fsys:    fsys,
+			confine: confine,
+			closeFn: baseClose,
+		}
+		entries = append(entries, he)
 	}
 
 	if configPath != "" && !deferConfigLoad {
-		if err := loadConfigSchema(sess, configPath, dataDir, fsys, confine); err != nil {
-			closeFn()
-			return nil, nil, err
+		for _, he := range entries {
+			if err := loadConfigSchema(he.sess, configPath, he.dataDir, he.fsys, he.confine); err != nil {
+				_ = cleanupEntries()
+				if he.name != "" {
+					return nil, nil, fmt.Errorf("host %s: %w", he.name, err)
+				}
+				return nil, nil, err
+			}
 		}
 	}
 
 	if len(ruleFiles) > 0 {
-		var rulesText strings.Builder
-		for i, rf := range ruleFiles {
-			data, err := os.ReadFile(rf)
-			if err != nil {
-				closeFn()
-				return nil, nil, fmt.Errorf("reading rules %s: %w", rf, err)
+		for hi, he := range entries {
+			var rulesText strings.Builder
+			for i, rf := range ruleFiles {
+				data, err := os.ReadFile(rf)
+				if err != nil {
+					_ = cleanupEntries()
+					return nil, nil, fmt.Errorf("reading rules %s: %w", rf, err)
+				}
+				queries, warnings, err := he.sess.loadFile(rf)
+				if err != nil {
+					_ = cleanupEntries()
+					return nil, nil, fmt.Errorf("loading rules %s: %w", rf, err)
+				}
+				// Emit startup warnings once (for the primary host) rather than repeating per host.
+				if hi == 0 {
+					for _, w := range warnings {
+						fmt.Fprintf(os.Stderr, "datalog: %s: warning: %s\n", rf, w)
+					}
+					if len(queries) > 0 {
+						fmt.Fprintf(os.Stderr, "datalog: %s: %d embedded query statement(s) ignored "+
+							"(startup rule files load rules only; use the query tool to run queries)\n", rf, len(queries))
+					}
+				}
+				if i > 0 {
+					rulesText.WriteString("\n\n")
+				}
+				rulesText.WriteString(strings.TrimRight(string(data), "\n"))
 			}
-			queries, warnings, err := sess.loadFile(rf)
-			if err != nil {
-				closeFn()
-				return nil, nil, fmt.Errorf("loading rules %s: %w", rf, err)
+			he.sess.rulesText = rulesText.String()
+			if rulesDir != "" {
+				he.sess.freezeBaseRules(he.sess.rulesText)
 			}
-			for _, w := range warnings {
-				fmt.Fprintf(os.Stderr, "datalog: %s: warning: %s\n", rf, w)
-			}
-			// Unlike the REPL's loadProgram (repl.go), which runs embedded '?'
-			// queries and prints their results, mcp/serve mode has nowhere to
-			// print to: stdio's stdout is the JSON-RPC channel, and serve has no
-			// console yet at this point in startup. Silently dropping them was
-			// the bug — warn by name instead, so an operator who pasted a REPL
-			// script wholesale learns why those queries never ran rather than
-			// wondering why nothing happened.
-			if len(queries) > 0 {
-				fmt.Fprintf(os.Stderr, "datalog: %s: %d embedded query statement(s) ignored "+
-					"(startup rule files load rules only; use the query tool to run queries)\n", rf, len(queries))
-			}
-			if i > 0 {
-				rulesText.WriteString("\n\n")
-			}
-			rulesText.WriteString(strings.TrimRight(string(data), "\n"))
-		}
-		sess.rulesText = rulesText.String()
-		if rulesDir != "" {
-			sess.freezeBaseRules(sess.rulesText)
 		}
 	}
 
 	var store *ruleStore
 	if rulesDir != "" {
-		// loadRuleStore validates all-or-nothing and names the offending
-		// file on any error (rulestore.go's doc comment) — a startup failure
-		// here is exactly as fatal as a malformed monolithic rules file
-		// always was, just attributed to one file in the directory instead
-		// of the single positional argument.
 		s, err := loadRuleStore(rulesDir)
 		if err != nil {
-			closeFn()
+			_ = cleanupEntries()
 			return nil, nil, fmt.Errorf("loading rules directory %s: %w", rulesDir, err)
 		}
 		store = s
-		// session.loadRuleStore is the one rebuild chokepoint (session.go):
-		// it preserves any read-only base rules loaded from positional files
-		// above and layers the store's extra files and managed groups on top.
-		if err := sess.loadRuleStore(s); err != nil {
-			closeFn()
-			return nil, nil, fmt.Errorf("loading rules directory %s: %w", rulesDir, err)
+		for _, he := range entries {
+			if err := he.sess.loadRuleStore(s); err != nil {
+				_ = cleanupEntries()
+				return nil, nil, fmt.Errorf("loading rules directory %s: %w", rulesDir, err)
+			}
 		}
 	}
 
-	if (len(sess.rules) > 0 || len(sess.aggRules) > 0) && !(configPath != "" && deferConfigLoad) {
-		if db, err := sess.buildDB(); err == nil {
-			rs := syntax.Ruleset{Rules: sess.rules, AggRules: sess.aggRules, Lattices: sess.lattices}
-			for _, u := range seminaive.New(defaultEngineOpts(sess.engineOpts...)...).CheckUndefined(rs, db) {
+	primary := entries[0]
+	if (len(primary.sess.rules) > 0 || len(primary.sess.aggRules) > 0) && !(configPath != "" && deferConfigLoad) {
+		if db, err := primary.sess.buildDB(); err == nil {
+			rs := syntax.Ruleset{Rules: primary.sess.rules, AggRules: primary.sess.aggRules, Lattices: primary.sess.lattices}
+			for _, u := range seminaive.New(defaultEngineOpts(primary.sess.engineOpts...)...).CheckUndefined(rs, db) {
 				fmt.Fprintf(os.Stderr, "datalog: warning: %s\n", u.String())
 			}
 		}
 	}
 
-	// schemaRev is built from whatever sess.authoringCfg ended up holding above
-	// (empty if configPath == "" OR deferConfigLoad is true — exactly like a
-	// freshly loaded config with no items). A configPath == "" session still
-	// gets a non-nil schemaRev even though every write tool refuses it
-	// outright (errSchemaPathRequired) — get_config's read path
-	// (schema_reads.go) has no such restriction and must never nil-panic on a
-	// schema-less session. When deferConfigLoad is true, loadDeferredSchema
-	// rebuilds schemaRev from the real authoringCfg once the load completes —
-	// this empty one is a placeholder for the loading window only.
+	var hosts map[string]*hostEntry
+	var hostOrder []string
+	if len(entries) > 1 || primary.name != "" {
+		hosts = make(map[string]*hostEntry, len(entries))
+		hostOrder = make([]string, len(entries))
+		for i, he := range entries {
+			hosts[he.name] = he
+			hostOrder[i] = he.name
+		}
+	}
+
 	h := &mcpHandlers{
-		sess: sess, fsys: fsys, confine: confine, timeout: timeout, maxFacts: maxFacts, rules: store,
+		sess:       primary.sess,
+		fsys:       primary.fsys,
+		confine:    primary.confine,
+		timeout:    timeout,
+		maxFacts:   maxFacts,
+		rules:      store,
 		configPath: configPath,
-		dataDir:    dataDir,
-		schemaRev:  newSchemaRevisions(sess.authoringCfg),
+		dataDir:    primary.dataDir,
+		hosts:      hosts,
+		hostOrder:  hostOrder,
+		schemaRev:  newSchemaRevisions(primary.sess.authoringCfg),
 	}
 	lockedClose := func() error {
 		h.mu.Lock()
-		err1 := h.sess.close()
-		h.mu.Unlock()
-		err2 := baseClose()
-		if err1 != nil {
-			return err1
+		var errs []error
+		for _, he := range entries {
+			if err := he.sess.close(); err != nil {
+				errs = append(errs, err)
+			}
 		}
-		return err2
+		h.mu.Unlock()
+		for _, he := range entries {
+			if he.closeFn != nil {
+				if err := he.closeFn(); err != nil {
+					errs = append(errs, err)
+				}
+			}
+		}
+		return errors.Join(errs...)
 	}
 	return h, lockedClose, nil
 }
@@ -504,18 +513,39 @@ func (h *mcpHandlers) loadDeferredSchemaContext(ctx context.Context) error {
 		return fmt.Errorf("reading config %s: %w", h.configPath, err)
 	}
 	text := string(data)
+	entries := h.hostEntries()
 	if isParquetConfig(data, h.configPath) {
-		pdb, pcfg, err := loadParquetData(ctx, data, h.configPath, h.dataDir)
-		if err != nil {
-			return fmt.Errorf("loading parquet config %s: %w", h.configPath, err)
+		type loadedParquet struct {
+			he   *hostEntry
+			pdb  *parquetedb.Database
+			pcfg parquetedb.Config
+		}
+		loaded := make([]loadedParquet, 0, len(entries))
+		closeLoaded := func() {
+			for _, l := range loaded {
+				_ = l.pdb.Close()
+			}
+		}
+		for _, he := range entries {
+			pdb, pcfg, err := loadParquetData(ctx, data, h.configPath, he.dataDir)
+			if err != nil {
+				closeLoaded()
+				if he.name != "" {
+					return fmt.Errorf("loading parquet config %s (host %s): %w", h.configPath, he.name, err)
+				}
+				return fmt.Errorf("loading parquet config %s: %w", h.configPath, err)
+			}
+			loaded = append(loaded, loadedParquet{he: he, pdb: pdb, pcfg: pcfg})
 		}
 		h.mu.Lock()
 		defer h.mu.Unlock()
 		if h.sess.schemaText != "" {
-			_ = pdb.Close()
+			closeLoaded()
 			return nil
 		}
-		h.sess.setParquetData(text, pcfg, pdb)
+		for _, l := range loaded {
+			l.he.sess.setParquetData(text, l.pcfg, l.pdb)
+		}
 		h.schemaRev = newSchemaRevisions(h.sess.authoringCfg)
 		if h.onChange != nil {
 			h.onChange()
@@ -526,19 +556,32 @@ func (h *mcpHandlers) loadDeferredSchemaContext(ctx context.Context) error {
 	if filepath.Ext(h.configPath) == ".json" {
 		format = "json"
 	}
-	authoring, runtime, db, err := prepareSchemaContext(ctx, text, format, h.fsys, h.confine)
-	if err != nil {
-		return fmt.Errorf("loading config %s: %w", h.configPath, err)
+	type loadedJSON struct {
+		he        *hostEntry
+		authoring jsonfacts.Config
+		runtime   jsonfacts.Config
+		db        *memory.Database
+	}
+	loaded := make([]loadedJSON, 0, len(entries))
+	for _, he := range entries {
+		authoring, runtime, db, err := prepareSchemaContext(ctx, text, format, he.fsys, he.confine)
+		if err != nil {
+			if he.name != "" {
+				return fmt.Errorf("loading config %s (host %s): %w", h.configPath, he.name, err)
+			}
+			return fmt.Errorf("loading config %s: %w", h.configPath, err)
+		}
+		loaded = append(loaded, loadedJSON{he: he, authoring: authoring, runtime: runtime, db: db})
 	}
 
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.sess.schemaText != "" {
-		// A schema write landed during the lock-free load; committing this
-		// older snapshot would revert it. Discard ours — see doc comment.
 		return nil
 	}
-	h.commitSchemaLocked(text, authoring, runtime, db)
+	for _, l := range loaded {
+		commitSessionSchemaLocked(l.he.sess, text, l.authoring, l.runtime, l.db)
+	}
 	h.schemaRev = newSchemaRevisions(h.sess.authoringCfg)
 	if h.onChange != nil {
 		h.onChange()
@@ -894,19 +937,23 @@ type setSchemaOutput struct {
 // path can never forget a field or the derivedDB/derivedProv invalidation
 // pairing (session.derivedProv's doc comment). Callers must hold h.mu, and
 // authoring/runtime/db must come from the SAME prepareSchema call.
-func (h *mcpHandlers) commitSchemaLocked(schemaText string, authoring, runtime jsonfacts.Config, db *memory.Database) {
-	if h.sess.dataCloser != nil {
-		_ = h.sess.dataCloser.Close()
-		h.sess.dataCloser = nil
+func commitSessionSchemaLocked(sess *session, schemaText string, authoring, runtime jsonfacts.Config, db *memory.Database) {
+	if sess.dataCloser != nil {
+		_ = sess.dataCloser.Close()
+		sess.dataCloser = nil
 	}
-	h.sess.cfg = runtime
-	h.sess.authoringCfg = authoring
-	h.sess.parquetCfg = nil
-	h.sess.schemaText = schemaText
-	h.sess.dataDB = db
-	h.sess.derivedDB = nil
-	h.sess.derivedProv = nil
-	h.sess.gen++
+	sess.cfg = runtime
+	sess.authoringCfg = authoring
+	sess.parquetCfg = nil
+	sess.schemaText = schemaText
+	sess.dataDB = db
+	sess.derivedDB = nil
+	sess.derivedProv = nil
+	sess.gen++
+}
+
+func (h *mcpHandlers) commitSchemaLocked(schemaText string, authoring, runtime jsonfacts.Config, db *memory.Database) {
+	commitSessionSchemaLocked(h.sess, schemaText, authoring, runtime, db)
 }
 
 // applySchemaLocked swaps a prepareSchema result into the session and fires
@@ -975,6 +1022,7 @@ const (
 type queryInput struct {
 	Query string `json:"query" jsonschema:"a single Datalog query statement, e.g. suspicious(Host, Pid, Cmd)?"`
 	Limit int    `json:"limit,omitempty" jsonschema:"max rows to serialize (default 100, hard cap 1000); evaluation always runs to completion regardless"`
+	Host  string `json:"host,omitempty" jsonschema:"optional host name in a multi-host session; omit to run across all hosts (prepending a 'host' column and reporting per-host totals in by_host)"`
 }
 
 type statOutput struct {
@@ -987,12 +1035,13 @@ type statOutput struct {
 }
 
 type queryOutput struct {
-	Vars      []string     `json:"vars"`
-	Rows      [][]any      `json:"rows"`
-	Total     int          `json:"total"`
-	Truncated bool         `json:"truncated"`
-	Stats     []statOutput `json:"stats"`
-	Warnings  []string     `json:"warnings,omitempty"`
+	Vars      []string       `json:"vars"`
+	Rows      [][]any        `json:"rows"`
+	Total     int            `json:"total"`
+	ByHost    map[string]int `json:"by_host,omitempty"`
+	Truncated bool           `json:"truncated"`
+	Stats     []statOutput   `json:"stats"`
+	Warnings  []string       `json:"warnings,omitempty"`
 }
 
 func (h *mcpHandlers) query(ctx context.Context, in queryInput) (queryOutput, error) {
@@ -1019,66 +1068,160 @@ func (h *mcpHandlers) query(ctx context.Context, in queryInput) (queryOutput, er
 		limit = maxQueryLimit
 	}
 
+	targets, err := h.resolveTargetHosts(in.Host)
+	if err != nil {
+		return queryOutput{}, err
+	}
+
 	ctx, cancel := h.evalContext(ctx)
 	defer cancel()
 
-	snap, err := h.lockedSnapshot()
-	if err != nil {
-		return queryOutput{}, err
-	}
-	defer snap.close()
-	// cold records whether this snapshot arrived with no cached fixpoint
-	// (session.derivedDB was nil as of lockedSnapshot), i.e. whether
-	// runQuery's cold path is about to compute one and leave it in
-	// snap.derived (querySnapshot.runQuery's pointer-receiver doc comment).
-	// Only in that case is there anything new worth writing back below —
-	// a snapshot that already had snap.derived populated reused the
-	// session's existing cache, and re-writing the same value back would
-	// just be a redundant checkFactCap + lock round trip.
-	cold := snap.derived == nil
-
-	rows, vars, stats, err := snap.runQuery(ctx, q)
-	if err != nil {
-		return queryOutput{}, err
-	}
-	if cold {
-		h.cacheDerivedQuery(snap.derived, snap.derivedProv, snap.gen)
-	}
-
-	n := len(rows)
-	serialize := min(n, limit)
-	outRows := make([][]any, serialize)
-	for i := range serialize {
-		row := make([]any, len(rows[i]))
-		for j, c := range rows[i] {
-			row[j] = constantToJSON(c)
+	// Single-host path (either unnamed single-host session, or multi-host
+	// session narrowed to one explicit host via in.Host).
+	if !h.isMultiHost() || in.Host != "" {
+		he := targets[0]
+		snap, err := h.lockedSnapshotFor(he)
+		if err != nil {
+			return queryOutput{}, err
 		}
-		outRows[i] = row
-	}
+		defer snap.close()
+		cold := snap.derived == nil
 
-	outStats := make([]statOutput, len(stats))
-	for i, s := range stats {
-		outStats[i] = statOutput{
-			Predicates: s.Predicates,
-			RuleCount:  s.RuleCount,
-			AggCount:   s.AggCount,
-			FactCount:  s.FactCount,
-			Iterations: s.Iterations,
-			DurationMS: s.Duration.Milliseconds(),
+		rows, vars, stats, err := snap.runQuery(ctx, q)
+		if err != nil {
+			return queryOutput{}, err
 		}
+		if cold {
+			h.cacheDerivedQueryFor(he.sess, snap.derived, snap.derivedProv, snap.gen)
+		}
+
+		n := len(rows)
+		serialize := min(n, limit)
+		outRows := make([][]any, serialize)
+		for i := range serialize {
+			row := make([]any, len(rows[i]))
+			for j, c := range rows[i] {
+				row[j] = constantToJSON(c)
+			}
+			outRows[i] = row
+		}
+
+		outStats := make([]statOutput, len(stats))
+		for i, s := range stats {
+			outStats[i] = statOutput{
+				Predicates: s.Predicates,
+				RuleCount:  s.RuleCount,
+				AggCount:   s.AggCount,
+				FactCount:  s.FactCount,
+				Iterations: s.Iterations,
+				DurationMS: s.Duration.Milliseconds(),
+			}
+		}
+
+		var warnings []string
+		fullRS := syntax.Ruleset{Rules: snap.rules, AggRules: snap.aggRules, Lattices: snap.lattices}
+		for _, u := range seminaive.New(defaultEngineOpts(snap.engineOpts...)...).CheckUndefinedFor(syntax.Ruleset{Queries: []syntax.Query{*q}}, fullRS, snap.db) {
+			warnings = append(warnings, u.String())
+		}
+
+		var byHost map[string]int
+		if h.isMultiHost() {
+			byHost = map[string]int{he.name: n}
+		}
+
+		return queryOutput{
+			Vars:      vars,
+			Rows:      outRows,
+			Total:     n,
+			ByHost:    byHost,
+			Truncated: n > serialize,
+			Stats:     outStats,
+			Warnings:  warnings,
+		}, nil
 	}
 
+	// Multi-host path (in.Host == ""): run against every host in hostOrder,
+	// prepend a "host" column to Vars and each serialized row, and report
+	// exact per-host totals in ByHost (including 0-row hosts).
+	type hostResult struct {
+		name  string
+		rows  [][]datalog.Constant
+		vars  []string
+		stats []seminaive.StratumStats
+	}
+	results := make([]hostResult, len(targets))
+	counts := make([]int, len(targets))
+	byHost := make(map[string]int, len(targets))
+	total := 0
 	var warnings []string
-	fullRS := syntax.Ruleset{Rules: snap.rules, AggRules: snap.aggRules, Lattices: snap.lattices}
-	for _, u := range seminaive.New(defaultEngineOpts(snap.engineOpts...)...).CheckUndefinedFor(syntax.Ruleset{Queries: []syntax.Query{*q}}, fullRS, snap.db) {
-		warnings = append(warnings, u.String())
+	var baseVars []string
+
+	for i, he := range targets {
+		snap, err := h.lockedSnapshotFor(he)
+		if err != nil {
+			return queryOutput{}, fmt.Errorf("host %s: %w", he.name, err)
+		}
+		cold := snap.derived == nil
+		rows, vars, stats, qerr := snap.runQuery(ctx, q)
+		if qerr != nil {
+			snap.close()
+			return queryOutput{}, fmt.Errorf("host %s: %w", he.name, qerr)
+		}
+		if cold {
+			h.cacheDerivedQueryFor(he.sess, snap.derived, snap.derivedProv, snap.gen)
+		}
+		if i == 0 {
+			baseVars = vars
+			fullRS := syntax.Ruleset{Rules: snap.rules, AggRules: snap.aggRules, Lattices: snap.lattices}
+			for _, u := range seminaive.New(defaultEngineOpts(snap.engineOpts...)...).CheckUndefinedFor(syntax.Ruleset{Queries: []syntax.Query{*q}}, fullRS, snap.db) {
+				warnings = append(warnings, u.String())
+			}
+		}
+		snap.close()
+		results[i] = hostResult{name: he.name, rows: rows, vars: vars, stats: stats}
+		counts[i] = len(rows)
+		byHost[he.name] = len(rows)
+		total += len(rows)
+	}
+
+	quotas := allocateHostQuotas(counts, limit)
+	outVars := make([]string, 0, len(baseVars)+1)
+	outVars = append(outVars, "host")
+	outVars = append(outVars, baseVars...)
+
+	var outRows [][]any
+	var outStats []statOutput
+	for i, hr := range results {
+		take := quotas[i]
+		for r := range take {
+			row := make([]any, len(hr.rows[r])+1)
+			row[0] = hr.name
+			for j, c := range hr.rows[r] {
+				row[j+1] = constantToJSON(c)
+			}
+			outRows = append(outRows, row)
+		}
+		for _, s := range hr.stats {
+			outStats = append(outStats, statOutput{
+				Predicates: s.Predicates,
+				RuleCount:  s.RuleCount,
+				AggCount:   s.AggCount,
+				FactCount:  s.FactCount,
+				Iterations: s.Iterations,
+				DurationMS: s.Duration.Milliseconds(),
+			})
+		}
+	}
+	if outRows == nil {
+		outRows = [][]any{}
 	}
 
 	return queryOutput{
-		Vars:      vars,
+		Vars:      outVars,
 		Rows:      outRows,
-		Total:     n,
-		Truncated: n > serialize,
+		Total:     total,
+		ByHost:    byHost,
+		Truncated: total > len(outRows),
 		Stats:     outStats,
 		Warnings:  warnings,
 	}, nil
@@ -1300,209 +1443,308 @@ type explainInput struct {
 	FactKey   string `json:"fact_key,omitempty" jsonschema:"optional opaque hex fact key (from explain_fact premises) for addressing facts that contain non-literal terms such as datalog.ID or composite JSON values"`
 	Depth     int    `json:"depth,omitempty" jsonschema:"max derivation-tree depth to render (default 8); does not affect correctness, only how much of a deep tree prints"`
 	Narrative bool   `json:"narrative,omitempty" jsonschema:"when true, render a compact narrative tree showing %% doc comments and ground evidence while omitting mechanical rule syntax for documented rules"`
+	Host      string `json:"host,omitempty" jsonschema:"optional host name in a multi-host session; omit to search hosts in order"`
 }
 
 type explainOutput struct {
 	Tree string `json:"tree"`
+	Host string `json:"host,omitempty"`
 }
 
-// explain resolves fact's full derivation tree and renders it as the same
-// unicode box-drawing text seminaive.Derivation.String() produces for the
-// REPL's .why. It wraps explainDerivation — the one resolution path every
-// explain surface shares (this tool, repl.go's .why, and the Fact
-// Browser's "why?" affordance, which renders the structured Derivation
-// itself instead of this text form).
 func (h *mcpHandlers) explain(ctx context.Context, in explainInput) (explainOutput, error) {
-	d, err := h.explainDerivation(ctx, in)
+	d, hostName, err := h.explainDerivationWithHost(ctx, in)
 	if err != nil {
 		return explainOutput{}, err
 	}
 	if in.Narrative {
-		return explainOutput{Tree: d.Narrative()}, nil
+		return explainOutput{Tree: d.Narrative(), Host: hostName}, nil
 	}
-	return explainOutput{Tree: d.String()}, nil
+	return explainOutput{Tree: d.String(), Host: hostName}, nil
 }
 
-// explainDerivation resolves fact's full derivation tree as the structured
-// seminaive.Derivation. Mirrors query's own
-// lock-free-Transform-then-writeback split
-// (h.lockedSnapshot/h.cacheDerivedQuery): the potentially-slow part
-// (computing a base fixpoint when none is cached yet) runs with no lock
-// held, and only the cheap write-back takes h.mu again.
 func (h *mcpHandlers) explainDerivation(ctx context.Context, in explainInput) (seminaive.Derivation, error) {
+	d, _, err := h.explainDerivationWithHost(ctx, in)
+	return d, err
+}
+
+func (h *mcpHandlers) explainDerivationWithHost(ctx context.Context, in explainInput) (seminaive.Derivation, string, error) {
 	var (
-		fact    datalog.Fact
-		key     uint64
-		useKey  bool
-		err     error
+		fact   datalog.Fact
+		key    uint64
+		useKey bool
+		err    error
 	)
 	if in.FactKey != "" {
 		key, err = strconv.ParseUint(in.FactKey, 16, 64)
 		if err != nil {
-			return seminaive.Derivation{}, fmt.Errorf("explain: invalid fact_key %q: %w", in.FactKey, err)
+			return seminaive.Derivation{}, "", fmt.Errorf("explain: invalid fact_key %q: %w", in.FactKey, err)
 		}
 		useKey = true
 	} else {
 		fact, err = parseFactStatement(in.Fact)
 		if err != nil {
-			return seminaive.Derivation{}, err
+			return seminaive.Derivation{}, "", err
 		}
+	}
+
+	targets, err := h.resolveTargetHosts(in.Host)
+	if err != nil {
+		return seminaive.Derivation{}, "", err
 	}
 
 	ctx, cancel := h.evalContext(ctx)
 	defer cancel()
 
-	h.mu.Lock()
-	provEnabled := h.sess.provenanceEnabled
-	snap, buildErr := h.sess.snapshotForEvaluate()
-	cachedProv := h.sess.derivedProv
-	cachedDB := h.sess.derivedDB
-	h.mu.Unlock()
-	defer snap.close()
-	if !provEnabled {
-		return seminaive.Derivation{}, fmt.Errorf("explain: this session was not started with provenance enabled")
-	}
-	if buildErr != nil {
-		return seminaive.Derivation{}, buildErr
-	}
-
-	prov := cachedProv
-	if cachedDB == nil || cachedProv == nil {
-		// Cold path, mirroring query's: no cached base fixpoint (or session
-		// provenance was only just enabled), so compute one.
-		out, fresh, err := evaluateSnapshot(ctx, snap.ruleset, snap.engineOpts, snap.db, true)
-		if err != nil {
-			return seminaive.Derivation{}, err
-		}
-		prov = fresh
-		if err := h.checkFactCapContext(ctx, out); err == nil {
-			h.mu.Lock()
-			if h.sess.gen == snap.gen {
-				h.sess.derivedDB = out
-				h.sess.derivedProv = fresh
-			}
-			h.mu.Unlock()
-		}
-	}
-
-	depth := in.Depth
 	var opts []seminaive.TreeOption
-	if depth > 0 {
-		opts = append(opts, seminaive.WithMaxDepth(depth))
+	if in.Depth > 0 {
+		opts = append(opts, seminaive.WithMaxDepth(in.Depth))
 	}
-	var (
-		d     seminaive.Derivation
-		found bool
-	)
-	if useKey {
-		d, found = prov.ExplainTreeByKey(key, opts...)
-	} else {
-		var expErr error
-		d, found, expErr = prov.ExplainTreeContext(ctx, fact, opts...)
-		if expErr != nil {
-			return seminaive.Derivation{}, fmt.Errorf("explain: %w", expErr)
+
+	for _, he := range targets {
+		h.mu.Lock()
+		provEnabled := he.sess.provenanceEnabled
+		snap, buildErr := he.sess.snapshotForEvaluate()
+		cachedProv := he.sess.derivedProv
+		cachedDB := he.sess.derivedDB
+		h.mu.Unlock()
+		if !provEnabled {
+			snap.close()
+			return seminaive.Derivation{}, "", fmt.Errorf("explain: this session was not started with provenance enabled")
+		}
+		if buildErr != nil {
+			snap.close()
+			return seminaive.Derivation{}, "", buildErr
+		}
+
+		prov := cachedProv
+		if cachedDB == nil || cachedProv == nil {
+			out, fresh, evalErr := evaluateSnapshot(ctx, snap.ruleset, snap.engineOpts, snap.db, true)
+			if evalErr != nil {
+				snap.close()
+				return seminaive.Derivation{}, "", evalErr
+			}
+			prov = fresh
+			if capErr := h.checkFactCapContext(ctx, out); capErr == nil {
+				h.mu.Lock()
+				if he.sess.gen == snap.gen {
+					he.sess.derivedDB = out
+					he.sess.derivedProv = fresh
+				}
+				h.mu.Unlock()
+			}
+		}
+
+		var (
+			d     seminaive.Derivation
+			found bool
+		)
+		if useKey {
+			d, found = prov.ExplainTreeByKey(key, opts...)
+		} else {
+			var expErr error
+			d, found, expErr = prov.ExplainTreeContext(ctx, fact, opts...)
+			if expErr != nil {
+				snap.close()
+				return seminaive.Derivation{}, "", fmt.Errorf("explain: %w", expErr)
+			}
+		}
+		snap.close()
+		if found {
+			return d, he.name, nil
 		}
 	}
-	if !found {
-		label := in.Fact
-		if label == "" {
-			label = "fact_key=" + in.FactKey
-		}
-		return seminaive.Derivation{}, fmt.Errorf("explain: %s: no such derived fact in the current evaluation "+
-			"(check the predicate name/arity and constant terms with list_predicates/sample_facts, or "+
-			"re-run query — an explain must name a fact the current ruleset actually produced)", label)
+
+	label := in.Fact
+	if label == "" {
+		label = "fact_key=" + in.FactKey
 	}
-	return d, nil
+	return seminaive.Derivation{}, "", fmt.Errorf("explain: %s: no such derived fact in the current evaluation "+
+		"(check the predicate name/arity and constant terms with list_predicates/sample_facts, or "+
+		"re-run query — an explain must name a fact the current ruleset actually produced)", label)
 }
 
 // -- list_predicates ------------------------------------------------------
 
-type listPredicatesInput struct{}
+type listPredicatesInput struct {
+	Host string `json:"host,omitempty" jsonschema:"optional host name in a multi-host session; omit to list across all hosts"`
+}
 
 type predicateInfo struct {
-	Name  string `json:"name"`
-	Arity int    `json:"arity"`
-	Facts int    `json:"facts" jsonschema:"number of currently known facts, or -1 for a lazy source (such as a Parquet unnest/omit_null column) whose exact count is unknown until evaluated"`
-	Use   string `json:"use,omitempty"`
+	Name   string         `json:"name"`
+	Arity  int            `json:"arity"`
+	Facts  int            `json:"facts" jsonschema:"number of currently known facts, or -1 for a lazy source (such as a Parquet unnest/omit_null column) whose exact count is unknown until evaluated"`
+	ByHost map[string]int `json:"by_host,omitempty"`
+	Use    string         `json:"use,omitempty"`
 }
 
 type listPredicatesOutput struct {
+	Hosts      []string        `json:"hosts,omitempty"`
 	Predicates []predicateInfo `json:"predicates"`
 }
 
-func (h *mcpHandlers) listPredicates(_ listPredicatesInput) (listPredicatesOutput, error) {
-	// evaluatedDB, not buildDB: the agent and the human must see the same
-	// counts. The workbench's Fact Browser reads the last Run's evaluated
-	// snapshot, so a rule-derived predicate that showed N facts there must
-	// not report 0 here (the EDB alone never holds derived facts).
-	db, err := h.sess.evaluatedDB()
+func (h *mcpHandlers) listPredicates(in listPredicatesInput) (listPredicatesOutput, error) {
+	targets, err := h.resolveTargetHosts(in.Host)
 	if err != nil {
 		return listPredicatesOutput{}, err
-	}
-	// evaluatedDB always yields a *memory.Database under the hood (buildDB
-	// returns one directly; evaluate's Transform wraps its result via
-	// interned.Memory.Wrap, which also produces one) — asserting here lets
-	// PredicateCounts replace a full scan-and-count with the fact-set's O(1)
-	// per-predicate lengths (doc/features/mcp-server.md review item 7).
-	cdb, ok := db.(datalog.CountedDatabase)
-	if !ok {
-		return listPredicatesOutput{}, fmt.Errorf("list_predicates: internal error: unexpected database type %T", db)
 	}
 
 	type key struct {
 		name  string
 		arity int
 	}
-	counts := map[key]int{}
-	for pa, n := range cdb.PredicateCounts() {
-		counts[key{pa.Name, pa.Arity}] = int(n)
-	}
-	// IDB predicates: rule and aggregate-rule heads not already covered by
-	// loaded (EDB) facts.
-	for _, r := range h.sess.rules {
-		arity := len(r.Head.Terms)
-		k := key{r.Head.Pred, arity}
-		if _, ok := counts[k]; !ok {
-			counts[k] = 0
+
+	// Single host (single-host session or explicit in.Host).
+	if !h.isMultiHost() || in.Host != "" {
+		he := targets[0]
+		db, err := he.sess.evaluatedDB()
+		if err != nil {
+			return listPredicatesOutput{}, err
 		}
-	}
-	for _, ar := range h.sess.aggRules {
-		arity := len(ar.Head.Terms)
-		k := key{ar.Head.Pred, arity}
-		if _, ok := counts[k]; !ok {
-			counts[k] = 0
+		cdb, ok := db.(datalog.CountedDatabase)
+		if !ok {
+			return listPredicatesOutput{}, fmt.Errorf("list_predicates: internal error: unexpected database type %T", db)
 		}
+
+		counts := map[key]int{}
+		for pa, n := range cdb.PredicateCounts() {
+			counts[key{pa.Name, pa.Arity}] = int(n)
+		}
+		for _, r := range he.sess.rules {
+			k := key{r.Head.Pred, len(r.Head.Terms)}
+			if _, ok := counts[k]; !ok {
+				counts[k] = 0
+			}
+		}
+		for _, ar := range he.sess.aggRules {
+			k := key{ar.Head.Pred, len(ar.Head.Terms)}
+			if _, ok := counts[k]; !ok {
+				counts[k] = 0
+			}
+		}
+
+		uses := map[key]string{}
+		fallbackUses := map[string]string{}
+		for _, d := range he.sess.cfg.Declarations {
+			if d.Use != "" {
+				uses[key{d.Name, len(d.Terms)}] = d.Use
+				if fallbackUses[d.Name] == "" {
+					fallbackUses[d.Name] = d.Use
+				}
+			}
+		}
+		for d := range db.Declarations() {
+			if d.Use != "" {
+				k := key{d.Name, len(d.Terms)}
+				if uses[k] == "" {
+					uses[k] = d.Use
+				}
+				if fallbackUses[d.Name] == "" {
+					fallbackUses[d.Name] = d.Use
+				}
+			}
+		}
+
+		out := make([]predicateInfo, 0, len(counts))
+		for k, n := range counts {
+			u := uses[k]
+			if u == "" {
+				u = fallbackUses[k.name]
+			}
+			out = append(out, predicateInfo{Name: k.name, Arity: k.arity, Facts: n, Use: u})
+		}
+		sort.Slice(out, func(i, j int) bool {
+			if out[i].Name != out[j].Name {
+				return out[i].Name < out[j].Name
+			}
+			return out[i].Arity < out[j].Arity
+		})
+		return listPredicatesOutput{Hosts: h.hostOrder, Predicates: out}, nil
 	}
 
+	// Multi-host aggregation across all hosts.
+	perHost := make(map[key]map[string]int)
 	uses := map[key]string{}
 	fallbackUses := map[string]string{}
-	for _, d := range h.sess.cfg.Declarations {
-		if d.Use != "" {
-			uses[key{d.Name, len(d.Terms)}] = d.Use
-			if fallbackUses[d.Name] == "" {
-				fallbackUses[d.Name] = d.Use
+
+	for _, he := range targets {
+		db, err := he.sess.evaluatedDB()
+		if err != nil {
+			return listPredicatesOutput{}, fmt.Errorf("host %s: %w", he.name, err)
+		}
+		cdb, ok := db.(datalog.CountedDatabase)
+		if !ok {
+			return listPredicatesOutput{}, fmt.Errorf("list_predicates: internal error: unexpected database type %T", db)
+		}
+		hostCounts := map[key]int{}
+		for pa, n := range cdb.PredicateCounts() {
+			hostCounts[key{pa.Name, pa.Arity}] = int(n)
+		}
+		for _, r := range he.sess.rules {
+			k := key{r.Head.Pred, len(r.Head.Terms)}
+			if _, ok := hostCounts[k]; !ok {
+				hostCounts[k] = 0
 			}
 		}
-	}
-	for d := range db.Declarations() {
-		if d.Use != "" {
-			k := key{d.Name, len(d.Terms)}
-			if uses[k] == "" {
-				uses[k] = d.Use
+		for _, ar := range he.sess.aggRules {
+			k := key{ar.Head.Pred, len(ar.Head.Terms)}
+			if _, ok := hostCounts[k]; !ok {
+				hostCounts[k] = 0
 			}
-			if fallbackUses[d.Name] == "" {
-				fallbackUses[d.Name] = d.Use
+		}
+		for k, n := range hostCounts {
+			if perHost[k] == nil {
+				perHost[k] = make(map[string]int, len(targets))
+			}
+			perHost[k][he.name] = n
+		}
+		for _, d := range he.sess.cfg.Declarations {
+			if d.Use != "" {
+				k := key{d.Name, len(d.Terms)}
+				if uses[k] == "" {
+					uses[k] = d.Use
+				}
+				if fallbackUses[d.Name] == "" {
+					fallbackUses[d.Name] = d.Use
+				}
+			}
+		}
+		for d := range db.Declarations() {
+			if d.Use != "" {
+				k := key{d.Name, len(d.Terms)}
+				if uses[k] == "" {
+					uses[k] = d.Use
+				}
+				if fallbackUses[d.Name] == "" {
+					fallbackUses[d.Name] = d.Use
+				}
 			}
 		}
 	}
 
-	out := make([]predicateInfo, 0, len(counts))
-	for k, n := range counts {
+	out := make([]predicateInfo, 0, len(perHost))
+	for k, byHost := range perHost {
+		total := 0
+		unknown := false
+		for _, he := range targets {
+			n, ok := byHost[he.name]
+			if !ok {
+				byHost[he.name] = 0
+				n = 0
+			}
+			if n < 0 {
+				unknown = true
+			} else {
+				total += n
+			}
+		}
+		if unknown {
+			total = -1
+		}
 		u := uses[k]
 		if u == "" {
 			u = fallbackUses[k.name]
 		}
-		out = append(out, predicateInfo{Name: k.name, Arity: k.arity, Facts: n, Use: u})
+		out = append(out, predicateInfo{Name: k.name, Arity: k.arity, Facts: total, ByHost: byHost, Use: u})
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Name != out[j].Name {
@@ -1510,13 +1752,14 @@ func (h *mcpHandlers) listPredicates(_ listPredicatesInput) (listPredicatesOutpu
 		}
 		return out[i].Arity < out[j].Arity
 	})
-	return listPredicatesOutput{Predicates: out}, nil
+	return listPredicatesOutput{Hosts: h.hostOrder, Predicates: out}, nil
 }
 
 // -- describe ------------------------------------------------------------
 
 type describeInput struct {
 	Predicate string `json:"predicate" jsonschema:"predicate name to describe"`
+	Host      string `json:"host,omitempty" jsonschema:"optional host name in a multi-host session (defaults to the first host)"`
 }
 
 type describeOutput struct {
@@ -1524,17 +1767,12 @@ type describeOutput struct {
 	Arities []describeArity `json:"arities"`
 }
 
-// describe is the MCP frontend for session.describe (describe.go) — one of
-// three thin frontends over the single session-level implementation (the
-// REPL's .describe, repl.go/commands.go; the Fact Browser's predicate
-// headers, fact_browser.go/view/fact_browser.go), per this repo's "one
-// pipeline, N frontends" doctrine. Takes h.mu because it reads
-// h.sess.rules/aggRules directly (session.describe walks them), mirroring
-// list_predicates/sample_facts rather than query/explain's lock-free split
-// — describe never runs a Transform, so there is nothing expensive to keep
-// outside the lock.
 func (h *mcpHandlers) describe(in describeInput) (describeOutput, error) {
-	result, err := h.sess.describe(in.Predicate)
+	he, err := h.resolveHost(in.Host)
+	if err != nil {
+		return describeOutput{}, err
+	}
+	result, err := he.sess.describe(in.Predicate)
 	if err != nil {
 		return describeOutput{}, err
 	}
@@ -1549,12 +1787,15 @@ type sampleFactsInput struct {
 	Predicate string `json:"predicate" jsonschema:"predicate name to sample"`
 	Arity     int    `json:"arity" jsonschema:"arity of the predicate (predicates may be overloaded by arity)"`
 	Limit     int    `json:"limit,omitempty" jsonschema:"max facts to return (default 20)"`
+	Host      string `json:"host,omitempty" jsonschema:"optional host name in a multi-host session; omit to sample across all hosts (prepending host name to each fact row and reporting per-host totals in by_host)"`
 }
 
 type sampleFactsOutput struct {
-	Facts     [][]any `json:"facts"`
-	Total     int     `json:"total"`
-	Truncated bool    `json:"truncated"`
+	Facts      [][]any        `json:"facts"`
+	Total      int            `json:"total"`
+	ByHost     map[string]int `json:"by_host,omitempty"`
+	HostColumn bool           `json:"host_column,omitempty"`
+	Truncated  bool           `json:"truncated"`
 }
 
 func (h *mcpHandlers) sampleFacts(in sampleFactsInput) (sampleFactsOutput, error) {
@@ -1567,51 +1808,147 @@ func (h *mcpHandlers) sampleFactsContext(ctx context.Context, in sampleFactsInpu
 		limit = defaultSampleFactsLimit
 	}
 
-	ctx, cancel := h.evalContext(ctx)
-	defer cancel()
-
-	// evaluatedDB, not buildDB — same reasoning as listPredicates: derived
-	// facts the Fact Browser shows must be sampleable, not report as 0.
-	// Snapshot db and acquire dataCloser under h.mu, then scan lock-free.
-	h.mu.Lock()
-	db, err := h.sess.evaluatedDB()
-	release := h.sess.dataCloser.acquire()
-	h.mu.Unlock()
-	if release != nil {
-		defer release()
-	}
+	targets, err := h.resolveTargetHosts(in.Host)
 	if err != nil {
 		return sampleFactsOutput{}, err
 	}
-	cdb, ok := db.(datalog.CountedDatabase)
-	if !ok {
-		return sampleFactsOutput{}, fmt.Errorf("sample_facts: internal error: unexpected database type %T", db)
-	}
-	// FactCount is O(1) (a fact-slice length or Parquet footer metadata), so
-	// Total no longer requires scanning past limit just to keep counting; the
-	// Facts range below stops as soon as it has enough rows.
-	total := int(cdb.FactCount(in.Predicate, in.Arity))
 
-	var out [][]any
-	truncated := false
-	for row, err := range db.Facts(ctx, in.Predicate, in.Arity) {
+	ctx, cancel := h.evalContext(ctx)
+	defer cancel()
+
+	// Single-host path (single-host session or explicit in.Host).
+	if !h.isMultiHost() || in.Host != "" {
+		he := targets[0]
+		h.mu.Lock()
+		db, err := he.sess.evaluatedDB()
+		release := he.sess.dataCloser.acquire()
+		h.mu.Unlock()
+		if release != nil {
+			defer release()
+		}
 		if err != nil {
 			return sampleFactsOutput{}, err
 		}
-		if len(out) >= limit {
+		cdb, ok := db.(datalog.CountedDatabase)
+		if !ok {
+			return sampleFactsOutput{}, fmt.Errorf("sample_facts: internal error: unexpected database type %T", db)
+		}
+		total := int(cdb.FactCount(in.Predicate, in.Arity))
+
+		var out [][]any
+		truncated := false
+		for row, err := range db.Facts(ctx, in.Predicate, in.Arity) {
+			if err != nil {
+				return sampleFactsOutput{}, err
+			}
+			if len(out) >= limit {
+				truncated = true
+				break
+			}
+			jsonRow := make([]any, len(row))
+			for i, c := range row {
+				jsonRow[i] = constantToJSON(c)
+			}
+			out = append(out, jsonRow)
+		}
+		if total >= 0 {
+			truncated = total > len(out)
+		}
+		var byHost map[string]int
+		if h.isMultiHost() {
+			byHost = map[string]int{he.name: total}
+		}
+		return sampleFactsOutput{Facts: out, Total: total, ByHost: byHost, Truncated: truncated}, nil
+	}
+
+	// Multi-host path (in.Host == ""): sample fairly across all hosts, tagging
+	// each row as [hostName, term0, ...], with per-host totals in ByHost.
+	byHost := make(map[string]int, len(targets))
+	hostRows := make([][][]any, len(targets))
+	hostTrunc := make([]bool, len(targets))
+	total := 0
+	unknownTotal := false
+
+	for i, he := range targets {
+		h.mu.Lock()
+		db, err := he.sess.evaluatedDB()
+		release := he.sess.dataCloser.acquire()
+		h.mu.Unlock()
+		if err != nil {
+			if release != nil {
+				release()
+			}
+			return sampleFactsOutput{}, fmt.Errorf("host %s: %w", he.name, err)
+		}
+		cdb, ok := db.(datalog.CountedDatabase)
+		if !ok {
+			if release != nil {
+				release()
+			}
+			return sampleFactsOutput{}, fmt.Errorf("sample_facts: internal error: unexpected database type %T", db)
+		}
+		htotal := int(cdb.FactCount(in.Predicate, in.Arity))
+		byHost[he.name] = htotal
+		if htotal < 0 {
+			unknownTotal = true
+		} else {
+			total += htotal
+		}
+
+		// Read up to limit rows from this host so proportional allocation can
+		// fill unused quota from hosts with 0 rows.
+		var rows [][]any
+		for row, rerr := range db.Facts(ctx, in.Predicate, in.Arity) {
+			if rerr != nil {
+				if release != nil {
+					release()
+				}
+				return sampleFactsOutput{}, fmt.Errorf("host %s: %w", he.name, rerr)
+			}
+			if len(rows) >= limit {
+				hostTrunc[i] = true
+				break
+			}
+			jsonRow := make([]any, len(row)+1)
+			jsonRow[0] = he.name
+			for j, c := range row {
+				jsonRow[j+1] = constantToJSON(c)
+			}
+			rows = append(rows, jsonRow)
+		}
+		if release != nil {
+			release()
+		}
+		hostRows[i] = rows
+	}
+
+	availCounts := make([]int, len(targets))
+	for i, rows := range hostRows {
+		availCounts[i] = len(rows)
+	}
+	quotas := allocateHostQuotas(availCounts, limit)
+
+	var out [][]any
+	truncated := false
+	for i, rows := range hostRows {
+		take := quotas[i]
+		out = append(out, rows[:take]...)
+		if take < len(rows) || hostTrunc[i] {
 			truncated = true
-			break
 		}
-		jsonRow := make([]any, len(row))
-		for i, c := range row {
-			jsonRow[i] = constantToJSON(c)
-		}
-		out = append(out, jsonRow)
 	}
-	if total >= 0 {
-		truncated = total > len(out)
+	if unknownTotal {
+		total = -1
+	} else if total > len(out) {
+		truncated = true
 	}
-	return sampleFactsOutput{Facts: out, Total: total, Truncated: truncated}, nil
+	return sampleFactsOutput{
+		Facts:      out,
+		Total:      total,
+		ByHost:     byHost,
+		HostColumn: true,
+		Truncated:  truncated,
+	}, nil
 }
 
 // -- sample_input ------------------------------------------------------
@@ -1625,6 +1962,7 @@ type sampleInputInput struct {
 	File   string `json:"file,omitempty" jsonschema:"file to read, relative to the data directory; omit to list available files"`
 	Limit  int    `json:"limit,omitempty" jsonschema:"max lines to return when file is set (default 10)"`
 	Offset int    `json:"offset,omitempty" jsonschema:"0-based line offset to start reading from, when file is set"`
+	Host   string `json:"host,omitempty" jsonschema:"optional host name in a multi-host session (defaults to the first host)"`
 }
 
 // sampleInputOutput covers both call shapes: when Files is non-nil (no
@@ -1650,9 +1988,13 @@ type sampleInputOutput struct {
 // TestSampleInput_OffsetAndLimit), but only ever keeps "limit" lines'
 // worth of bytes in memory at once, not the whole file.
 func (h *mcpHandlers) sampleInput(in sampleInputInput) (sampleInputOutput, error) {
+	he, err := h.resolveHost(in.Host)
+	if err != nil {
+		return sampleInputOutput{}, err
+	}
 	if in.File == "" {
 		var files []string
-		err := fs.WalkDir(h.fsys, ".", func(p string, d fs.DirEntry, err error) error {
+		err := fs.WalkDir(he.fsys, ".", func(p string, d fs.DirEntry, err error) error {
 			if err != nil {
 				return err
 			}
@@ -1672,7 +2014,7 @@ func (h *mcpHandlers) sampleInput(in sampleInputInput) (sampleInputOutput, error
 		return sampleInputOutput{}, fmt.Errorf("sample_input: offset must be >= 0, got %d", in.Offset)
 	}
 
-	ref, err := h.confine(in.File)
+	ref, err := he.confine(in.File)
 	if err != nil {
 		return sampleInputOutput{}, err
 	}
@@ -1680,7 +2022,7 @@ func (h *mcpHandlers) sampleInput(in sampleInputInput) (sampleInputOutput, error
 	// jsonfacts.OpenSource, not fsys.Open: an agent sampling a .gz source
 	// must see record text, not compressed bytes (same chokepoint the
 	// loader and the Data Browser read through).
-	f, err := jsonfacts.OpenSource(h.fsys, path.Clean(ref))
+	f, err := jsonfacts.OpenSource(he.fsys, path.Clean(ref))
 	if err != nil {
 		return sampleInputOutput{}, err
 	}

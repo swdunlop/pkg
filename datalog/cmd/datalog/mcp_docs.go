@@ -21,7 +21,14 @@ operator's schema file — see below) — that part IS persisted.
 
 Before anything else, call list_predicates. A session often arrives
 already populated with the operator's schema and rules - answer
-questions against it with query and sample_facts. put_source/put_matcher/
+questions against it with query and sample_facts. In a multi-host session
+(started with repeated -d name=dir flags), list_predicates reports the
+loaded host names in "hosts" and per-host fact counts in "by_host"; query
+and sample_facts run across ALL hosts by default (tagging every row with
+its host name and returning per-host totals in "by_host", including hosts
+with 0 matches), or accept "host" to target a single host. The rule store
+remains shared: put_rule_group/delete_rule_group save once and apply to
+every host immediately. put_source/put_matcher/
 put_declaration and put_rule_group/delete_rule_group each edit ONE item at
 a time - there is no whole-document replacement tool. Enter the authoring
 loop below only when the session is empty or the operator has asked you to
@@ -538,7 +545,10 @@ the facts don't exist.
 hard cap 1000 - values above the cap are silently clamped, not rejected).
 The query still evaluates to completion regardless of limit; "total" is
 the true row count and "truncated" reports whether rows were cut off in
-the response. Evaluation runs under this server's configured timeout,
+the response. In a multi-host session, omit "host" to run across all hosts
+(prepending a "host" column to vars/rows and reporting exact per-host row
+counts in "by_host", including 0-row hosts), or set "host" to query one
+host only. Evaluation runs under this server's configured timeout,
 ` + timeout.String() + ` - a runaway recursive rule will time out rather than
 hang the session.
 
@@ -586,7 +596,9 @@ together with their arity, current fact count, and - when the schema
 declared it - a human-readable "use" description. A fact count of -1
 means the predicate is backed by a lazy source (such as a Parquet
 unnest or omit_null column) whose exact count is unknown until it has
-been evaluated. Call this to get an overview before writing rules or
+been evaluated. In a multi-host session, "hosts" lists the configured host
+names and each predicate includes per-host counts in "by_host" (pass "host"
+to narrow to one host). Call this to get an overview before writing rules or
 queries, or after a schema or rule-group write to confirm what changed.`
 
 // mcpDescribeDescription documents describe.
@@ -629,7 +641,10 @@ first.`
 
 // mcpSampleFactsDescription documents sample_facts.
 const mcpSampleFactsDescription = `Return up to "limit" facts (default 20) for one predicate/arity pair, plus
-the true total fact count and whether the response was truncated. Use
+the true total fact count and whether the response was truncated. In a
+multi-host session, omit "host" to sample across all hosts (each row is
+prefixed with its host name, "host_column" is true, and "by_host" reports
+per-host totals), or pass "host" to sample a single host. Use
 this to sanity-check that a source or matcher in your schema produced the
 facts you expected, or to see example values before writing a rule or
 query against a predicate.`

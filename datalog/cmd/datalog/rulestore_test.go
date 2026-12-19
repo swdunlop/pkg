@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"testing"
@@ -552,7 +553,7 @@ risky(H) :- host(H).
 		t.Fatalf("listPredicates length mismatch: positional %v, --rules %v", lpFile.Predicates, lpDir.Predicates)
 	}
 	for i := range lpFile.Predicates {
-		if lpFile.Predicates[i] != lpDir.Predicates[i] {
+		if !reflect.DeepEqual(lpFile.Predicates[i], lpDir.Predicates[i]) {
 			t.Errorf("listPredicates[%d]: positional %+v, --rules %+v", i, lpFile.Predicates[i], lpDir.Predicates[i])
 		}
 	}
@@ -787,7 +788,7 @@ func TestImportMordorExampleAndLoadViaRulesDir(t *testing.T) {
 		t.Fatalf("listPredicates length mismatch: positional %v, --rules %v", lpFile.Predicates, lpDir.Predicates)
 	}
 	for i := range lpFile.Predicates {
-		if lpFile.Predicates[i] != lpDir.Predicates[i] {
+		if !reflect.DeepEqual(lpFile.Predicates[i], lpDir.Predicates[i]) {
 			t.Errorf("listPredicates[%d]: positional %+v, --rules %+v", i, lpFile.Predicates[i], lpDir.Predicates[i])
 		}
 	}

@@ -92,6 +92,7 @@ func (h *mcpHandlers) getConfig(_ getConfigInput) (getConfigOutput, error) {
 type predicateDepsInput struct {
 	Predicate string `json:"predicate" jsonschema:"the predicate name to analyze"`
 	Arity     int    `json:"arity" jsonschema:"the predicate's arity; required because a predicate name may be overloaded across arities (predicates may be overloaded by arity), and dependencies differ per arity"`
+	Host      string `json:"host,omitempty" jsonschema:"optional host name in a multi-host session (defaults to the first host)"`
 }
 
 // ruleGroupAddress names an editable rule-group location: the group's key
@@ -168,9 +169,14 @@ type predicateDepsOutput struct {
 // in memory: h.rules == nil only means addresses come back with an empty
 // File field, never an error (see ruleGroupAddress's doc comment).
 func (h *mcpHandlers) predicateDeps(in predicateDepsInput) (predicateDepsOutput, error) {
+	he, err := h.resolveHost(in.Host)
+	if err != nil {
+		return predicateDepsOutput{}, err
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
+	sess := he.sess
 	name, arity := in.Predicate, in.Arity
 
 	out := predicateDepsOutput{}
@@ -178,7 +184,7 @@ func (h *mcpHandlers) predicateDeps(in predicateDepsInput) (predicateDepsOutput,
 	// Rule groups whose HEAD is (name, arity): what produces this predicate
 	// via rules. addressFor resolves the file from h.rules when present.
 	seenHeadGroups := map[groupKey]bool{}
-	for _, r := range h.sess.rules {
+	for _, r := range sess.rules {
 		if r.Head.Pred == name && len(r.Head.Terms) == arity {
 			k := groupKey{Head: name, Arity: arity}
 			if !seenHeadGroups[k] {
@@ -187,7 +193,7 @@ func (h *mcpHandlers) predicateDeps(in predicateDepsInput) (predicateDepsOutput,
 			}
 		}
 	}
-	for _, ar := range h.sess.aggRules {
+	for _, ar := range sess.aggRules {
 		if ar.Head.Pred == name && len(ar.Head.Terms) == arity {
 			k := groupKey{Head: name, Arity: arity}
 			if !seenHeadGroups[k] {
@@ -202,7 +208,7 @@ func (h *mcpHandlers) predicateDeps(in predicateDepsInput) (predicateDepsOutput,
 	// its configured (Predicate, Term) — never a producer of the predicate
 	// it reads. See doc/features/predicate-deps-matcher-direction.md for
 	// the why-walk this orientation serves.
-	for _, m := range h.sess.authoringCfg.Matchers {
+	for _, m := range sess.authoringCfg.Matchers {
 		produced := m.ProducedPredicates()
 		ref := matcherRef{
 			Predicate: m.Predicate, Term: m.Term, CaseInsensitive: m.CaseInsensitive, Windash: m.Windash,
@@ -216,7 +222,7 @@ func (h *mcpHandlers) predicateDeps(in predicateDepsInput) (predicateDepsOutput,
 			out.DependedOnByMatchers = append(out.DependedOnByMatchers, ref)
 		}
 	}
-	if d, ok := findDeclaration(h.sess.authoringCfg.Declarations, declarationKey{Name: name, Arity: arity}); ok {
+	if d, ok := findDeclaration(sess.authoringCfg.Declarations, declarationKey{Name: name, Arity: arity}); ok {
 		key := declarationKeyOf(*d)
 		out.Declaration = &declarationRef{Name: d.Name, Arity: arity, Revision: h.schemaRev.declarations[key]}
 	}
@@ -224,9 +230,9 @@ func (h *mcpHandlers) predicateDeps(in predicateDepsInput) (predicateDepsOutput,
 	// What depends on this predicate: every rule/aggregate-rule group whose
 	// BODY references (name, arity) in any position (including named-column atoms).
 	seenBodyGroups := map[groupKey]bool{}
-	for _, r := range h.sess.rules {
+	for _, r := range sess.rules {
 		for _, atom := range r.Body {
-			if atom.Pred == name && h.sess.atomArity(atom) == arity {
+			if atom.Pred == name && sess.atomArity(atom) == arity {
 				k := groupKey{Head: r.Head.Pred, Arity: len(r.Head.Terms)}
 				if !seenBodyGroups[k] {
 					seenBodyGroups[k] = true
@@ -236,9 +242,9 @@ func (h *mcpHandlers) predicateDeps(in predicateDepsInput) (predicateDepsOutput,
 			}
 		}
 	}
-	for _, ar := range h.sess.aggRules {
+	for _, ar := range sess.aggRules {
 		for _, atom := range ar.Body {
-			if atom.Pred == name && h.sess.atomArity(atom) == arity {
+			if atom.Pred == name && sess.atomArity(atom) == arity {
 				k := groupKey{Head: ar.Head.Pred, Arity: len(ar.Head.Terms)}
 				if !seenBodyGroups[k] {
 					seenBodyGroups[k] = true
@@ -257,7 +263,7 @@ func (h *mcpHandlers) predicateDeps(in predicateDepsInput) (predicateDepsOutput,
 		// dependency-free predicate an operator wants confirmed as such,
 		// and list_predicates/describe already exist for that legitimate
 		// case with a friendlier answer shape than four empty lists.
-		if !predicateKnown(h.sess, name, arity) {
+		if !predicateKnown(sess, name, arity) {
 			return predicateDepsOutput{}, fmt.Errorf("predicate_deps: %s/%d: no such predicate in the current session "+
 				"(check the name/arity with list_predicates or describe)", name, arity)
 		}
@@ -370,6 +376,7 @@ func sortRuleGroupAddresses(addrs []ruleGroupAddress) {
 type explainFactInput struct {
 	Fact    string `json:"fact,omitempty" jsonschema:"one ground fact to explain, e.g. concern(\"ws01\", 87) — same syntax as the explain tool's fact argument"`
 	FactKey string `json:"fact_key,omitempty" jsonschema:"optional opaque hex fact key from a prior explain_fact premise, for addressing facts containing datalog.ID or composite JSON terms"`
+	Host    string `json:"host,omitempty" jsonschema:"optional host name in a multi-host session; omit to search hosts in order"`
 }
 
 // explainFactPremise is one premise fact one level down from the explained
@@ -384,6 +391,7 @@ type explainFactPremise struct {
 
 type explainFactOutput struct {
 	Exists bool   `json:"exists"`         // false when fact was never produced by the current evaluation at all
+	Host   string `json:"host,omitempty"` // host where the fact was found, in multi-host sessions
 	Kind   string `json:"kind,omitempty"` // "derived" or "base"; omitted when Exists is false
 
 	// -- Kind == "derived" --
@@ -443,69 +451,83 @@ func (h *mcpHandlers) explainFact(ctx context.Context, in explainFactInput) (exp
 		}
 	}
 
+	targets, err := h.resolveTargetHosts(in.Host)
+	if err != nil {
+		return explainFactOutput{}, err
+	}
+
 	ctx, cancel := h.evalContext(ctx)
 	defer cancel()
 
-	h.mu.Lock()
-	provEnabled := h.sess.provenanceEnabled
-	snap, buildErr := h.sess.snapshotForEvaluate()
-	cachedProv := h.sess.derivedProv
-	cachedDB := h.sess.derivedDB
-	h.mu.Unlock()
-	defer snap.close()
-	if !provEnabled {
-		return explainFactOutput{}, fmt.Errorf("explain_fact: this session was not started with provenance enabled")
-	}
-	if buildErr != nil {
-		return explainFactOutput{}, buildErr
-	}
-
-	prov := cachedProv
-	if cachedDB == nil || cachedProv == nil {
-		// Cold path, mirroring explain's (mcp.go): no cached base fixpoint yet,
-		// so compute one and cache it back under the same gen guard.
-		out, fresh, err := evaluateSnapshot(ctx, snap.ruleset, snap.engineOpts, snap.db, true)
-		if err != nil {
-			return explainFactOutput{}, err
+	for _, he := range targets {
+		h.mu.Lock()
+		provEnabled := he.sess.provenanceEnabled
+		snap, buildErr := he.sess.snapshotForEvaluate()
+		cachedProv := he.sess.derivedProv
+		cachedDB := he.sess.derivedDB
+		h.mu.Unlock()
+		if !provEnabled {
+			snap.close()
+			return explainFactOutput{}, fmt.Errorf("explain_fact: this session was not started with provenance enabled")
 		}
-		prov = fresh
-		if err := h.checkFactCapContext(ctx, out); err == nil {
-			h.mu.Lock()
-			if h.sess.gen == snap.gen {
-				h.sess.derivedDB = out
-				h.sess.derivedProv = fresh
+		if buildErr != nil {
+			snap.close()
+			return explainFactOutput{}, buildErr
+		}
+
+		prov := cachedProv
+		if cachedDB == nil || cachedProv == nil {
+			out, fresh, evalErr := evaluateSnapshot(ctx, snap.ruleset, snap.engineOpts, snap.db, true)
+			if evalErr != nil {
+				snap.close()
+				return explainFactOutput{}, evalErr
 			}
-			h.mu.Unlock()
+			prov = fresh
+			if capErr := h.checkFactCapContext(ctx, out); capErr == nil {
+				h.mu.Lock()
+				if he.sess.gen == snap.gen {
+					he.sess.derivedDB = out
+					he.sess.derivedProv = fresh
+				}
+				h.mu.Unlock()
+			}
 		}
+
+		var (
+			d     seminaive.Derivation
+			found bool
+		)
+		if useKey {
+			d, found = prov.ExplainByKey(key)
+			if found {
+				fact = d.Fact
+			}
+		} else {
+			var expErr error
+			d, found, expErr = prov.ExplainContext(ctx, fact)
+			if expErr != nil {
+				snap.close()
+				return explainFactOutput{}, fmt.Errorf("explain_fact: %w", expErr)
+			}
+		}
+		snap.close()
+		if !found {
+			continue
+		}
+
+		h.mu.Lock()
+		var out explainFactOutput
+		if d.Base {
+			out = h.explainBaseFactLocked(fact)
+		} else {
+			out = h.explainDerivedFactLocked(prov, d)
+		}
+		h.mu.Unlock()
+		out.Host = he.name
+		return out, nil
 	}
 
-	var (
-		d     seminaive.Derivation
-		found bool
-	)
-	if useKey {
-		d, found = prov.ExplainByKey(key)
-		if found {
-			fact = d.Fact
-		}
-	} else {
-		var expErr error
-		d, found, expErr = prov.ExplainContext(ctx, fact)
-		if expErr != nil {
-			return explainFactOutput{}, fmt.Errorf("explain_fact: %w", expErr)
-		}
-	}
-	if !found {
-		return explainFactOutput{Exists: false}, nil
-	}
-
-	h.mu.Lock()
-	defer h.mu.Unlock()
-
-	if d.Base {
-		return h.explainBaseFactLocked(fact), nil
-	}
-	return h.explainDerivedFactLocked(prov, d), nil
+	return explainFactOutput{Exists: false}, nil
 }
 
 // explainDerivedFactLocked builds explain_fact's "derived" branch from a

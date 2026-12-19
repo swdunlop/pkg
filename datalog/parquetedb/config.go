@@ -85,6 +85,15 @@ type Options struct {
 	// so partition-pruned queries touch zero footers of unmatched files.
 	EagerFooters bool
 
+	// LazyTables defers opening Parquet files during OpenLocal/OpenSources/OpenZip
+	// for any table whose predicates all declare explicit non-empty Columns. Those
+	// tables issue zero reads until first queried; their [Database.Declarations]
+	// expose named columns with [datalog.TermAny] types so named-column rules
+	// resolve without I/O. Tables containing a predicate with empty Columns (whose
+	// columns must be discovered from the Parquet footer) are still opened
+	// concurrently during open. Ignored when EagerFooters is true.
+	LazyTables bool
+
 	// Manifest optionally provides pre-computed per-file row counts and column
 	// min/max statistics so large multi-file fleets can prune non-matching
 	// partition files before issuing a single cold footer GET.

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/mark3labs/kit/pkg/kit"
@@ -22,16 +23,48 @@ import (
 // that runs one agent turn under the global one-turn gate
 // (conversation.go's conversationTurnGate).
 
+// initialPromptFromQuery converts a URL ?q=<Datalog> deep-link query into the
+// composer's initial prompt text without auto-submitting. Queries that do not
+// already start with the composer's '?' or '!' command prefix are prefixed
+// with "? " so pressing Enter runs them directly as a local Datalog query.
+func initialPromptFromQuery(raw string) string {
+	q := strings.TrimSpace(raw)
+	if q == "" {
+		return ""
+	}
+	if strings.HasPrefix(q, "?") || strings.HasPrefix(q, "!") {
+		return q
+	}
+	return "? " + q
+}
+
+func appendQueryParam(path, q string) string {
+	if strings.TrimSpace(q) == "" {
+		return path
+	}
+	return path + "?q=" + url.QueryEscape(strings.TrimSpace(q))
+}
+
 // handleRoot (GET /) lands on the newest conversation, or the empty state
-// when none exist yet.
+// when none exist yet. When ?q=<Datalog> is present and no conversation exists
+// yet, a fresh query-mode conversation is created so the pre-filled composer is
+// immediately ready without auto-running the query.
 func (wb *workbench) handleRoot(w http.ResponseWriter, r *http.Request) {
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
 	if wb.conversations != nil {
 		if infos, err := wb.conversations.List(); err == nil && len(infos) > 0 {
-			http.Redirect(w, r, "/c/"+infos[0].ID, http.StatusFound)
+			http.Redirect(w, r, appendQueryParam("/c/"+infos[0].ID, q), http.StatusFound)
 			return
 		}
+		if q != "" {
+			if info, err := wb.conversations.Create(conversationModeQuery); err == nil {
+				wb.publishRail()
+				http.Redirect(w, r, appendQueryParam("/c/"+info.ID, q), http.StatusFound)
+				return
+			}
+		}
 	}
-	wb.renderConversationPage(w, nil)
+	wb.renderConversationPage(w, nil, "")
 }
 
 // handleConversationPage (GET /c/{id}) renders the full page with that
@@ -48,18 +81,20 @@ func (wb *workbench) handleConversationPage(w http.ResponseWriter, r *http.Reque
 		http.Error(w, "conversations unavailable (see server log)", http.StatusServiceUnavailable)
 		return
 	}
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
 	info, err := wb.conversations.Get(id)
 	if err != nil {
-		http.Redirect(w, r, "/", http.StatusFound)
+		http.Redirect(w, r, appendQueryParam("/", q), http.StatusFound)
 		return
 	}
 	wb.seedTranscript(info)
-	wb.renderConversationPage(w, info)
+	wb.renderConversationPage(w, info, initialPromptFromQuery(q))
 }
 
 // renderConversationPage renders the two-half page. active is nil for the
-// empty state (no conversation selected).
-func (wb *workbench) renderConversationPage(w http.ResponseWriter, active *conversationInfo) {
+// empty state (no conversation selected). initialPrompt, when non-empty,
+// pre-fills the composer without submitting it.
+func (wb *workbench) renderConversationPage(w http.ResponseWriter, active *conversationInfo, initialPrompt string) {
 	wb.h.mu.Lock()
 	schemaPanel, rulesPanel := wb.renderBrowserPanels()
 	// The same initial-state fragments handleEvents emits on connect, but
@@ -82,7 +117,7 @@ func (wb *workbench) renderConversationPage(w http.ResponseWriter, active *conve
 		}
 		convHeader = view.ConversationHeader(active.ID, title, string(active.Mode))
 		transcript = view.Transcript(active.ID, wb.console.Render(active.ID)...)
-		composer = view.ComposerFor(active.ID, string(active.Mode), hasAgent)
+		composer = view.ComposerWithPrompt(active.ID, string(active.Mode), hasAgent, initialPrompt)
 	} else {
 		transcript = view.EmptyState()
 		composer = html.Group{}
@@ -91,7 +126,7 @@ func (wb *workbench) renderConversationPage(w http.ResponseWriter, active *conve
 	page := view.Page{
 		Title:  pageTitle,
 		Header: view.WorkbenchHeader(headerInfo, wb.renderStatusBar()),
-		Left:   view.ConversationPaneWithHeader(wb.renderRail(active), convHeader, transcript, composer),
+		Left:   view.ConversationPaneWithPrompt(wb.renderRail(active), convHeader, transcript, composer, initialPrompt),
 		Right:  view.Browser(schemaPanel, rulesPanel, baseFacts, derivedFacts),
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")

@@ -326,7 +326,7 @@ func (h *mcpHandlers) putRuleGroup(in putRuleGroupInput) (putRuleGroupOutput, er
 		})
 	}
 
-	if err := h.sess.loadRuleStore(h.rules); err != nil {
+	if err := h.reloadRuleStoreAllLocked(h.rules); err != nil {
 		// The store's in-memory Groups/Order were already updated above and
 		// the file is already on disk — loadRuleStore failing here would mean
 		// the trial-Compile (against the SAME prospective ruleset structure)
@@ -442,7 +442,7 @@ func (h *mcpHandlers) deleteRuleGroup(in deleteRuleGroupInput) (deleteRuleGroupO
 		}
 	}
 
-	if err := h.sess.loadRuleStore(h.rules); err != nil {
+	if err := h.reloadRuleStoreAllLocked(h.rules); err != nil {
 		return deleteRuleGroupOutput{}, fmt.Errorf("delete_rule_group: removed %s but failed to reload the session: %w",
 			current.File, err)
 	}

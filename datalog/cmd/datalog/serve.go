@@ -38,7 +38,8 @@ import (
 // -c/-d parsing depending on dispatch order.
 func runServe(args []string) {
 	flags := stdflag.NewFlagSet("serve", stdflag.ExitOnError)
-	dataDir := flags.String("d", "", "data directory or .zip file (required; the security boundary for all file access)")
+	var dataSources dataSourceList
+	flags.Var(&dataSources, "d", "data directory or .zip file (required; repeat as -d name=path for multiple named hosts)")
 	configPath := flags.String("c", "", "path to a JSON or YAML jsonfacts or parquetedb config file to preload")
 	rulesDir := flags.String("rules", "", "path to an editable rules/ directory store (one <head>_<arity>.dl file per rule group); positional rule files layer beneath it as read-only base rules")
 	listen := flags.String("listen", "127.0.0.1:8080", "address to listen on")
@@ -56,8 +57,8 @@ func runServe(args []string) {
 		os.Exit(0)
 	}
 
-	if *dataDir == "" {
-		fmt.Fprintln(os.Stderr, "datalog serve: -d <data directory or .zip> is required")
+	if err := dataSources.validate(); err != nil {
+		fmt.Fprintf(os.Stderr, "datalog serve: %v\n", err)
 		os.Exit(1)
 	}
 
@@ -68,14 +69,7 @@ func runServe(args []string) {
 	// editable --rules directory store.
 	ruleFiles := flags.Args()
 
-	// newWorkbenchAsync, not newWorkbench: serve's whole reason for this
-	// split (doc/features/workbench-scale.md design decision 3) is bringing
-	// the listener up WITHOUT waiting for loadDone — a real dataset's load
-	// takes minutes, and an operator staring at a dead terminal can't tell
-	// load from hang. loadDone is only consumed below, to sequence the
-	// watcher's start (see the comment there) — runServe itself never blocks
-	// on it before opening the listener.
-	wb, closeFn, loadDone, err := newWorkbenchAsync(*dataDir, *configPath, ruleFiles, *rulesDir, *mcpToken,
+	wb, closeFn, loadDone, err := newMultiHostWorkbenchAsync(dataSources, *configPath, ruleFiles, *rulesDir, *mcpToken,
 		agentConfig{
 			Model:          *model,
 			ProviderURL:    *providerURL,
@@ -216,12 +210,19 @@ const loadJobKey = "load"
 // (for the initial rule evaluation, if any rules were given) but finishes
 // near-instantly, and wb.isLoading() is false from construction.
 func newWorkbenchAsync(dataDir, configPath string, ruleFiles []string, rulesDir string, tokenFlag string, agentCfg agentConfig, maxFacts int, evalTimeout time.Duration, provenance bool) (*workbench, func() error, <-chan struct{}, error) {
+	return newMultiHostWorkbenchAsync(dataSourceList{{Path: dataDir}}, configPath, ruleFiles, rulesDir, tokenFlag, agentCfg, maxFacts, evalTimeout, provenance)
+}
+
+func newMultiHostWorkbenchAsync(sources dataSourceList, configPath string, ruleFiles []string, rulesDir string, tokenFlag string, agentCfg agentConfig, maxFacts int, evalTimeout time.Duration, provenance bool) (*workbench, func() error, <-chan struct{}, error) {
+	if err := sources.validate(); err != nil {
+		return nil, nil, nil, err
+	}
 	// deferConfigLoad is unconditional (even for configPath == ""): the one
 	// load-job code path below (runLoadJob) is shared regardless of whether
 	// there is an actual config load to perform, so there is no second
 	// "startup eval only, no deferred load" variant to keep in sync with the
 	// first (see runLoadJob's doc comment).
-	h, closeFn, err := newMCPHandlers(dataDir, configPath, ruleFiles, rulesDir, evalTimeout, maxFacts, true, provenance)
+	h, closeFn, err := newMultiHostMCPHandlers(sources, configPath, ruleFiles, rulesDir, evalTimeout, maxFacts, true, provenance)
 	if err != nil {
 		return nil, nil, nil, err
 	}
