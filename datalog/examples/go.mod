@@ -4,8 +4,8 @@ go 1.26.0
 
 require (
 	gopkg.in/yaml.v3 v3.0.1
-	swdunlop.dev/pkg/datalog v0.2.1
-	swdunlop.dev/pkg/datalog/parquetedb v0.2.1
+	swdunlop.dev/pkg/datalog v0.3.0
+	swdunlop.dev/pkg/datalog/parquetedb v0.3.0
 )
 
 require (
