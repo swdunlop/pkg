@@ -327,3 +327,47 @@ func TestDeclarationSetMethods(t *testing.T) {
 		t.Fatalf("ds.All() order = %v, want [a b]", names)
 	}
 }
+
+func TestTermTypeCheckConstantAllowsNull(t *testing.T) {
+	validTypes := []TermType{
+		TermAny, TermString, TermInteger, TermUint,
+		TermFloat, TermID, TermJSON, TermBool, TermNull,
+	}
+	for _, typ := range validTypes {
+		if !typ.CheckConstant(Null{}) {
+			t.Errorf("%q.CheckConstant(Null{}) = false, want true", typ)
+		}
+		if !typ.CheckTerm(Null{}) {
+			t.Errorf("%q.CheckTerm(Null{}) = false, want true", typ)
+		}
+	}
+	if TermType("bogus").CheckConstant(Null{}) {
+		t.Errorf("unknown TermType accepted Null{}")
+	}
+	if TermString.CheckConstant(Integer(1)) {
+		t.Errorf("TermString accepted Integer(1)")
+	}
+	if TermNull.CheckConstant(String("x")) {
+		t.Errorf("TermNull accepted String(\"x\")")
+	}
+
+	ds := NewDeclarationSet(func(yield func(Declaration) bool) {
+		yield(Declaration{
+			Name: "autorun_program",
+			Terms: []TermDeclaration{
+				{Name: "entity_key", Type: TermString},
+				{Name: "norm_path", Type: TermString},
+				{Name: "pid", Type: TermInteger},
+			},
+		})
+	})
+	if err := ds.CheckAtom("autorun_program", []Term{Variable("Key"), Null{}, Null{}}); err != nil {
+		t.Errorf("CheckAtom with Null{} on typed columns failed: %v", err)
+	}
+	if err := ds.CheckFact(Fact{Name: "autorun_program", Terms: []Constant{String("k1"), Null{}, Null{}}}); err != nil {
+		t.Errorf("CheckFact with Null{} on typed columns failed: %v", err)
+	}
+	if err := ds.CheckAtom("autorun_program", []Term{Variable("Key"), String("ok"), String("bad_pid")}); err == nil {
+		t.Errorf("CheckAtom with string in TermInteger column unexpectedly succeeded")
+	}
+}

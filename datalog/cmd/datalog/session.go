@@ -641,7 +641,7 @@ func (s *session) setRules(source string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	if _, err := seminaive.New(defaultEngineOpts(s.engineOpts...)...).Compile(trial); err != nil {
+	if _, err := seminaive.New(engineOptsWithDB(s.engineOpts, s.dataDB)...).Compile(trial); err != nil {
 		return nil, err
 	}
 
@@ -686,7 +686,7 @@ func (s *session) setRulesWithQueries(source string) ([]syntax.Query, []string, 
 	if err != nil {
 		return nil, nil, err
 	}
-	if _, err := seminaive.New(defaultEngineOpts(s.engineOpts...)...).Compile(trial); err != nil {
+	if _, err := seminaive.New(engineOptsWithDB(s.engineOpts, s.dataDB)...).Compile(trial); err != nil {
 		return nil, nil, err
 	}
 
@@ -975,12 +975,20 @@ func (s *session) snapshotForEvaluate() (evalSnapshot, error) {
 // cached Transform, see newEvalProvenance's doc comment). A caller passing
 // prov == nil gets exactly the pre-provenance behavior: no extra option, no
 // witness recording.
+func engineOptsWithDB(base []seminaive.Option, db datalog.Database) []seminaive.Option {
+	opts := defaultEngineOpts(base...)
+	if db != nil {
+		opts = append(opts, seminaive.WithDeclarations(db.Declarations()))
+	}
+	return opts
+}
+
 func evaluateSnapshot(ctx context.Context, ruleset syntax.Ruleset, engineOpts []seminaive.Option, db datalog.Database, withProv bool) (datalog.Database, *seminaive.Provenance, error) {
 	resolved, err := resolveNamedArgsForDB(ruleset, db)
 	if err != nil {
 		return nil, nil, err
 	}
-	opts := defaultEngineOpts(engineOpts...)
+	opts := engineOptsWithDB(engineOpts, db)
 	if withProv {
 		opts = append(opts, seminaive.WithProvenance())
 	}
@@ -1187,7 +1195,7 @@ func (qs *querySnapshot) runQuery(ctx context.Context, q *syntax.Query) (rows []
 			if rerr != nil {
 				return nil, vars, nil, rerr
 			}
-			baseOpts := append(defaultEngineOpts(qs.engineOpts...),
+			baseOpts := append(engineOptsWithDB(qs.engineOpts, qs.db),
 				seminaive.WithProfile(func(ss []seminaive.StratumStats) { baseStats = ss }))
 			if qs.provEnabled {
 				baseOpts = append(baseOpts, seminaive.WithProvenance())
@@ -1219,7 +1227,7 @@ func (qs *querySnapshot) runQuery(ctx context.Context, q *syntax.Query) (rows []
 		qs.derivedProv = prov
 	}
 
-	opts := append(defaultEngineOpts(qs.engineOpts...),
+	opts := append(engineOptsWithDB(qs.engineOpts, base),
 		seminaive.WithProfile(func(ss []seminaive.StratumStats) { stats = ss }))
 	t, err := seminaive.New(opts...).Compile(syntax.Ruleset{Rules: []syntax.Rule{synth}})
 	if err != nil {

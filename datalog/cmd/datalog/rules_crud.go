@@ -276,7 +276,7 @@ func (h *mcpHandlers) putRuleGroup(in putRuleGroupInput) (putRuleGroupOutput, er
 	if err != nil {
 		return putRuleGroupOutput{}, fmt.Errorf("put_rule_group: %s/%d: %w", in.Head, in.Arity, err)
 	}
-	if _, err := seminaive.New(defaultEngineOpts(h.sess.engineOpts...)...).Compile(resolvedProspective); err != nil {
+	if _, err := seminaive.New(engineOptsWithDB(h.sess.engineOpts, h.sess.dataDB)...).Compile(resolvedProspective); err != nil {
 		return putRuleGroupOutput{}, fmt.Errorf("put_rule_group: %s/%d compiles alone but breaks the full ruleset: %w",
 			in.Head, in.Arity, err)
 	}

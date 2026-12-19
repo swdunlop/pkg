@@ -148,8 +148,18 @@ const (
 )
 
 // CheckConstant reports whether a constant matches the declared type.
-// Returns true when typ is empty (any).
+// Returns true when typ is empty (any), or when c is [Null] for any valid
+// declared type (nullable columns in Parquet/JSON may hold null regardless of
+// their non-null element type).
 func (typ TermType) CheckConstant(c Constant) bool {
+	if _, isNull := c.(Null); isNull {
+		switch typ {
+		case TermAny, TermString, TermInteger, TermUint, TermFloat, TermID, TermJSON, TermBool, TermNull:
+			return true
+		default:
+			return false
+		}
+	}
 	switch typ {
 	case TermAny:
 		return true
