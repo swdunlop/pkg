@@ -3,8 +3,10 @@ package s3source
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"sync"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -13,11 +15,22 @@ import (
 )
 
 type fakeS3 struct {
-	data []byte
-	etag string
+	mu       sync.Mutex
+	data     []byte
+	etag     string
+	headErr  error
+	getErr   error
+	lastKey  string
+	lastETag string
 }
 
 func (f *fakeS3) HeadObject(ctx context.Context, params *s3.HeadObjectInput, optFns ...func(*s3.Options)) (*s3.HeadObjectOutput, error) {
+	if f.headErr != nil {
+		return nil, f.headErr
+	}
+	f.mu.Lock()
+	f.lastKey = aws.ToString(params.Key)
+	f.mu.Unlock()
 	return &s3.HeadObjectOutput{
 		ContentLength: aws.Int64(int64(len(f.data))),
 		ETag:          aws.String(f.etag),
@@ -25,6 +38,13 @@ func (f *fakeS3) HeadObject(ctx context.Context, params *s3.HeadObjectInput, opt
 }
 
 func (f *fakeS3) GetObject(ctx context.Context, params *s3.GetObjectInput, optFns ...func(*s3.Options)) (*s3.GetObjectOutput, error) {
+	if f.getErr != nil {
+		return nil, f.getErr
+	}
+	f.mu.Lock()
+	f.lastKey = aws.ToString(params.Key)
+	f.lastETag = aws.ToString(params.IfMatch)
+	f.mu.Unlock()
 	var start, end int64
 	if _, err := fmt.Sscanf(aws.ToString(params.Range), "bytes=%d-%d", &start, &end); err != nil {
 		return nil, err
@@ -37,12 +57,15 @@ func (f *fakeS3) GetObject(ctx context.Context, params *s3.GetObjectInput, optFn
 	}, nil
 }
 
-func TestS3SourceReadRanges(t *testing.T) {
+func TestS3SourceReadRangesReadAtOpenerAndErrors(t *testing.T) {
 	payload := make([]byte, 128<<10)
 	for i := range payload {
 		payload[i] = byte(i * 13)
 	}
-	obj, err := Open(context.Background(), &fakeS3{data: payload, etag: `"abc"`}, "my-bucket", "data/files.parquet", Options{MaxConcurrency: 4})
+	fake := &fakeS3{data: payload, etag: `"abc"`}
+
+	// Open + multi-wave ReadRanges (5 ranges with MaxConcurrency=2 -> 3 waves).
+	obj, err := Open(context.Background(), fake, "my-bucket", "data/files.parquet", Options{MaxConcurrency: 2})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -52,7 +75,9 @@ func TestS3SourceReadRanges(t *testing.T) {
 
 	ranges := []rangereader.ByteRange{
 		{Offset: 0, Length: 4096},
+		{Offset: 16 << 10, Length: 4096},
 		{Offset: 32 << 10, Length: 8192},
+		{Offset: 64 << 10, Length: 4096},
 		{Offset: 100 << 10, Length: 4096},
 	}
 	chunks, err := obj.ReadRanges(context.Background(), ranges)
@@ -64,8 +89,60 @@ func TestS3SourceReadRanges(t *testing.T) {
 			t.Fatalf("range %d mismatch", i)
 		}
 	}
+	if fake.lastETag != `"abc"` {
+		t.Fatalf("IfMatch = %q, want %q", fake.lastETag, `"abc"`)
+	}
 	st := obj.Stats()
-	if st.Gets != 3 || st.Waves != 1 || st.BytesRead != 16384 {
+	if st.Gets != 5 || st.Waves != 3 || st.BytesRead != 24576 {
 		t.Fatalf("unexpected stats: %+v", st)
+	}
+
+	// ReadAt: normal, empty, negative, at EOF, partial EOF.
+	buf := make([]byte, 1024)
+	n, err := obj.ReadAt(buf, 512)
+	if err != nil || n != 1024 || !bytes.Equal(buf, payload[512:1536]) {
+		t.Fatalf("ReadAt normal: n=%d err=%v", n, err)
+	}
+	if n, err := obj.ReadAt(nil, 0); err != nil || n != 0 {
+		t.Fatalf("ReadAt empty: n=%d err=%v", n, err)
+	}
+	if _, err := obj.ReadAt(buf, -1); err == nil {
+		t.Fatal("expected error for negative offset")
+	}
+	if n, err := obj.ReadAt(buf, int64(len(payload))); err != io.EOF || n != 0 {
+		t.Fatalf("ReadAt at EOF: n=%d err=%v", n, err)
+	}
+	n, err = obj.ReadAt(buf, int64(len(payload))-128)
+	if err != io.EOF || n != 128 || !bytes.Equal(buf[:n], payload[len(payload)-128:]) {
+		t.Fatalf("ReadAt partial EOF: n=%d err=%v", n, err)
+	}
+
+	// Opener with Prefix.
+	opener := Opener(fake, "my-bucket", Options{Prefix: "fleet/2026/"})
+	src, closer, err := opener(context.Background(), "/hosts/ws01/files.parquet")
+	if err != nil || closer != nil || src.Size() != int64(len(payload)) {
+		t.Fatalf("Opener: src=%v closer=%v err=%v", src, closer, err)
+	}
+	if fake.lastKey != "fleet/2026/hosts/ws01/files.parquet" {
+		t.Fatalf("Opener key = %q", fake.lastKey)
+	}
+
+	// Error paths: HeadObject error, GetObject error, cancelled context.
+	wantHeadErr := errors.New("403 forbidden")
+	if _, err := Open(context.Background(), &fakeS3{headErr: wantHeadErr}, "b", "k", Options{}); !errors.Is(err, wantHeadErr) {
+		t.Fatalf("expected HeadObject error, got %v", err)
+	}
+	wantGetErr := errors.New("503 slow down")
+	errObj := NewWithSize(&fakeS3{data: payload, getErr: wantGetErr}, "b", "k", int64(len(payload)), "", Options{})
+	if _, err := errObj.ReadAt(buf, 0); !errors.Is(err, wantGetErr) {
+		t.Fatalf("expected GetObject ReadAt error, got %v", err)
+	}
+	if _, err := errObj.ReadRanges(context.Background(), []rangereader.ByteRange{{Offset: 0, Length: 128}}); !errors.Is(err, wantGetErr) {
+		t.Fatalf("expected GetObject ReadRanges error, got %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := obj.ReadRanges(ctx, ranges); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
 	}
 }

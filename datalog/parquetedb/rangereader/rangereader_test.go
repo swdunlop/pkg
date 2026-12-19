@@ -3,6 +3,8 @@ package rangereader_test
 import (
 	"bytes"
 	"context"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -28,6 +30,28 @@ func writeTempPatternFile(t *testing.T, size int) (*os.File, []byte) {
 	}
 	t.Cleanup(func() { _ = f.Close() })
 	return f, data
+}
+
+// plainRangeSource implements RangeSource WITHOUT BatchReader to exercise
+// Cache.fetchBatch's goroutine fan-out fallback path.
+type plainRangeSource struct {
+	data    []byte
+	failErr error
+}
+
+func (p *plainRangeSource) Size() int64 { return int64(len(p.data)) }
+func (p *plainRangeSource) ReadAt(dst []byte, off int64) (int, error) {
+	if p.failErr != nil {
+		return 0, p.failErr
+	}
+	if off >= int64(len(p.data)) {
+		return 0, io.EOF
+	}
+	n := copy(dst, p.data[off:])
+	if n < len(dst) {
+		return n, io.EOF
+	}
+	return n, nil
 }
 
 func TestSmallFileSingleGetTailPrefetch(t *testing.T) {
@@ -82,9 +106,9 @@ func TestCoalescingParallelWaveAndZeroOverlap(t *testing.T) {
 	// already-cached tail (should trim to only uncached prefix, 0 overlap!).
 	ranges := []rangereader.ByteRange{
 		{Offset: 100 << 10, Length: 8 << 10},
-		{Offset: 120 << 10, Length: 8 << 10}, // gap 12 KiB <= 64 KiB -> coalesces
-		{Offset: 150 << 10, Length: 8 << 10}, // gap 22 KiB <= 64 KiB -> coalesces
-		{Offset: 1 << 20, Length: 32 << 10},  // far -> separate GET in same wave
+		{Offset: 120 << 10, Length: 8 << 10},              // gap 12 KiB <= 64 KiB -> coalesces
+		{Offset: 150 << 10, Length: 8 << 10},              // gap 22 KiB <= 64 KiB -> coalesces
+		{Offset: 1 << 20, Length: 32 << 10},               // far -> separate GET in same wave
 		{Offset: fileSize - (80 << 10), Length: 32 << 10}, // overlaps 16 KiB of cached tail!
 	}
 	if err := cache.Prefetch(context.Background(), ranges); err != nil {
@@ -140,8 +164,6 @@ func TestCoalescingDoesNotBridgeAcrossCachedExtent(t *testing.T) {
 	}
 
 	// Now request [90KiB, 120KiB) which spans the cached middle block.
-	// Subtracting cached bytes yields [90,100) and [110,120). Even though the
-	// gap is 10 KiB <= MaxGap, coalescing MUST NOT bridge across [100,110)!
 	if err := cache.Prefetch(context.Background(), []rangereader.ByteRange{{Offset: 90 << 10, Length: 30 << 10}}); err != nil {
 		t.Fatal(err)
 	}
@@ -160,5 +182,76 @@ func TestCoalescingDoesNotBridgeAcrossCachedExtent(t *testing.T) {
 	}
 	if st.Gets != 3 || st.Waves != 2 {
 		t.Fatalf("stats = %+v, want Gets=3 Waves=2", st)
+	}
+}
+
+func TestNonBatchSourceFanOutChunkSplitLRUEvictionAndReadAtEdges(t *testing.T) {
+	raw := make([]byte, 128<<10)
+	for i := range raw {
+		raw[i] = byte((i*17 + 3) & 0xff)
+	}
+	src := &plainRangeSource{data: raw}
+	cache := rangereader.NewCache(src, rangereader.Options{
+		MaxGap:         1024,
+		MaxChunk:       16 << 10, // force splitting large ranges into 16 KiB chunks
+		MaxCacheBytes:  32 << 10, // small cache to trigger LRU eviction
+		MaxConcurrency: 4,
+	})
+
+	if cache.Size() != int64(len(raw)) || cache.MaxCacheBytes() != 32<<10 {
+		t.Fatalf("Size=%d MaxCacheBytes=%d", cache.Size(), cache.MaxCacheBytes())
+	}
+
+	// Prefetch 3 disjoint ranges (one larger than MaxChunk to test splitting)
+	// through non-BatchReader parallel goroutine fan-out.
+	if err := cache.Prefetch(context.Background(), []rangereader.ByteRange{
+		{Offset: 0, Length: 24 << 10},        // splits into 16K + 8K
+		{Offset: 40 << 10, Length: 12 << 10}, // triggers LRU eviction (> 32K)
+		{Offset: 80 << 10, Length: 12 << 10},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// ReadAt on unprefetched/evicted ranges + spanning EOF + negative offset + empty buf.
+	buf := make([]byte, 20<<10)
+	n, err := cache.ReadAt(buf, 0)
+	if err != nil || n != len(buf) || !bytes.Equal(buf, raw[:len(buf)]) {
+		t.Fatalf("ReadAt(0): n=%d err=%v", n, err)
+	}
+	// Partial read past EOF.
+	tailBuf := make([]byte, 1024)
+	n, err = cache.ReadAt(tailBuf, int64(len(raw))-256)
+	if err != io.EOF || n != 256 || !bytes.Equal(tailBuf[:n], raw[len(raw)-256:]) {
+		t.Fatalf("ReadAt(tail EOF): n=%d err=%v", n, err)
+	}
+	// At EOF.
+	if n, err := cache.ReadAt(tailBuf, int64(len(raw))); err != io.EOF || n != 0 {
+		t.Fatalf("ReadAt(EOF): n=%d err=%v", n, err)
+	}
+	// Negative offset.
+	if _, err := cache.ReadAt(tailBuf, -1); err == nil {
+		t.Fatal("expected error for negative offset")
+	}
+	// Empty buffer.
+	if n, err := cache.ReadAt(nil, 0); err != nil || n != 0 {
+		t.Fatalf("ReadAt(empty): n=%d err=%v", n, err)
+	}
+
+	// Cancelled context on Prefetch.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := cache.Prefetch(ctx, []rangereader.ByteRange{{Offset: 60 << 10, Length: 4096}}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+
+	// Underlying ReadAt error propagates through non-BatchReader Prefetch.
+	wantErr := errors.New("disk read failed")
+	failSrc := &plainRangeSource{data: raw, failErr: wantErr}
+	failCache := rangereader.NewCache(failSrc, rangereader.Options{MaxGap: 1024})
+	if err := failCache.Prefetch(context.Background(), []rangereader.ByteRange{
+		{Offset: 0, Length: 1024},
+		{Offset: 8192, Length: 1024},
+	}); !errors.Is(err, wantErr) {
+		t.Fatalf("expected %v, got %v", wantErr, err)
 	}
 }

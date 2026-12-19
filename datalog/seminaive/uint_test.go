@@ -3,6 +3,7 @@ package seminaive
 import (
 	"context"
 	"math"
+	"strings"
 	"testing"
 
 	"swdunlop.dev/pkg/datalog"
@@ -12,9 +13,9 @@ import (
 
 func TestUint64ConstantsAndOperations(t *testing.T) {
 	const (
-		bigA uint64 = math.MaxInt64 + 1       // 9223372036854775808
-		bigB uint64 = math.MaxUint64 - 10     // 18446744073709551605
-		bigC uint64 = math.MaxUint64          // 18446744073709551615
+		bigA uint64 = math.MaxInt64 + 1   // 9223372036854775808
+		bigB uint64 = math.MaxUint64 - 10 // 18446744073709551605
+		bigC uint64 = math.MaxUint64      // 18446744073709551615
 	)
 
 	b := memory.NewBuilder()
@@ -127,5 +128,165 @@ func TestUint64ConstantsAndOperations(t *testing.T) {
 	// Provenance explains derived facts involving Uint64 cleanly.
 	if _, ok := prov.Explain(datalog.Fact{Name: "max_match", Terms: []datalog.Constant{datalog.String("/d")}}); !ok {
 		t.Fatalf("expected provenance for max_match(/d)")
+	}
+}
+
+func TestCompareUint64EdgeCases(t *testing.T) {
+	const (
+		bigA uint64 = math.MaxInt64 + 1
+		bigC uint64 = math.MaxUint64
+	)
+	cases := []struct {
+		a, b any
+		want int
+		ok   bool
+	}{
+		{bigA, float64(-1.5), 1, true},
+		{bigA, float64(9223372036854775808.0), 0, true},  // exact 2^63
+		{bigA, float64(9223372036854775808.0) + 1e10, -1, true},
+		{uint64(10), float64(10.5), -1, true},
+		{uint64(10), float64(9.5), 1, true},
+		{bigC, float64(18446744073709551616.0), -1, true}, // 2^64 > MaxUint64
+		{bigC, math.Inf(1), -1, true},
+		{bigC, math.Inf(-1), 1, true},
+		{bigC, math.NaN(), 0, false},
+		{float64(9223372036854775808.0), bigA, 0, true},
+		{float64(-1.0), bigA, -1, true},
+		{int64(-5), bigA, -1, true},
+		{bigA, int64(-5), 1, true},
+		{int64(100), bigA, -1, true},
+		{bigA, int64(100), 1, true},
+	}
+	for _, tc := range cases {
+		got, ok := compareValues(tc.a, tc.b)
+		if ok != tc.ok || got != tc.want {
+			t.Errorf("compareValues(%T(%v), %T(%v)) = (%d, %v), want (%d, %v)", tc.a, tc.a, tc.b, tc.b, got, ok, tc.want, tc.ok)
+		}
+	}
+}
+
+func TestUint64ArithmeticAndAggSumEdgeCases(t *testing.T) {
+	const big uint64 = math.MaxInt64 + 1 // 2^63
+
+	// Direct applyBinOp tests covering unsigned, mixed neg-int/uint, and float promotion.
+	checkOp := func(op string, a, b, want any) {
+		t.Helper()
+		got, ok := applyBinOp(op, a, b)
+		if !ok || got != want {
+			t.Errorf("applyBinOp(%q, %T(%v), %T(%v)) = (%T(%v), %v), want %T(%v)", op, a, a, b, b, got, got, ok, want, want)
+		}
+	}
+	checkOp("+", big, uint64(5), big+5)
+	checkOp("-", big, uint64(1), uint64(math.MaxInt64))
+	checkOp("-", uint64(5), uint64(10), int64(-5))
+	checkOp("-", uint64(0), big, int64(math.MinInt64))
+	checkOp("*", uint64(1<<32), uint64(1<<31), uint64(1<<63))
+	checkOp("/", big, uint64(2), uint64(1<<62))
+	checkOp("mod", big+7, uint64(10), (big+7)%10)
+
+	// Mixed uint64 with negative int64.
+	checkOp("+", big, int64(-1), uint64(math.MaxInt64))
+	checkOp("-", big, int64(-5), big+5)
+	checkOp("*", uint64(0), int64(-5), int64(0))
+	checkOp("*", uint64(10), int64(-3), int64(-30))
+	checkOp("*", uint64(1<<62), int64(-2), int64(math.MinInt64))
+	checkOp("/", big, int64(-1), int64(math.MinInt64))
+	checkOp("/", big, int64(-2), int64(-(1 << 62)))
+	checkOp("mod", big+3, int64(-5), (big+3)%5)
+
+	// Mixed negative int64 with uint64.
+	checkOp("+", int64(-5), big, big-5)
+	checkOp("-", int64(-5), uint64(10), int64(-15))
+	checkOp("-", int64(-1), uint64(math.MaxInt64), int64(math.MinInt64))
+	checkOp("*", int64(-3), uint64(10), int64(-30))
+	checkOp("/", int64(-20), uint64(4), int64(-5))
+	checkOp("/", int64(math.MinInt64), uint64(1), int64(math.MinInt64))
+	checkOp("mod", int64(-23), uint64(5), int64(-3))
+
+	// Mixed uint64 with float64.
+	checkOp("+", big, float64(0.5), float64(big)+0.5)
+	checkOp("+", float64(0.5), big, 0.5+float64(big))
+	checkOp("+", int64(10), big, big+10)
+	checkOp("+", big, int64(10), big+10)
+
+	// Division/mod by zero returns (nil, false).
+	for _, op := range []string{"/", "mod"} {
+		if _, ok := applyBinOp(op, big, uint64(0)); ok {
+			t.Errorf("expected %s by zero to fail", op)
+		}
+		if _, ok := applyBinOp(op, int64(-5), uint64(0)); ok {
+			t.Errorf("expected neg %s by zero to fail", op)
+		}
+	}
+
+	// Overflow panics arithmeticOverflowError.
+	expectOverflow := func(op string, a, b any) {
+		t.Helper()
+		defer func() {
+			r := recover()
+			if r == nil {
+				t.Errorf("expected overflow panic for %v %s %v", a, op, b)
+				return
+			}
+			if _, ok := r.(arithmeticOverflowError); !ok {
+				t.Errorf("expected arithmeticOverflowError, got %T: %v", r, r)
+			}
+		}()
+		applyBinOp(op, a, b)
+	}
+	expectOverflow("+", uint64(math.MaxUint64), uint64(1))
+	expectOverflow("-", uint64(0), uint64(math.MaxUint64))
+	expectOverflow("*", big, uint64(2))
+	expectOverflow("*", big, int64(-2))
+	expectOverflow("/", uint64(math.MaxUint64), int64(-1))
+	expectOverflow("-", int64(-10), big)
+
+	// AggSum with uint64 + positive/negative int64 + float64 promotion + overflow.
+	b := memory.NewBuilder()
+	b.AddFact(datalog.Fact{Name: "v", Terms: []datalog.Constant{datalog.String("u_plus_i"), datalog.Uint(big)}})
+	b.AddFact(datalog.Fact{Name: "v", Terms: []datalog.Constant{datalog.String("u_plus_i"), datalog.Integer(5)}})
+	b.AddFact(datalog.Fact{Name: "v", Terms: []datalog.Constant{datalog.String("u_minus_i"), datalog.Uint(big)}})
+	b.AddFact(datalog.Fact{Name: "v", Terms: []datalog.Constant{datalog.String("u_minus_i"), datalog.Integer(-10)}})
+	b.AddFact(datalog.Fact{Name: "v", Terms: []datalog.Constant{datalog.String("i_neg_plus_u"), datalog.Integer(-20)}})
+	b.AddFact(datalog.Fact{Name: "v", Terms: []datalog.Constant{datalog.String("i_neg_plus_u"), datalog.Uint(big)}})
+	b.AddFact(datalog.Fact{Name: "v", Terms: []datalog.Constant{datalog.String("u_float"), datalog.Uint(big)}})
+	b.AddFact(datalog.Fact{Name: "v", Terms: []datalog.Constant{datalog.String("u_float"), datalog.Float(0.25)}})
+
+	rs, err := syntax.ParseAll(`s(K, T) :- T = sum(V) : v(K, V).`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr, err := New().Compile(rs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := tr.Transform(context.Background(), b.Build())
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]datalog.Constant{}
+	for row := range out.Facts("s", 2) {
+		got[string(row[0].(datalog.String))] = row[1]
+	}
+	if got["u_plus_i"] != datalog.Uint(big+5) {
+		t.Errorf("u_plus_i = %v, want Uint(%d)", got["u_plus_i"], big+5)
+	}
+	if got["u_minus_i"] != datalog.Integer(int64(big-10)) {
+		t.Errorf("u_minus_i = %v, want Integer(%d)", got["u_minus_i"], big-10)
+	}
+	if got["i_neg_plus_u"] != datalog.Integer(int64(big-20)) {
+		t.Errorf("i_neg_plus_u = %v, want Integer(%d)", got["i_neg_plus_u"], big-20)
+	}
+	if _, ok := got["u_float"].(datalog.Float); !ok {
+		t.Errorf("u_float = %T(%v), want Float", got["u_float"], got["u_float"])
+	}
+
+	// AggSum uint64 overflow errors cleanly.
+	bo := memory.NewBuilder()
+	bo.AddFact(datalog.Fact{Name: "v", Terms: []datalog.Constant{datalog.String("ov"), datalog.Uint(math.MaxUint64)}})
+	bo.AddFact(datalog.Fact{Name: "v", Terms: []datalog.Constant{datalog.String("ov"), datalog.Integer(1)}})
+	_, err = tr.Transform(context.Background(), bo.Build())
+	if err == nil || !strings.Contains(err.Error(), "overflow") {
+		t.Fatalf("expected sum overflow error, got %v", err)
 	}
 }
