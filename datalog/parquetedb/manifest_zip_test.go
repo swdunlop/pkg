@@ -189,7 +189,7 @@ func TestManifestPruningSkipsColdFootersAndOpenZip(t *testing.T) {
 	_ = initDB.Close()
 
 	var buf bytes.Buffer
-	if err := manifest.WriteManifest(&buf); err != nil {
+	if err := manifest.Write(&buf); err != nil {
 		t.Fatal(err)
 	}
 	loadedManifest, err := parquetedb.ReadManifest(&buf)
@@ -201,8 +201,7 @@ func TestManifestPruningSkipsColdFootersAndOpenZip(t *testing.T) {
 	// Manifest must prune ws03 completely so ws03's footer is NEVER opened!
 	opener, sims := simOpener(dir, s3sim.Config{})
 	db, err := parquetedb.OpenSources(context.Background(), cfg, opener, parquetedb.Options{
-		LazyFooters: true,
-		Manifest:    loadedManifest,
+		Manifest: loadedManifest,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -265,7 +264,7 @@ func TestManifestPruningSkipsColdFootersAndOpenZip(t *testing.T) {
 			},
 		},
 	}
-	zipDB, err := parquetedb.OpenZip(context.Background(), globCfg, zipPath, parquetedb.Options{LazyFooters: true})
+	zipDB, err := parquetedb.OpenZip(context.Background(), globCfg, zipPath, parquetedb.Options{})
 	if err != nil {
 		t.Fatalf("OpenZip: %v", err)
 	}

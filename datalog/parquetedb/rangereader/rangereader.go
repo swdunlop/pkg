@@ -19,36 +19,30 @@ type ByteRange struct {
 // End returns Offset + Length.
 func (r ByteRange) End() int64 { return r.Offset + r.Length }
 
-// RangeSource is implemented by S3/HTTP range clients, local files, and s3sim.
-type RangeSource interface {
+// Source is implemented by S3/HTTP range clients, local files, and zip readers.
+type Source interface {
 	io.ReaderAt
 	Size() int64
 }
 
-// RangePrefetcher fetches multiple byte ranges concurrently (after subtracting
-// already-cached bytes and coalescing nearby ranges) into an in-memory cache so
-// subsequent io.ReaderAt calls hit RAM with zero extra GETs.
-type RangePrefetcher interface {
-	Prefetch(ctx context.Context, ranges []ByteRange) error
-}
-
-// BatchReader is an optional interface implemented by RangeSource backends
-// (such as s3sim or an S3 client) that execute a batch of disjoint byte ranges
+// BatchReader is an optional interface implemented by Source backends
+// (such as an S3 client) that execute a batch of disjoint byte ranges
 // in parallel as a single wave.
 type BatchReader interface {
 	ReadRanges(ctx context.Context, ranges []ByteRange) ([][]byte, error)
 }
 
-// Options configures a Cache. Zero values select sensible S3 defaults.
+// Options configures a Cache. Zero values select sensible S3 defaults; negative
+// values disable optional behaviors where noted.
 type Options struct {
 	// TailBytes is the number of trailing bytes fetched by PrefetchTail when
-	// the file exceeds SmallFileThreshold. Default: 64 KiB.
+	// the file exceeds SmallFileThreshold. Default: 128 KiB.
 	TailBytes int64
 	// SmallFileThreshold causes PrefetchTail to fetch the entire file in 1 GET
-	// when Size() <= SmallFileThreshold. Default: 256 KiB.
+	// when Size() <= SmallFileThreshold. Default: 256 KiB; < 0 disables.
 	SmallFileThreshold int64
 	// MaxGap merges adjacent uncached ranges whose separating gap is <= MaxGap.
-	// Default: 64 KiB.
+	// Default: 128 KiB; < 0 disables coalescing.
 	MaxGap int64
 	// MaxChunk caps the byte size of any single coalesced GET. Default: 4 MiB.
 	MaxChunk int64
@@ -64,7 +58,9 @@ func (o Options) withDefaults() Options {
 	if o.TailBytes <= 0 {
 		o.TailBytes = 128 << 10
 	}
-	if o.SmallFileThreshold <= 0 {
+	if o.SmallFileThreshold < 0 {
+		o.SmallFileThreshold = 0
+	} else if o.SmallFileThreshold == 0 {
 		o.SmallFileThreshold = 256 << 10
 	}
 	if o.MaxGap < 0 {
@@ -92,11 +88,11 @@ type cachedExtent struct {
 
 func (e cachedExtent) end() int64 { return e.offset + int64(len(e.data)) }
 
-// Cache wraps a RangeSource with extent caching, interval subtraction (so no
+// Cache wraps a Source with extent caching, interval subtraction (so no
 // byte range is fetched twice while cached), range coalescing, and parallel
 // wave prefetching.
 type Cache struct {
-	src  RangeSource
+	src  Source
 	size int64
 	opts Options
 
@@ -106,13 +102,10 @@ type Cache struct {
 	clock       uint64
 }
 
-var (
-	_ RangeSource     = (*Cache)(nil)
-	_ RangePrefetcher = (*Cache)(nil)
-)
+var _ Source = (*Cache)(nil)
 
 // NewCache creates a Cache over src.
-func NewCache(src RangeSource, opts Options) *Cache {
+func NewCache(src Source, opts Options) *Cache {
 	return &Cache{
 		src:  src,
 		size: src.Size(),
@@ -120,7 +113,7 @@ func NewCache(src RangeSource, opts Options) *Cache {
 	}
 }
 
-// Size implements RangeSource.
+// Size implements Source.
 func (c *Cache) Size() int64 { return c.size }
 
 // MaxCacheBytes returns the configured LRU byte budget of this cache.

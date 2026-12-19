@@ -9,9 +9,9 @@ import (
 	"swdunlop.dev/pkg/datalog/parquetedb/rangereader"
 )
 
-// MaxArity mirrors internal/interned.MaxFactArity (16). Parquet tables wider
+// maxArity mirrors internal/interned.MaxFactArity (16). Parquet tables wider
 // than 16 columns must be exposed through narrow virtual predicates.
-const MaxArity = 16
+const maxArity = 16
 
 // Config defines how one or more Parquet files (or partitioned file sets) map
 // to Datalog predicates.
@@ -82,12 +82,11 @@ type Options struct {
 	// Default: 16.
 	MaxFileConcurrency int
 
-	// LazyFooters defers opening Parquet file footers for partitioned tables
-	// until the first query that matches a partition (or until Declarations()
-	// needs schema info from the first partition). Enabled automatically when a
-	// table has >1 partition so partition-pruned queries touch zero footers of
-	// unmatched files.
-	LazyFooters bool
+	// EagerFooters, when true, opens every partition's Parquet footer during
+	// OpenLocal/OpenSources/OpenZip instead of deferring partitions 1..N until
+	// matched by a query. The default (false) keeps multi-partition tables lazy
+	// so partition-pruned queries touch zero footers of unmatched files.
+	EagerFooters bool
 
 	// Manifest optionally provides pre-computed per-file row counts and column
 	// min/max statistics so large multi-file fleets can prune non-matching
@@ -135,8 +134,8 @@ func (c Config) Validate() error {
 			}
 			if len(p.Columns) > 0 {
 				arity := len(p.Columns) + extraArity
-				if arity > MaxArity {
-					return fmt.Errorf("table %d predicate %q: arity %d exceeds maximum %d", ti, p.Name, arity, MaxArity)
+				if arity > maxArity {
+					return fmt.Errorf("table %d predicate %q: arity %d exceeds maximum %d", ti, p.Name, arity, maxArity)
 				}
 				k := predKey{p.Name, arity}
 				if seen[k] {

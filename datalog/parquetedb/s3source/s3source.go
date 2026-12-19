@@ -1,5 +1,5 @@
 // Package s3source provides a thin AWS SDK v2 GetObject byte-range adapter
-// implementing rangereader.RangeSource and rangereader.BatchReader for
+// implementing rangereader.Source and rangereader.BatchReader for
 // swdunlop.dev/pkg/datalog/parquetedb.
 package s3source
 
@@ -7,7 +7,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"path"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -32,13 +31,24 @@ type Stats struct {
 	BytesRead int64
 }
 
+// ObjectMeta supplies pre-known S3 object metadata (e.g., from ListObjectsV2
+// or a Manifest) so [Opener] can construct an [Object] without an extra
+// HeadObject round trip.
+type ObjectMeta struct {
+	Size int64
+	ETag string
+}
+
 // Options configures an Object or Opener.
 type Options struct {
 	// MaxConcurrency bounds concurrent GetObject calls within a single wave.
 	// Default: 16.
 	MaxConcurrency int
-	// Prefix is optionally prepended to object keys opened via Opener.
+	// Prefix is optionally prepended to object keys opened via [Opener].
 	Prefix string
+	// Meta optionally supplies pre-known Size/ETag metadata keyed by relative
+	// path (as passed to Opener.Open) or full S3 key to skip HeadObject.
+	Meta map[string]ObjectMeta
 }
 
 func (o Options) withDefaults() Options {
@@ -48,7 +58,7 @@ func (o Options) withDefaults() Options {
 	return o
 }
 
-// Object implements rangereader.RangeSource and rangereader.BatchReader over a
+// Object implements rangereader.Source and rangereader.BatchReader over a
 // single S3 object using HTTP byte-range GetObject requests.
 type Object struct {
 	client Client
@@ -61,10 +71,11 @@ type Object struct {
 	gets      atomic.Int64
 	waves     atomic.Int64
 	bytesRead atomic.Int64
+	parent    *Opener
 }
 
 var (
-	_ rangereader.RangeSource = (*Object)(nil)
+	_ rangereader.Source      = (*Object)(nil)
 	_ rangereader.BatchReader = (*Object)(nil)
 )
 
@@ -103,23 +114,76 @@ func NewWithSize(client Client, bucket, key string, size int64, etag string, opt
 	}
 }
 
-// Opener returns a parquetedb.SourceOpener rooted at bucket (and opts.Prefix).
-func Opener(client Client, bucket string, opts Options) parquetedb.SourceOpener {
-	opts = opts.withDefaults()
-	return func(ctx context.Context, relKey string) (rangereader.RangeSource, io.Closer, error) {
-		key := relKey
-		if opts.Prefix != "" {
-			key = path.Join(strings.TrimSuffix(opts.Prefix, "/"), strings.TrimPrefix(relKey, "/"))
-		}
-		obj, err := Open(ctx, client, bucket, key, opts)
-		if err != nil {
-			return nil, nil, err
-		}
-		return obj, nil, nil
+// Opener opens S3 [Object] sources rooted at a bucket/prefix and aggregates
+// request [Stats] across all opened objects. Pass opener.Open as a
+// [parquetedb.SourceOpener].
+type Opener struct {
+	client Client
+	bucket string
+	opts   Options
+
+	gets      atomic.Int64
+	waves     atomic.Int64
+	bytesRead atomic.Int64
+}
+
+// NewOpener creates a reusable S3 Opener for bucket with opts.
+func NewOpener(client Client, bucket string, opts Options) *Opener {
+	return &Opener{
+		client: client,
+		bucket: bucket,
+		opts:   opts.withDefaults(),
 	}
 }
 
-// Size implements rangereader.RangeSource.
+// Open implements [parquetedb.SourceOpener].
+func (op *Opener) Open(ctx context.Context, relKey string) (rangereader.Source, error) {
+	key := joinS3Key(op.opts.Prefix, relKey)
+	var obj *Object
+	if meta, ok := op.opts.Meta[relKey]; ok && meta.Size >= 0 {
+		obj = NewWithSize(op.client, op.bucket, key, meta.Size, meta.ETag, op.opts)
+	} else if meta, ok := op.opts.Meta[key]; ok && meta.Size >= 0 {
+		obj = NewWithSize(op.client, op.bucket, key, meta.Size, meta.ETag, op.opts)
+	} else {
+		var err error
+		obj, err = Open(ctx, op.client, op.bucket, key, op.opts)
+		if err != nil {
+			return nil, err
+		}
+	}
+	obj.parent = op
+	return obj, nil
+}
+
+// SourceOpener returns op.Open typed as a [parquetedb.SourceOpener].
+func (op *Opener) SourceOpener() parquetedb.SourceOpener {
+	return op.Open
+}
+
+// Stats returns aggregate S3 request metrics across every Object opened by op.
+func (op *Opener) Stats() Stats {
+	return Stats{
+		Gets:      op.gets.Load(),
+		Waves:     op.waves.Load(),
+		BytesRead: op.bytesRead.Load(),
+	}
+}
+
+// ResetStats zeroes the aggregate counters on op.
+func (op *Opener) ResetStats() {
+	op.gets.Store(0)
+	op.waves.Store(0)
+	op.bytesRead.Store(0)
+}
+
+func joinS3Key(prefix, relKey string) string {
+	if prefix == "" {
+		return relKey
+	}
+	return strings.TrimSuffix(prefix, "/") + "/" + strings.TrimPrefix(relKey, "/")
+}
+
+// Size implements rangereader.Source.
 func (o *Object) Size() int64 { return o.size }
 
 // Stats returns a snapshot of the S3 requests executed on this object.
@@ -148,6 +212,9 @@ func (o *Object) ReadAt(p []byte, off int64) (int, error) {
 		return 0, err
 	}
 	o.waves.Add(1)
+	if o.parent != nil {
+		o.parent.waves.Add(1)
+	}
 	n := copy(p, data)
 	if off+int64(len(p)) > o.size {
 		return n, io.EOF
@@ -194,6 +261,9 @@ func (o *Object) ReadRanges(ctx context.Context, ranges []rangereader.ByteRange)
 		}
 		wg.Wait()
 		o.waves.Add(1)
+	if o.parent != nil {
+		o.parent.waves.Add(1)
+	}
 		if firstErr != nil {
 			return nil, firstErr
 		}
@@ -219,11 +289,20 @@ func (o *Object) getRange(ctx context.Context, r rangereader.ByteRange) ([]byte,
 		return nil, fmt.Errorf("s3source: get s3://%s/%s (%s): %w", o.bucket, o.key, rangeHdr, err)
 	}
 	defer resp.Body.Close()
-	data, err := io.ReadAll(resp.Body)
-	if err != nil {
+	data := make([]byte, r.Length)
+	if _, err := io.ReadFull(resp.Body, data); err != nil {
 		return nil, fmt.Errorf("s3source: read s3://%s/%s (%s): %w", o.bucket, o.key, rangeHdr, err)
+	}
+	// Reject oversized responses (e.g. a proxy ignoring Range and returning HTTP 200).
+	var extra [1]byte
+	if n, _ := resp.Body.Read(extra[:]); n > 0 {
+		return nil, fmt.Errorf("s3source: s3://%s/%s (%s): response exceeded requested %d bytes", o.bucket, o.key, rangeHdr, r.Length)
 	}
 	o.gets.Add(1)
 	o.bytesRead.Add(int64(len(data)))
+	if o.parent != nil {
+		o.parent.gets.Add(1)
+		o.parent.bytesRead.Add(int64(len(data)))
+	}
 	return data, nil
 }

@@ -3,7 +3,6 @@ package parquetedb_test
 import (
 	"context"
 	"fmt"
-	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -73,19 +72,19 @@ func writeParquetFile[T any](t *testing.T, path string, rows []T, opts ...parque
 
 func simOpener(dir string, cfg s3sim.Config) (parquetedb.SourceOpener, map[string]*s3sim.ReaderAt) {
 	sims := map[string]*s3sim.ReaderAt{}
-	opener := func(ctx context.Context, rel string) (rangereader.RangeSource, io.Closer, error) {
+	opener := func(ctx context.Context, rel string) (rangereader.Source, error) {
 		full := filepath.Join(dir, rel)
 		f, err := os.Open(full)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		sim, err := s3sim.NewFile(f, cfg)
 		if err != nil {
 			_ = f.Close()
-			return nil, nil, err
+			return nil, err
 		}
 		sims[rel] = sim
-		return sim, f, nil
+		return sim, nil
 	}
 	return opener, sims
 }
@@ -482,7 +481,7 @@ func TestPartitionedMultiHostFleetPruning(t *testing.T) {
 	}
 
 	opener, sims := simOpener(dir, s3sim.Config{})
-	db, err := parquetedb.OpenSources(context.Background(), cfg, opener, parquetedb.Options{LazyFooters: true})
+	db, err := parquetedb.OpenSources(context.Background(), cfg, opener, parquetedb.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}

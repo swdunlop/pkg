@@ -65,7 +65,7 @@ type ReaderAt struct {
 }
 
 var (
-	_ rangereader.RangeSource = (*ReaderAt)(nil)
+	_ rangereader.Source      = (*ReaderAt)(nil)
 	_ rangereader.BatchReader = (*ReaderAt)(nil)
 )
 
@@ -87,8 +87,16 @@ func New(src io.ReaderAt, size int64, cfg Config) *ReaderAt {
 	}
 }
 
-// Size implements rangereader.RangeSource.
+// Size implements rangereader.Source.
 func (r *ReaderAt) Size() int64 { return r.size }
+
+// Close closes the underlying source if it implements io.Closer.
+func (r *ReaderAt) Close() error {
+	if c, ok := r.src.(io.Closer); ok {
+		return c.Close()
+	}
+	return nil
+}
 
 // Stats returns a snapshot of the recorded S3 metrics.
 func (r *ReaderAt) Stats() Stats {

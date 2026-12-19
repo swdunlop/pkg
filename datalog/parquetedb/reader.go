@@ -17,10 +17,11 @@ import (
 	"swdunlop.dev/pkg/datalog/parquetedb/rangereader"
 )
 
-// SourceOpener opens a RangeSource (and optional io.Closer) for a logical file
-// path/key from Config. Callers supply this to plug in *os.File, s3sim.ReaderAt,
-// zip archives, or an AWS S3 GetObject range client.
-type SourceOpener func(ctx context.Context, path string) (rangereader.RangeSource, io.Closer, error)
+// SourceOpener opens a [rangereader.Source] for a logical file path/key from
+// Config. If the returned source also implements [io.Closer], [Database.Close]
+// closes it. Callers supply this to plug in *os.File, zip archives, or an AWS
+// S3 GetObject range client.
+type SourceOpener func(ctx context.Context, path string) (rangereader.Source, error)
 
 type fileHandle struct {
 	key  string // partition key ("" for single-file table)
@@ -45,22 +46,24 @@ func (fh *fileHandle) ensureOpen(ctx context.Context, opener SourceOpener, cache
 		return nil, nil, err
 	}
 
-	src, closer, err := opener(ctx, fh.path)
+	src, err := opener(ctx, fh.path)
 	if err != nil {
-		fh.err = err
-		fh.opened = true
 		return nil, nil, err
 	}
-	fh.closer = closer
+	var closer io.Closer
+	if c, ok := src.(io.Closer); ok {
+		closer = c
+	}
 
 	cache, ok := src.(*rangereader.Cache)
 	if !ok {
 		cache = rangereader.NewCache(src, cacheOpts)
 	}
 	if err := cache.PrefetchTail(ctx); err != nil {
-		fh.err = fmt.Errorf("prefetch tail %s: %w", fh.path, err)
-		fh.opened = true
-		return nil, nil, fh.err
+		if closer != nil {
+			_ = closer.Close()
+		}
+		return nil, nil, fmt.Errorf("prefetch tail %s: %w", fh.path, err)
 	}
 
 	pf, err := parquet.OpenFile(
@@ -73,11 +76,13 @@ func (fh *fileHandle) ensureOpen(ctx context.Context, opener SourceOpener, cache
 		parquet.ReadBufferSize(readBufSize),
 	)
 	if err != nil {
-		fh.err = fmt.Errorf("open parquet %s: %w", fh.path, err)
-		fh.opened = true
-		return nil, nil, fh.err
+		if closer != nil {
+			_ = closer.Close()
+		}
+		return nil, nil, fmt.Errorf("open parquet %s: %w", fh.path, err)
 	}
 
+	fh.closer = closer
 	fh.cache = cache
 	fh.pf = pf
 	fh.opened = true
@@ -134,21 +139,21 @@ func OpenLocal(ctx context.Context, cfg Config, baseDir string, opts Options) (*
 	if err != nil {
 		return nil, err
 	}
-	opener := func(ctx context.Context, relPath string) (rangereader.RangeSource, io.Closer, error) {
+	opener := func(ctx context.Context, relPath string) (rangereader.Source, error) {
 		full := relPath
 		if !filepath.IsAbs(full) && baseDir != "" {
 			full = filepath.Join(baseDir, relPath)
 		}
 		f, err := os.Open(full)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		info, err := f.Stat()
 		if err != nil {
 			_ = f.Close()
-			return nil, nil, err
+			return nil, err
 		}
-		return &fileRangeSource{File: f, size: info.Size()}, f, nil
+		return &fileRangeSource{File: f, size: info.Size()}, nil
 	}
 	return OpenSources(ctx, resolved, opener, opts)
 }
@@ -185,6 +190,9 @@ func OpenSources(ctx context.Context, cfg Config, opener SourceOpener, opts Opti
 		} else {
 			if len(tbl.Partitions) == 0 {
 				cleanupOnErr()
+				if tbl.PartitionGlob != "" {
+					return nil, fmt.Errorf("parquetedb: table %d uses partition_glob %q, which requires OpenLocal or OpenZip (OpenSources requires explicit partitions)", ti, tbl.PartitionGlob)
+				}
 				return nil, fmt.Errorf("parquetedb: table %d has no partitions", ti)
 			}
 			for _, p := range tbl.Partitions {
@@ -196,15 +204,17 @@ func OpenSources(ctx context.Context, cfg Config, opener SourceOpener, opts Opti
 
 		// Open the first file's footer to inspect the Parquet schema and build
 		// typed datalog.Declaration entries. For partitioned tables, remaining
-		// partitions stay lazy until matched by a query (unless LazyFooters is
-		// explicitly disabled on a single-file table).
+		// partitions stay lazy until matched by a query unless EagerFooters is set.
 		firstPF, _, err := handles[0].ensureOpen(ctx, opener, opts.Cache)
 		if err != nil {
 			cleanupOnErr()
 			return nil, fmt.Errorf("parquetedb: table %d: %w", ti, err)
 		}
-		if !opts.LazyFooters && len(handles) == 1 {
-			// Already opened above.
+		if opts.EagerFooters && len(handles) > 1 {
+			if err := db.openFilesConcurrently(ctx, handles[1:]); err != nil {
+				cleanupOnErr()
+				return nil, fmt.Errorf("parquetedb: table %d eager open: %w", ti, err)
+			}
 		}
 
 		root := firstPF.Root()
@@ -220,9 +230,9 @@ func OpenSources(ctx context.Context, cfg Config, opener SourceOpener, opts Opti
 			if tbl.PartitionColumn != "" {
 				arity++
 			}
-			if arity > MaxArity {
+			if arity > maxArity {
 				cleanupOnErr()
-				return nil, fmt.Errorf("parquetedb: predicate %s has arity %d, exceeds maximum %d (define explicit narrow columns)", pspec.Name, arity, MaxArity)
+				return nil, fmt.Errorf("parquetedb: predicate %s has arity %d, exceeds maximum %d (define explicit narrow columns)", pspec.Name, arity, maxArity)
 			}
 
 			pa := datalog.PredArity{Name: pspec.Name, Arity: arity}

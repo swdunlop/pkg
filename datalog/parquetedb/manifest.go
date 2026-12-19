@@ -9,11 +9,15 @@ import (
 	"swdunlop.dev/pkg/datalog"
 )
 
+// ManifestVersion is the current JSON schema version written by [Manifest.Write].
+const ManifestVersion = 1
+
 // Manifest stores pre-computed per-file row counts and column min/max bounds
 // across a multi-file fleet so queries can prune non-matching partition files
 // without issuing cold footer GETs for every file in the fleet.
 type Manifest struct {
-	Files map[string]FileManifest `json:"files"`
+	Version int                     `json:"version,omitempty"`
+	Files   map[string]FileManifest `json:"files"`
 }
 
 // FileManifest summarizes one Parquet file's footer metadata.
@@ -37,14 +41,21 @@ func ReadManifest(r io.Reader) (*Manifest, error) {
 	if err := json.NewDecoder(r).Decode(&m); err != nil {
 		return nil, fmt.Errorf("parquetedb: decode manifest: %w", err)
 	}
+	if m.Version != 0 && m.Version != ManifestVersion {
+		return nil, fmt.Errorf("parquetedb: unsupported manifest version %d (expected %d)", m.Version, ManifestVersion)
+	}
 	return &m, nil
 }
 
-// WriteManifest encodes m as JSON to w.
-func (m *Manifest) WriteManifest(w io.Writer) error {
+// Write encodes m as JSON to w.
+func (m *Manifest) Write(w io.Writer) error {
+	out := *m
+	if out.Version == 0 {
+		out.Version = ManifestVersion
+	}
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
-	return enc.Encode(m)
+	return enc.Encode(&out)
 }
 
 // ExportManifest opens all files in db (concurrently) and builds a Manifest
@@ -53,7 +64,10 @@ func (db *Database) ExportManifest(ctx context.Context) (*Manifest, error) {
 	if err := db.openFilesConcurrently(ctx, db.files); err != nil {
 		return nil, err
 	}
-	m := &Manifest{Files: make(map[string]FileManifest, len(db.files))}
+	m := &Manifest{
+		Version: ManifestVersion,
+		Files:   make(map[string]FileManifest, len(db.files)),
+	}
 
 	// Map file path -> columns referenced by any predicate on that file.
 	fileCols := make(map[string]map[string]columnInfo)

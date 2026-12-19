@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"sync"
@@ -115,21 +114,21 @@ func build3MFilesParquet(tb testing.TB, path string) int64 {
 func threadSafeSimOpener(dir string, cfg s3sim.Config) (parquetedb.SourceOpener, func() map[string]s3sim.Stats) {
 	var mu sync.Mutex
 	sims := map[string]*s3sim.ReaderAt{}
-	opener := func(ctx context.Context, rel string) (rangereader.RangeSource, io.Closer, error) {
+	opener := func(ctx context.Context, rel string) (rangereader.Source, error) {
 		full := filepath.Join(dir, rel)
 		f, err := os.Open(full)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		sim, err := s3sim.NewFile(f, cfg)
 		if err != nil {
 			_ = f.Close()
-			return nil, nil, err
+			return nil, err
 		}
 		mu.Lock()
 		sims[rel] = sim
 		mu.Unlock()
-		return sim, f, nil
+		return sim, nil
 	}
 	snapshot := func() map[string]s3sim.Stats {
 		mu.Lock()
@@ -581,7 +580,6 @@ func TestS3ScaleReport(t *testing.T) {
 		opener, snap := threadSafeSimOpener(fleetDir, simCfg)
 		start := time.Now()
 		edb, err := parquetedb.OpenSources(context.Background(), fleetCfg, opener, parquetedb.Options{
-			LazyFooters:        true,
 			MaxFileConcurrency: 32,
 		})
 		if err != nil {

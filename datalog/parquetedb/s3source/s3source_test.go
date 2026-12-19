@@ -117,14 +117,44 @@ func TestS3SourceReadRangesReadAtOpenerAndErrors(t *testing.T) {
 		t.Fatalf("ReadAt partial EOF: n=%d err=%v", n, err)
 	}
 
-	// Opener with Prefix.
-	opener := Opener(fake, "my-bucket", Options{Prefix: "fleet/2026/"})
-	src, closer, err := opener(context.Background(), "/hosts/ws01/files.parquet")
-	if err != nil || closer != nil || src.Size() != int64(len(payload)) {
-		t.Fatalf("Opener: src=%v closer=%v err=%v", src, closer, err)
+	// Opener with Prefix, aggregate Stats, and pre-known Meta.
+	opener := NewOpener(fake, "my-bucket", Options{Prefix: "fleet/2026/"})
+	src, err := opener.Open(context.Background(), "/hosts/ws01/files.parquet")
+	if err != nil || src.Size() != int64(len(payload)) {
+		t.Fatalf("Opener: src=%v err=%v", src, err)
 	}
 	if fake.lastKey != "fleet/2026/hosts/ws01/files.parquet" {
 		t.Fatalf("Opener key = %q", fake.lastKey)
+	}
+	if _, err := src.ReadAt(buf[:64], 0); err != nil {
+		t.Fatalf("Opener ReadAt: %v", err)
+	}
+	if opStats := opener.Stats(); opStats.Gets != 1 || opStats.BytesRead != 64 {
+		t.Fatalf("Opener.Stats() = %+v, want Gets=1 BytesRead=64", opStats)
+	}
+	opener.ResetStats()
+	if opStats := opener.Stats(); opStats.Gets != 0 || opStats.BytesRead != 0 {
+		t.Fatalf("Opener.Stats() after reset = %+v", opStats)
+	}
+
+	// Opener with pre-known Meta skips HeadObject even when HeadObject fails.
+	noHeadFake := &fakeS3{data: payload, etag: `"meta-etag"`, headErr: errors.New("head forbidden")}
+	metaOpener := NewOpener(noHeadFake, "my-bucket", Options{
+		Prefix: "region=/",
+		Meta: map[string]ObjectMeta{
+			"part-0.parquet": {Size: int64(len(payload)), ETag: `"meta-etag"`},
+		},
+	})
+	metaSrc, err := metaOpener.Open(context.Background(), "part-0.parquet")
+	if err != nil || metaSrc.Size() != int64(len(payload)) {
+		t.Fatalf("metaOpener.Open: src=%v err=%v", metaSrc, err)
+	}
+	if _, err := metaSrc.ReadAt(buf[:32], 0); err != nil {
+		t.Fatalf("metaSrc.ReadAt: %v", err)
+	}
+	// Verify joinS3Key preserves empty Hive partition segment "region=//part-0.parquet" / "region=/part-0.parquet".
+	if noHeadFake.lastKey != "region=/part-0.parquet" {
+		t.Fatalf("metaOpener key = %q, want %q", noHeadFake.lastKey, "region=/part-0.parquet")
 	}
 
 	// Error paths: HeadObject error, GetObject error, cancelled context.

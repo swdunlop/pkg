@@ -321,7 +321,7 @@ func TestConfigValidationAndDatabaseDirectMethodsAndLocalGlob(t *testing.T) {
 			}},
 		}},
 	}
-	db, err := OpenLocal(context.Background(), cfg, dir, Options{LazyFooters: true})
+	db, err := OpenLocal(context.Background(), cfg, dir, Options{})
 	if err != nil {
 		t.Fatalf("OpenLocal: %v", err)
 	}

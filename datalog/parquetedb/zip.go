@@ -40,29 +40,29 @@ func OpenZip(ctx context.Context, cfg Config, zipPath string, opts Options) (*Da
 		return nil, err
 	}
 
-	opener := func(ctx context.Context, relPath string) (rangereader.RangeSource, io.Closer, error) {
+	opener := func(ctx context.Context, relPath string) (rangereader.Source, error) {
 		zf, ok := byName[path.Clean(relPath)]
 		if !ok {
-			return nil, nil, fmt.Errorf("parquetedb: %q not found in zip %s", relPath, zipPath)
+			return nil, fmt.Errorf("parquetedb: %q not found in zip %s", relPath, zipPath)
 		}
 		if zf.Method == zip.Store {
 			off, err := zf.DataOffset()
 			if err != nil {
-				return nil, nil, err
+				return nil, err
 			}
 			sr := io.NewSectionReader(rawFile, off, int64(zf.UncompressedSize64))
-			return &sectionRangeSource{SectionReader: sr, size: int64(zf.UncompressedSize64)}, nil, nil
+			return &sectionRangeSource{SectionReader: sr, size: int64(zf.UncompressedSize64)}, nil
 		}
 		rc, err := zf.Open()
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		data, err := io.ReadAll(rc)
 		_ = rc.Close()
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
-		return &bytesRangeSource{Reader: bytes.NewReader(data), size: int64(len(data))}, nil, nil
+		return &bytesRangeSource{Reader: bytes.NewReader(data), size: int64(len(data))}, nil
 	}
 
 	db, err := OpenSources(ctx, resolved, opener, opts)
