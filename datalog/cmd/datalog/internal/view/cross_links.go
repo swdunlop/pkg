@@ -28,7 +28,7 @@ import (
 func FactsLink(name string, arity int, label string) html.Content {
 	return tag.New("a.pred-link").
 		Set("data-on:click", fmt.Sprintf(
-			"$_browserTab = 'facts'; @get('/facts/%s/%d'); document.getElementById('%s')?.scrollIntoView()",
+			"$_browserTab = 'facts'; @get('/facts/%s/%d'); requestAnimationFrame(() => document.getElementById('%s')?.scrollIntoView({block: 'nearest'}))",
 			name, arity, factsContainerID(name, arity))).
 		Add(html.Text(label))
 }

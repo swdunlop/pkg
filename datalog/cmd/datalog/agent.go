@@ -14,6 +14,7 @@ import (
 	"github.com/mark3labs/mcp-go/server"
 	html "github.com/swdunlop/html-go"
 	"github.com/swdunlop/html-go/tag"
+	"swdunlop.dev/pkg/datalog/cmd/datalog/internal/view"
 )
 
 // agentEvent is one streamed update from an agent turn, using ACP's update
@@ -541,11 +542,12 @@ func (wb *workbench) runAgentTurn(ctx context.Context, driver agentDriver, text,
 			thoughtID = 0
 			thoughtBuf.Reset()
 			msgText.WriteString(ev.Text)
+			rendered := view.RenderMarkdown(msgText.String())
 			if msgID == 0 {
 				gotReply = true
-				msgID = wb.consoleAppend(tab, "agent", html.Text(msgText.String()))
+				msgID = wb.consoleAppend(tab, "agent", rendered)
 			} else {
-				wb.consoleUpdate(msgID, "agent", html.Text(msgText.String()))
+				wb.consoleUpdate(msgID, "agent", rendered)
 			}
 		case "thought":
 			msgID = 0

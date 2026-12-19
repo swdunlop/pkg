@@ -106,7 +106,11 @@ func whyLeaf(n WhyNode) html.Content {
 	} else {
 		line = line.Add(tag.New("code", html.Text(n.Fact)))
 	}
-	return line.Add(whyBadge(n))
+	line = line.Add(whyBadge(n))
+	if n.Truncated && n.Pred != "" && n.Fact != "" {
+		line = line.Add(html.Text(" "), WhyButton(n.Pred, n.Arity, n.Fact))
+	}
+	return line
 }
 
 func whyBadge(n WhyNode) html.Content {

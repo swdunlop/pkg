@@ -991,6 +991,10 @@ func (wb *workbench) triggerAutoReevaluate() {
 	}()
 }
 
+func (wb *workbench) hasConfiguredAgent() bool {
+	return wb.agentCfg.AgentCommand != "" || wb.agentCfg.Model != "" || os.Getenv("KIT_MODEL") != ""
+}
+
 // renderHeaderInfo summarizes the active workspace, agent driver, and file
 // watcher state for WorkbenchHeader.
 func (wb *workbench) renderHeaderInfo() view.HeaderInfo {

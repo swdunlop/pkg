@@ -38,6 +38,7 @@ type HeaderInfo struct {
 // badge (#sse-status).
 func WorkbenchHeader(info HeaderInfo, status html.Content) html.Content {
 	meta := tag.New("div.wb-meta",
+		tag.New("button#rail-toggle[type=button][title=Toggle conversations rail][aria-label=Toggle conversations rail]", html.Text("☰")),
 		tag.New("strong.wb-brand", html.Text("Datalog")),
 	)
 	if info.Workspace != "" {
@@ -133,7 +134,11 @@ func body(p Page) html.Content {
 	if p.Header != nil {
 		b = b.Add(p.Header)
 	}
-	return b.Add(tag.New("main#workbench", p.Left, p.Right))
+	return b.Add(tag.New("main#workbench",
+		p.Left,
+		tag.New("div#workbench-splitter[role=separator][aria-orientation=vertical][title=Drag to resize panes]"),
+		p.Right,
+	))
 }
 
 // Toast renders the #toast fragment: a system-level surface per

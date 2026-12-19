@@ -4,8 +4,10 @@ import (
 	"bufio"
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"net/http"
 	"path"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -26,6 +28,46 @@ const dataPageSize = 50
 // state. The first file (if any) is auto-selected and its first chunk of
 // rows loaded in the same response, so the pane isn't left empty until the
 // operator manually picks a file from the <select>.
+// renderDataFilesLocked builds the #data-files fragment from session state.
+// Callers must hold wb.h.mu. When no jsonfacts sources are configured (e.g. a
+// fresh Facts-mode session), it falls back to discovering raw JSON/JSONL files
+// inside the confined data root so the operator can inspect evidence before
+// writing their first source mapping.
+func (wb *workbench) renderDataFilesLocked() (html.Content, []string) {
+	if wb.h.sess.parquetCfg != nil {
+		return view.DataFileNotice("Parquet dataset loaded — browse tables in Schema and Facts."), nil
+	}
+	files := make([]string, 0, len(wb.h.sess.cfg.Sources))
+	for _, src := range wb.h.sess.cfg.Sources {
+		files = append(files, src.File)
+	}
+	if len(files) == 0 && wb.h.fsys != nil {
+		files = discoverRawDataFiles(wb.h.fsys)
+	}
+	return view.DataFileList(files), files
+}
+
+func discoverRawDataFiles(fsys fs.FS) []string {
+	var out []string
+	_ = fs.WalkDir(fsys, ".", func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		lower := strings.ToLower(p)
+		if strings.HasSuffix(lower, ".jsonl") || strings.HasSuffix(lower, ".jsonl.gz") ||
+			strings.HasSuffix(lower, ".ndjson") || strings.HasSuffix(lower, ".ndjson.gz") ||
+			strings.HasSuffix(lower, ".json") || strings.HasSuffix(lower, ".json.gz") {
+			out = append(out, p)
+			if len(out) >= 100 {
+				return fs.SkipAll
+			}
+		}
+		return nil
+	})
+	sort.Strings(out)
+	return out
+}
+
 func (wb *workbench) handleDataList(w http.ResponseWriter, r *http.Request) {
 	stream, err := datastar.RequestStream(w, r)
 	if err != nil {
@@ -34,21 +76,18 @@ func (wb *workbench) handleDataList(w http.ResponseWriter, r *http.Request) {
 
 	wb.h.mu.Lock()
 	isParquet := wb.h.sess.parquetCfg != nil
-	files := make([]string, 0, len(wb.h.sess.cfg.Sources))
-	for _, src := range wb.h.sess.cfg.Sources {
-		files = append(files, src.File)
-	}
+	filesFrag, files := wb.renderDataFilesLocked()
 	wb.h.mu.Unlock()
 
 	if isParquet {
 		_ = stream.Emit(datastar.Batch(
-			datastar.Elements(view.DataFileNotice("Parquet dataset loaded — browse tables in Schema and Facts.")),
+			datastar.Elements(filesFrag),
 			datastar.Elements(view.DataDetail("", 0, tag.New("p.text-light", html.Text("Parquet configs query columnar files directly; JSONL record inspection is not used.")))),
 		))
 		return
 	}
 
-	_ = stream.Emit(datastar.Elements(view.DataFileList(files)))
+	_ = stream.Emit(datastar.Elements(filesFrag))
 	if len(files) > 0 {
 		wb.emitDataFile(stream, files[0], 0, "")
 	}
@@ -104,26 +143,25 @@ func (wb *workbench) emitDataFile(stream datastar.Stream, file string, offset in
 	}
 
 	nextOffset := offset + len(rows)
-	selFile, selRow, selValid := wb.currentSelection()
+	wb.selMu.Lock()
+	selFile, selRow, selRecord, selValid := wb.selFile, wb.selRow, wb.selRecord, wb.selValid
+	wb.selMu.Unlock()
 
 	if offset == 0 {
-		// Two fragments: the row list, and the sibling Load More control —
-		// the control lives OUTSIDE the ul (view.DataBrowser's shell) so
-		// later appends can never bury it mid-list.
-		_ = stream.Emit(
+		events := []datastar.Event{
+			datastar.Elements(view.DataErrors(nil)),
 			datastar.Elements(view.DataTableBody(file, rows, selFile, selRow, selValid), datastar.Selector("#data-table-body")),
 			datastar.Elements(view.DataLoadMore(file, nextOffset, hasMore, filter)),
-		)
+		}
+		if selValid && selFile == file {
+			events = append(events, datastar.Elements(wb.renderSelectedDetail(selFile, selRow, selRecord)))
+		}
+		_ = stream.Emit(events...)
 		return
 	}
 
-	// Load More (offset > 0): append just the new rows into the existing
-	// list and replace the Load More control with a fresh one, rather than
-	// appending the whole DataTableBody fragment — that used to nest a
-	// duplicate #data-table-body <ul> inside itself and leave the stale
-	// (re-fetchable at the old offset) Load More button live alongside the
-	// new one (mirrors fact_browser.go's handleFacts).
 	_ = stream.Emit(
+		datastar.Elements(view.DataErrors(nil)),
 		datastar.Elements(view.DataRows(file, rows, selFile, selRow, selValid), datastar.Selector("#data-table-body"), datastar.Mode("append")),
 		datastar.Elements(view.DataLoadMore(file, nextOffset, hasMore, filter)),
 	)
@@ -226,16 +264,25 @@ func (wb *workbench) handleDataSelect(w http.ResponseWriter, r *http.Request) {
 	wb.selValid = true
 	wb.selMu.Unlock()
 
+	_ = stream.Emit(datastar.Elements(view.DataErrors(nil)))
 	_ = stream.Emit(datastar.Elements(view.DataRow(file, row, raw, true)))
-	// The previously selected row only needs unhighlighting if it's still
-	// rendered in the same file's table; a stale id from a different file
-	// won't match anything in the DOM, so patching it is a harmless no-op,
-	// but skipping the (row == row) case avoids overwriting the just-sent
-	// highlighted row with an unhighlighted one.
 	if prevValid && prevFile == file && prevRow != row {
 		_ = stream.Emit(datastar.Elements(view.DataRow(prevFile, prevRow, prevRecord, false)))
 	}
-	_ = stream.Emit(datastar.Elements(view.DataDetail(file, row, renderRecordDetail(raw))))
+	_ = stream.Emit(datastar.Elements(wb.renderSelectedDetail(file, row, raw)))
+}
+
+func (wb *workbench) renderSelectedDetail(file string, row int, raw string) html.Content {
+	wb.h.mu.Lock()
+	cfg := wb.h.sess.cfg
+	wb.h.mu.Unlock()
+	var extracted []string
+	if len(cfg.Sources) > 0 {
+		if lines, err := extractRecord(cfg, file, raw); err == nil {
+			extracted = lines
+		}
+	}
+	return view.DataDetailWithExtracted(file, row, extracted, renderRecordDetail(raw))
 }
 
 // renderRecordDetail builds the detail pane's body for one raw JSONL line:

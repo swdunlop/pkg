@@ -88,9 +88,6 @@ func TestHandleWhy_StructuralTree(t *testing.T) {
 		t.Fatal("no round-trippable smb_conn/3 fact in the mordor evaluation")
 	}
 
-	sub := wb.bus.Subscribe()
-	defer sub.Close()
-
 	req, err := http.NewRequest(http.MethodPost, srv.URL+"/why/smb_conn/3?fact="+url.QueryEscape(lit), nil)
 	if err != nil {
 		t.Fatalf("new request: %v", err)
@@ -100,9 +97,7 @@ func TestHandleWhy_StructuralTree(t *testing.T) {
 	if err != nil {
 		t.Fatalf("POST /why: %v", err)
 	}
-	readAll(t, resp)
-
-	out := collectWhyOutput(t, sub)
+	out := readAll(t, resp)
 	if !strings.Contains(out, "why-node") || !strings.Contains(out, "why-tree") {
 		t.Fatalf("why? must render a structural tree, not <pre> text:\n%s", out)
 	}

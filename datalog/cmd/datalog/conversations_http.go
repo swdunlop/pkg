@@ -68,19 +68,26 @@ func (wb *workbench) renderConversationPage(w http.ResponseWriter, active *conve
 	headerInfo := wb.renderHeaderInfo()
 	wb.h.mu.Unlock()
 
-	var transcript, composer html.Content
+	var convHeader, transcript, composer html.Content
+	hasAgent := wb.hasConfiguredAgent()
+	pageTitle := "Datalog Workbench"
 	if active != nil {
+		title := conversationTitle(*active)
+		if title != "" {
+			pageTitle = title + " · Datalog Workbench"
+		}
+		convHeader = view.ConversationHeader(active.ID, title, string(active.Mode))
 		transcript = view.Transcript(active.ID, wb.console.Render(active.ID)...)
-		composer = view.Composer(active.ID)
+		composer = view.ComposerFor(active.ID, string(active.Mode), hasAgent)
 	} else {
 		transcript = view.EmptyState()
 		composer = html.Group{}
 	}
 
 	page := view.Page{
-		Title:  "Datalog Workbench",
+		Title:  pageTitle,
 		Header: view.WorkbenchHeader(headerInfo, wb.renderStatusBar()),
-		Left:   view.ConversationPane(wb.renderRail(active), transcript, composer),
+		Left:   view.ConversationPaneWithHeader(wb.renderRail(active), convHeader, transcript, composer),
 		Right:  view.Browser(schemaPanel, rulesPanel, baseFacts, derivedFacts),
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -248,7 +255,7 @@ func (wb *workbench) handleConversationSend(w http.ResponseWriter, r *http.Reque
 	if err != nil {
 		done()
 		wb.consoleAppend(id, "error", html.Text(fmt.Sprintf(
-			"agent unavailable: %v — configure a model with --model (or KIT_MODEL / ~/.kit.yml) and restart serve", err)))
+			"agent unavailable: %v — configure a model with --model / --agent (or KIT_MODEL / ~/.kit.yml) and restart serve. Tip: prefix a Datalog query with '? ' to run it locally without an agent.", err)))
 		return
 	}
 
@@ -445,7 +452,7 @@ func renderSessionHistory(tm *kit.TreeManager) []historyEntry {
 				switch p := part.(type) {
 				case kit.LLMTextPart:
 					if p.Text != "" {
-						out = append(out, historyEntry{kind: "agent", content: html.Text(p.Text)})
+						out = append(out, historyEntry{kind: "agent", content: view.RenderMarkdown(p.Text)})
 					}
 				case kit.LLMReasoningPart:
 					if p.Text != "" {
@@ -496,7 +503,7 @@ func commandHistoryEntry(rec commandRecord) html.Content {
 	echo := queryEcho(marker + rec.Input)
 	if rec.Kind == "query" {
 		if blk, ok := parseSummarizedQuery(rec.Result); ok {
-			parts := html.Group{echo, resultBlock(blk)}
+			parts := html.Group{echo, resultBlockOpt(blk, false)}
 			if rs, err := parseUserProgram(ensureQueryTerminator(rec.Input)); err == nil && len(rs.Queries) > 0 {
 				parts = append(parts, linkRow("predicates", atomPredicateLinks(rs.Queries[0].Body)))
 			}
@@ -533,7 +540,7 @@ func parseSummarizedQuery(summary string) (queryResultBlock, bool) {
 	if strings.HasPrefix(second, "error:") {
 		return queryResultBlock{}, false
 	}
-	if second == "(no matches)" {
+	if second == "(no matches)" || second == "no results" {
 		return queryResultBlock{Query: qLine, Total: 0}, true
 	}
 	if second == "(true)" {
@@ -544,7 +551,8 @@ func parseSummarizedQuery(summary string) (queryResultBlock, bool) {
 	truncated := false
 	total := 0
 	for _, line := range lines[2:] {
-		if strings.HasPrefix(line, "... (") && strings.HasSuffix(line, " more rows)") {
+		if (strings.HasPrefix(line, "... (") && strings.HasSuffix(line, " more rows)")) ||
+			(strings.HasPrefix(line, "(") && strings.HasSuffix(line, "total, truncated)")) {
 			truncated = true
 			continue
 		}

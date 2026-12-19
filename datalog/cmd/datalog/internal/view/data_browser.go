@@ -70,14 +70,34 @@ func DataDetailEmpty() html.Content {
 // raw <pre> fallback otherwise — package main decides which). An empty file
 // renders the placeholder shell DataBrowser mounts.
 func DataDetail(file string, row int, body html.Content) html.Content {
+	return DataDetailWithExtracted(file, row, nil, body)
+}
+
+// DataDetailWithExtracted renders #data-detail with an optional collapsible
+// preview of the facts the current schema extracts from this record, plus a
+// compact toolbar noting that this row is the active `!` eval target.
+func DataDetailWithExtracted(file string, row int, extracted []string, body html.Content) html.Content {
 	div := tag.New("div#data-detail")
 	if file == "" {
 		return div.Add(body)
 	}
-	return div.Add(
+	head := tag.New("div.detail-head",
 		tag.New("p.detail-heading", html.Text(fmt.Sprintf("%s · record %d", file, row))),
-		body,
+		tag.New("span.badge[title=Selected target for ! expr probes in Facts conversations]", html.Text("! target")),
+		tag.New("button.why-toggle-all[type=button][data-toggle-details=#data-detail .json-tree]", html.Text("Collapse all")),
 	)
+	div = div.Add(head)
+	if len(extracted) > 0 {
+		items := make([]html.Content, len(extracted))
+		for i, line := range extracted {
+			items[i] = tag.New("li", tag.New("code", html.Text(line)))
+		}
+		div = div.Add(tag.New("details.extracted-preview",
+			tag.New("summary", html.Text(fmt.Sprintf("Extracted facts (%d)", len(extracted)))),
+			tag.New("ul.unstyled", items...),
+		))
+	}
+	return div.Add(body)
 }
 
 // JSONTree renders a decoded JSON value with collapsible nesting: objects
@@ -236,7 +256,7 @@ func DataLoadMore(file string, nextOffset int, hasMore bool, filter string) html
 		ActionButton.
 			Set("data-on:click", fmt.Sprintf("@get('/data/%s?offset=%d&filter=%s')",
 				pathEscape(file), nextOffset, url.QueryEscape(filter))).
-			Add(html.Text("Load More")),
+			Add(html.Text(fmt.Sprintf("Load More (showing %d+)", nextOffset))),
 	)
 }
 
@@ -268,6 +288,11 @@ func DataRows(file string, rows []DataRowInfo, selFile string, selRow int, selVa
 // (wb.selFile/selRow/selValid) so the tested row renders highlighted even
 // across a file reload or Load More.
 func DataTableBody(file string, rows []DataRowInfo, selFile string, selRow int, selValid bool) html.Content {
+	if len(rows) == 0 {
+		return tag.New("ul.unstyled#data-table-body",
+			tag.New("li.data-empty.text-light", html.Text("No matching records")),
+		)
+	}
 	children := make([]html.Content, 0, len(rows))
 	for _, r := range rows {
 		selected := selValid && selFile == file && selRow == r.Index

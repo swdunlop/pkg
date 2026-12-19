@@ -275,7 +275,7 @@ func WhyButton(name string, arity int, factLiteral string) html.Content {
 	// #why-output div already sits where the result will land, so the
 	// viewport is right when the patch morphs it.
 	return tag.New("button.action.why").
-		Set("data-on:click", "@post('"+href+"'); document.getElementById('why-output')?.scrollIntoView()").
+		Set("data-on:click", "@post('"+href+"')").
 		Add(html.Text("why?"))
 }
 
@@ -285,7 +285,7 @@ func WhyButton(name string, arity int, factLiteral string) html.Content {
 func WhyButtonWithKey(name string, arity int, factKey uint64, displayLiteral string) html.Content {
 	href := fmt.Sprintf("/why/%s/%d?key=%x&fact=%s", name, arity, factKey, url.QueryEscape(displayLiteral))
 	return tag.New("button.action.why").
-		Set("data-on:click", "@post('"+href+"'); document.getElementById('why-output')?.scrollIntoView()").
+		Set("data-on:click", "@post('"+href+"')").
 		Add(html.Text("why?"))
 }
 
@@ -293,7 +293,7 @@ func WhyButtonWithKey(name string, arity int, factKey uint64, displayLiteral str
 // the summary shows a truncated canonical JSON preview, the body a full
 // pretty-printed <pre> block.
 func CompositeDetail(summary, full string) html.Content {
-	return tag.New("details",
+	return tag.New("details.composite-detail",
 		tag.New("summary", html.Text(summary)),
 		tag.New("pre", html.Text(full)),
 	)

@@ -45,10 +45,12 @@ func RulesPanel(groups []RuleGroupItem) html.Content {
 }
 
 func ruleGroupRow(g RuleGroupItem) html.Content {
+	key := fmt.Sprintf("%s/%d", g.Head, g.Arity)
 	row := tag.New("div.predicate-row").
+		Set("data-rule-key", key).
 		Set("data-on:click", fmt.Sprintf("@get('/rules/%s/%d')", g.Head, g.Arity)).
 		Add(
-			html.Text(fmt.Sprintf("%s/%d", g.Head, g.Arity)),
+			html.Text(key),
 		)
 	if g.HasLattice {
 		row = row.Add(tag.New("span.badge", html.Text("lattice")))
@@ -102,7 +104,10 @@ func RuleGroupDetail(info RuleGroupDetailInfo) html.Content {
 		tag.New("span.count", html.Text(fmt.Sprintf("%d facts", info.Facts))),
 		tag.New("code.rule-detail-file", html.Text(fmt.Sprintf("%s · rev %d", info.File, info.Revision))),
 	)
-	root := tag.New("div#rule-group-detail").Add(head)
+	root := tag.New("div#rule-group-detail").
+		Set("data-head", info.Head).
+		Set("data-arity", fmt.Sprintf("%d", info.Arity)).
+		Add(head)
 	for _, s := range info.Statements {
 		stmt := tag.New("div.rule-statement")
 		if s.Doc != "" {

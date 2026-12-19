@@ -36,15 +36,44 @@ type RailItem struct {
 // conversation's transcript and composer. transcript and composer may be
 // the EmptyState pair when no conversation is selected.
 func ConversationPane(rail, transcript, composer html.Content) html.Content {
+	return ConversationPaneWithHeader(rail, nil, transcript, composer)
+}
+
+// ConversationPaneWithHeader renders the left half with an optional active-
+// conversation header bar above the transcript (title, mode badge, and subtle
+// ? / ! syntax hint so solo querying is discoverable even when the rail is
+// collapsed).
+func ConversationPaneWithHeader(rail, header, transcript, composer html.Content) html.Content {
+	main := tag.New("div#conv-main")
+	if header != nil {
+		main = main.Add(header)
+	}
+	main = main.Add(
+		transcript,
+		tag.New("button#scroll-latest[type=button][hidden]", html.Text("↓ Latest")),
+		composer,
+	)
 	return tag.New("section#conversations").
 		Set("data-signals", `{prompt: ''}`).
+		Add(rail, main)
+}
+
+// ConversationHeader renders the slim active-conversation header inside
+// #conv-main: conversation title, mode badge, and a subtle command hint.
+func ConversationHeader(convID, title, mode string) html.Content {
+	if title == "" {
+		title = "untitled"
+	}
+	hint := "? pred(X, Y)? to query · Shift+Enter newline"
+	if mode == "facts" {
+		hint = "? query · ! expr against selected Data row · Shift+Enter newline"
+	}
+	return tag.New("div.conv-header").
+		Set("data-conv-id", convID).
 		Add(
-			rail,
-			tag.New("div#conv-main",
-				transcript,
-				tag.New("button#scroll-latest[type=button][hidden]", html.Text("↓ Latest")),
-				composer,
-			),
+			tag.New("span.conv-header-title", html.Text(title)),
+			tag.New("span.badge.mode-"+mode, html.Text(mode)),
+			tag.New("span.conv-header-hint", html.Text(hint)),
 		)
 }
 
@@ -119,35 +148,44 @@ func LogSelector(id string) string { return "#log-" + id }
 // a hint pointing at the rail's mode picker.
 func EmptyState() html.Content {
 	return tag.New("div.transcript.empty#conv-empty",
-		tag.New("p.text-light", html.Text("No conversation selected — start one from the rail: Query to investigate, Rules to author rules, Facts to map JSONL into facts.")),
+		tag.New("p.text-light", html.Text("No conversation selected — start one from the rail: Query to investigate (or run local ? queries without an agent), Rules to author rules, Facts to map JSONL into facts.")),
 	)
 }
 
-// Composer renders the active conversation's input: a chat-style composer
-// (the send control is a round icon button inside the textarea's
-// bottom-right corner). The button is one control with three faces off the
-// shared $busy mutex:
-//
-//   - idle: ↑ posts the prompt to this conversation's send endpoint
-//   - this conversation's turn running: ■ posts /cancel — no spinner ring;
-//     the activity line beside it is the pane's one running indicator
-//   - anything else busy (another conversation's turn, run/apply): disabled
-//
-// Enter sends (guarded on !$busy so it cannot double-fire mid-turn),
-// Shift+Enter inserts a newline via the browser's default behavior.
+// Composer renders the active conversation's input with the default
+// agent-enabled placeholder (kept for tests).
 func Composer(convID string) html.Content {
+	return ComposerFor(convID, "", true)
+}
+
+// ComposerFor renders the active conversation's input with a mode- and
+// agent-aware placeholder so solo users immediately see `?` / `!` syntax.
+func ComposerFor(convID, mode string, hasAgent bool) html.Content {
 	own := "($busy === 'agent' || $busy === 'query') && $busyConv === '" + convID + "'"
+	placeholder := "Ask the agent or type ? predicate(X, Y)?…"
+	switch {
+	case !hasAgent && mode == "facts":
+		placeholder = "? query or ! expr against selected Data row (no agent configured)"
+	case !hasAgent:
+		placeholder = "? predicate(X, Y)? to query (no agent configured)"
+	case mode == "facts":
+		placeholder = "Ask the agent, ? query, or ! expr against selected Data row…"
+	}
 	return tag.New("div#composer",
 		activityLine(convID),
 		turnElsewhereNote(convID),
 		tag.New("div.prompt-box",
-			tag.New("textarea#prompt[rows=3][placeholder=Ask the agent…]").
+			tag.New("textarea#prompt[rows=2]").
+				Set("placeholder", placeholder).
+				Set("aria-label", "Prompt or Datalog query").
+				Set("data-conv-id", convID).
 				Set("spellcheck", "false").
 				Set("data-bind:prompt").
 				Set("data-on:keydown", "evt.key === 'Enter' && !evt.shiftKey && !evt.isComposing && (evt.preventDefault(), !$busy && @post('/c/"+convID+"/send'))"),
 			tag.New("button#send").
 				Set("data-attr:disabled", "$busy && !("+own+")").
 				Set("data-attr:title", own+" ? 'stop the running job' : 'send'").
+				Set("data-attr:aria-label", own+" ? 'Stop running job' : 'Send'").
 				Set("data-text", own+" ? '■' : '↑'").
 				Set("data-on:click", own+" ? @post('/cancel') : @post('/c/"+convID+"/send')").
 				Add(html.Text("↑")),

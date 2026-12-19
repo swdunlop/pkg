@@ -154,22 +154,23 @@ func (wb *workbench) handleWhy(w http.ResponseWriter, r *http.Request) {
 	factText := r.URL.Query().Get("fact")
 	factKey := r.URL.Query().Get("key")
 
-	if _, err := datastar.RequestStream(w, r); err != nil {
+	stream, err := datastar.RequestStream(w, r)
+	if err != nil {
 		return
 	}
 
 	if arityErr != nil {
-		wb.publishWhyError("why: invalid arity in request path")
+		wb.emitWhyError(stream, "why: invalid arity in request path")
 		return
 	}
 	if factKey == "" {
 		fact, err := parseFactStatement(factText)
 		if err != nil {
-			wb.publishWhyError("why: " + err.Error())
+			wb.emitWhyError(stream, "why: "+err.Error())
 			return
 		}
 		if fact.Name != name || len(fact.Terms) != arity {
-			wb.publishWhyError("why: fact does not match the row's predicate/arity")
+			wb.emitWhyError(stream, "why: fact does not match the row's predicate/arity")
 			return
 		}
 	}
@@ -177,17 +178,9 @@ func (wb *workbench) handleWhy(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := wb.h.evalContext(r.Context())
 	defer cancel()
 
-	// Reuse mcpHandlers.explainDerivation wholesale — same
-	// lock-free-Transform/writeback split as query
-	// (h.lockedSnapshot/h.cacheDerivedQuery), same cache-beside-generation
-	// discipline. A browser "why?" click and an agent's explain tool call
-	// are the same operation on the same session, matching every other
-	// workbench action's "one pipeline, N frontends" rule (serve.go); the
-	// browser renders the structured Derivation (phase 4's why? expansion)
-	// where the tool renders its text form.
 	d, err := wb.h.explainDerivation(ctx, explainInput{Fact: factText, FactKey: factKey})
 	if err != nil {
-		wb.publishWhyError("why: " + err.Error())
+		wb.emitWhyError(stream, "why: "+err.Error())
 		return
 	}
 	label := factText
@@ -197,7 +190,7 @@ func (wb *workbench) handleWhy(w http.ResponseWriter, r *http.Request) {
 	wb.h.mu.Lock()
 	root := wb.whyNode(d)
 	wb.h.mu.Unlock()
-	wb.bus.Publish(datastar.Elements(view.WhyOutput(view.WhyTree(label, root))))
+	_ = stream.Emit(datastar.Elements(view.WhyOutput(view.WhyTree(label, root))))
 }
 
 // whyNode converts one seminaive.Derivation step into the view's WhyNode,
@@ -248,11 +241,11 @@ func factDisplayLiteral(f datalog.Fact) string {
 	return buf.String()
 }
 
-// publishWhyError renders a why? failure into the Facts tab's #why-output
-// surface on every open page — the same div a success replaces, so only
-// one why? outcome shows at a time.
-func (wb *workbench) publishWhyError(msg string) {
-	wb.bus.Publish(datastar.Elements(view.WhyOutput(view.WhyError(msg))))
+// emitWhyError renders a why? failure into the caller's #why-output surface
+// directly over the request's SSE stream so one tab's click never hijacks
+// another open browser tab.
+func (wb *workbench) emitWhyError(stream datastar.Stream, msg string) {
+	_ = stream.Emit(datastar.Elements(view.WhyOutput(view.WhyError(msg))))
 }
 
 // renderFactRow renders one fact's terms: scalars via constantToJSON's
@@ -437,11 +430,14 @@ func compositeDetail(c *datalog.Composite) html.Content {
 func (wb *workbench) publishSessionChanged() {
 	base, derived := renderPredicates(wb.h.sess, wb.isLoading())
 	schema, rules := wb.renderBrowserPanels()
+	dataFiles, _ := wb.renderDataFilesLocked()
 	wb.bus.Publish(datastar.Batch(
 		datastar.Elements(base),
 		datastar.Elements(derived),
 		datastar.Elements(schema),
 		datastar.Elements(rules),
+		datastar.Elements(dataFiles),
+		datastar.Elements(view.WhyOutput(nil)),
 	))
 }
 

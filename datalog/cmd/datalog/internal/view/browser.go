@@ -42,6 +42,7 @@ func browserTabBar() html.Content {
 
 func browserTabButton(tabName, label string) html.Content {
 	return tag.New("button.browser-tab").
+		Set("data-tab", tabName).
 		Set("data-on:click", "$_browserTab = '"+tabName+"'").
 		Set("data-class:active", "$_browserTab === '"+tabName+"'").
 		Add(html.Text(label))
@@ -66,10 +67,21 @@ func factsPanel(baseFacts, derivedFacts html.Content) html.Content {
 
 // WhyOutput renders the #why-output fragment the Facts tab's why? buttons
 // patch (fact_browser.go's handleWhy): a WhyTree (why_tree.go's structural
-// derivation rendering) on success. An error replaces the same div, so only
-// one why? result shows at a time.
+// derivation rendering) on success, wrapped with a close control. When content
+// is nil, an empty #why-output is emitted (hidden via `#why-output:empty`).
 func WhyOutput(content html.Content) html.Content {
-	return tag.New("div#why-output").Add(content)
+	if content == nil {
+		return tag.New("div#why-output")
+	}
+	return tag.New("div#why-output").Add(
+		tag.New("div.why-toolbar",
+			tag.New("button.why-toggle-all[type=button][data-toggle-details=#why-output]", html.Text("Collapse all")),
+			tag.New("button.why-close[type=button][title=Close explanation][aria-label=Close explanation]").
+				Set("onclick", "document.getElementById('why-output').replaceChildren()").
+				Add(html.Text("✕")),
+		),
+		content,
+	)
 }
 
 // WhyError is the failed why? rendering.

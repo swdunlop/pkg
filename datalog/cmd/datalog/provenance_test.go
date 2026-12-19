@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"strings"
 	"testing"
-	"time"
 
 	"swdunlop.dev/pkg/datalog"
 )
@@ -389,39 +388,17 @@ func applyTestRules(t *testing.T, wb *workbench, rulesText string) {
 	wb.h.sess.derivedProv = prov
 }
 
-// collectWhyOutput drains sub until an event morphing #why-output arrives
-// (or the deadline passes), returning its rendered SSE text.
-func collectWhyOutput(t *testing.T, sub *subscriber) string {
-	t.Helper()
-	deadline := time.After(5 * time.Second)
-	for {
-		select {
-		case ev := <-sub.Events():
-			if out := renderEvent(ev); strings.Contains(out, "why-output") {
-				return out
-			}
-		case <-deadline:
-			t.Fatal("timed out waiting for a #why-output event on the bus")
-			return ""
-		}
-	}
-}
-
 // -- Fact Browser "why?" affordance (HTTP) -----------------------------------
 
 // TestHandleWhy_RendersExplanationIntoWhyOutput drives the "why?" button's
 // actual HTTP target end to end: POST /why/{predicate}/{arity}?fact=<literal>
-// must publish a rendered derivation tree into the Facts tab's #why-output
-// surface (view.WhyOutput) over the bus.
+// must emit a rendered derivation tree into the caller's #why-output surface.
 func TestHandleWhy_RendersExplanationIntoWhyOutput(t *testing.T) {
 	wb := newTestWorkbench(t, t.TempDir(), "", nil, "test-token")
 	srv := startTestServer(wb)
 	defer srv.Close()
 
 	applyTestRules(t, wb, "event(\"h1\").\nderived(X) :- event(X).\n")
-
-	sub := wb.bus.Subscribe()
-	defer sub.Close()
 
 	req, err := http.NewRequest(http.MethodPost, srv.URL+`/why/derived/1?fact=`+`derived("h1")`, nil)
 	if err != nil {
@@ -433,9 +410,8 @@ func TestHandleWhy_RendersExplanationIntoWhyOutput(t *testing.T) {
 		t.Fatalf("POST /why: %v", err)
 	}
 	defer whyResp.Body.Close()
-	io.Copy(io.Discard, whyResp.Body)
-
-	out := collectWhyOutput(t, sub)
+	rawOut, _ := io.ReadAll(whyResp.Body)
+	out := string(rawOut)
 	if !strings.Contains(out, `derived(&quot;h1&quot;)`) && !strings.Contains(out, `derived("h1")`) {
 		t.Fatalf("expected the derived fact in the rendered tree: %s", out)
 	}
@@ -453,9 +429,6 @@ func TestHandleWhy_UnknownFactRendersError(t *testing.T) {
 
 	applyTestRules(t, wb, "event(\"h1\").\nderived(X) :- event(X).\n")
 
-	sub := wb.bus.Subscribe()
-	defer sub.Close()
-
 	req, err := http.NewRequest(http.MethodPost, srv.URL+`/why/derived/1?fact=`+`derived("nope")`, nil)
 	if err != nil {
 		t.Fatalf("new request: %v", err)
@@ -466,9 +439,8 @@ func TestHandleWhy_UnknownFactRendersError(t *testing.T) {
 		t.Fatalf("POST /why: %v", err)
 	}
 	defer whyResp.Body.Close()
-	io.Copy(io.Discard, whyResp.Body)
-
-	out := collectWhyOutput(t, sub)
+	rawOut, _ := io.ReadAll(whyResp.Body)
+	out := string(rawOut)
 	if !strings.Contains(out, "no such derived fact") {
 		t.Fatalf("expected a not-found error in #why-output: %s", out)
 	}

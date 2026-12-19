@@ -163,6 +163,7 @@ func (wb *workbench) runComposerQuery(convID, convName, input string) (html.Cont
 	defer cancel()
 
 	parts := html.Group{echo}
+	multiQuery := len(ruleset.Queries) > 1
 	var summary strings.Builder
 	for i := range ruleset.Queries {
 		q := ruleset.Queries[i]
@@ -188,7 +189,7 @@ func (wb *workbench) runComposerQuery(convID, convName, input string) (html.Cont
 				parts = append(parts, commandError(outcome.Block.Err))
 				fmt.Fprintf(&summary, "%s\nerror: %s\n", q.String(), outcome.Block.Err)
 			} else {
-				parts = append(parts, resultBlock(outcome.Block),
+				parts = append(parts, resultBlockOpt(outcome.Block, multiQuery),
 					linkRow("predicates", atomPredicateLinks(q.Body)))
 				summarizeQueryBlock(&summary, outcome.Block)
 			}
@@ -246,7 +247,9 @@ func (wb *workbench) runComposerExpr(mode conversationMode, input string) (html.
 	}
 
 	var record any
-	if err := json.Unmarshal([]byte(raw), &record); err != nil {
+	dec := json.NewDecoder(strings.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&record); err != nil {
 		return fail(fmt.Sprintf("selected record in %s is not valid JSON: %v", file, err))
 	}
 

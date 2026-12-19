@@ -182,7 +182,7 @@ declarations:
 	if !strings.Contains(joined, "h0") {
 		t.Fatalf("expected the subdirectory file's row content in the response, got:\n%s", joined)
 	}
-	if strings.Contains(joined, "data-error") && strings.Contains(joined, "li") {
+	if strings.Contains(joined, "<ul id='data-error' class='errors'><li>") {
 		t.Fatalf("subdirectory file selection produced an error fragment:\n%s", joined)
 	}
 }

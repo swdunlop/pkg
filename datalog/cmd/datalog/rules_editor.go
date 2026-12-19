@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -107,7 +108,7 @@ func renderQueryResult(queryText string, vars []string, rows [][]datalog.Constan
 	for i, row := range rows {
 		cells := make([]string, len(row))
 		for j, c := range row {
-			cells[j] = fmt.Sprint(constantToJSON(c))
+			cells[j] = formatQueryCell(c)
 		}
 		out[i] = cells
 	}
@@ -120,18 +121,49 @@ func renderQueryResult(queryText string, vars []string, rows [][]datalog.Constan
 	}
 }
 
-func resultBlock(b queryResultBlock) html.Content {
-	heading := tag.New("p.query-text", html.Text(strings.TrimSpace(b.Query)))
-	if b.Err != "" {
-		return tag.New("div.result-block", heading, tag.New("ul.errors", tag.New("li", html.Text(b.Err))))
+// formatQueryCell renders one Datalog constant cleanly for transcript result
+// tables and TSV export: Null -> "null", *Composite -> compact JSON, String ->
+// raw text, and exact decimal formatting for Integer/Uint/Float/Bool/ID.
+func formatQueryCell(c datalog.Constant) string {
+	switch v := c.(type) {
+	case nil, datalog.Null:
+		return "null"
+	case datalog.String:
+		return string(v)
+	case *datalog.Composite:
+		if b, err := json.Marshal(v); err == nil {
+			return string(b)
+		}
+		return v.String()
+	default:
+		return c.String()
 	}
-	return tag.New("div.result-block", heading, resultTable(b))
 }
 
-// resultTable renders b's variable-named table and truncation note — shared
-// between the editor's result blocks and the agent transcript's query
-// entries, which supply their own headings.
+func resultBlock(b queryResultBlock) html.Content {
+	return resultBlockOpt(b, true)
+}
+
+func resultBlockOpt(b queryResultBlock, showHeading bool) html.Content {
+	var parts []html.Content
+	if showHeading {
+		parts = append(parts, tag.New("p.query-text", html.Text(strings.TrimSpace(b.Query))))
+	}
+	if b.Err != "" {
+		parts = append(parts, tag.New("ul.errors", tag.New("li", html.Text(b.Err))))
+		return tag.New("div.result-block", parts...)
+	}
+	parts = append(parts, resultTable(b))
+	return tag.New("div.result-block", parts...)
+}
+
+// resultTable renders b's variable-named table, row count / empty notice, and
+// Copy TSV affordance — shared between composer queries and agent tool output.
 func resultTable(b queryResultBlock) html.Content {
+	if len(b.Rows) == 0 {
+		return tag.New("p.query-empty.text-light", html.Text("0 results"))
+	}
+
 	header := make([]html.Content, len(b.Vars))
 	for i, v := range b.Vars {
 		header[i] = tag.New("th", html.Text(v))
@@ -145,16 +177,23 @@ func resultTable(b queryResultBlock) html.Content {
 		rows[i] = tag.New("tr", cells...)
 	}
 
-	var note html.Content = html.Group{}
-	if b.Truncated {
-		note = tag.New("p.truncated", html.Text(fmt.Sprintf("showing %d of %d rows", len(b.Rows), b.Total)))
+	countLabel := fmt.Sprintf("%d rows", len(b.Rows))
+	if len(b.Rows) == 1 {
+		countLabel = "1 row"
 	}
+	if b.Truncated {
+		countLabel = fmt.Sprintf("showing %d of %d rows", len(b.Rows), b.Total)
+	}
+	meta := tag.New("div.table-meta",
+		tag.New("span.truncated", html.Text(countLabel)),
+		tag.New("button.copy-tsv[type=button][title=Copy table as TSV]", html.Text("Copy TSV")),
+	)
 
-	return html.Group{
+	return tag.New("div.query-table-wrap",
 		tag.New("table",
 			tag.New("thead", tag.New("tr", header...)),
 			tag.New("tbody", rows...),
 		),
-		note,
-	}
+		meta,
+	)
 }
