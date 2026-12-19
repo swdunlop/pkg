@@ -4,7 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
-	"math/bits"
+	"math/big"
 
 	"swdunlop.dev/pkg/datalog"
 	"swdunlop.dev/pkg/datalog/internal/interned"
@@ -118,6 +118,7 @@ func (ev *evaluator) evalAggregates(ctx context.Context, aggRules []syntax.Aggre
 		}
 
 		groups := map[uint64][]*aggGroup{}
+		var groupOrder []*aggGroup
 		noDelta := interned.InternedFactSet{}
 		noEmitted := interned.InternedFactSet{}
 		var sub interned.VarSub
@@ -134,6 +135,7 @@ func (ev *evaluator) evalAggregates(ctx context.Context, aggRules []syntax.Aggre
 			if g == nil {
 				g = &aggGroup{keyVals: extractGroupKey(vs, groupByIdx)}
 				groups[gk] = append(bucket, g)
+				groupOrder = append(groupOrder, g)
 			}
 			g.count++
 			if ar.Kind != syntax.AggCount {
@@ -172,56 +174,59 @@ func (ev *evaluator) evalAggregates(ctx context.Context, aggRules []syntax.Aggre
 			return result, err
 		}
 
-		// Compute aggregate for each group, sampling ctx via the evaluator's
-		// shared countStep -- the same mechanism the join scans in
-		// evalBodyRecursiveV and matchesAnyV use -- rather than a second,
-		// independent per-group counter.
-		for _, bucket := range groups {
-			for _, g := range bucket {
-				ev.countStep()
+		// Compute aggregate for each group in deterministic insertion order,
+		// sampling ctx via the evaluator's shared countStep -- the same
+		// mechanism the join scans in evalBodyRecursiveV and matchesAnyV use --
+		// rather than a second, independent per-group counter.
+		for _, g := range groupOrder {
+			ev.countStep()
 
-				aggResultID, err := computeGroupAggregate(
-					ar.Kind, aggVarName, aggIsConst, g.values, g.count, ev.dict,
-				)
-				if err != nil {
-					return result, fmt.Errorf("aggregate %s: %w", ar.Kind, err)
-				}
+			aggResultID, hasResult, err := computeGroupAggregate(
+				ar.Kind, aggVarName, aggIsConst, g.values, g.count, ev.dict,
+			)
+			if err != nil {
+				return result, fmt.Errorf("aggregate %s: %w", ar.Kind, err)
+			}
+			if !hasResult {
+				// Group contained only Null values for min/max: omit tuple,
+				// matching .lattice min/max Null-skipping semantics.
+				continue
+			}
 
-				// The group's InternedSub is materialized exactly once per
-				// output group here, not once per input body solution.
-				// checkAggRuleSafety (engine.go) already rejects a
-				// body-bound ResultVar at compile time, so appending the
-				// result binding last can never be shadowed by a same-named
-				// body binding.
-				resultSub := make(interned.InternedSub, 0, len(groupByVars)+1)
-				for i, name := range groupByVars {
-					resultSub = append(resultSub, interned.InternedSubEntry{Name: name, Value: g.keyVals[i]})
-				}
-				resultSub = append(resultSub, interned.InternedSubEntry{Name: string(ar.ResultVar), Value: aggResultID})
+			// The group's InternedSub is materialized exactly once per
+			// output group here, not once per input body solution.
+			// checkAggRuleSafety (engine.go) already rejects a
+			// body-bound ResultVar at compile time, so appending the
+			// result binding last can never be shadowed by a same-named
+			// body binding.
+			resultSub := make(interned.InternedSub, 0, len(groupByVars)+1)
+			for i, name := range groupByVars {
+				resultSub = append(resultSub, interned.InternedSubEntry{Name: name, Value: g.keyVals[i]})
+			}
+			resultSub = append(resultSub, interned.InternedSubEntry{Name: string(ar.ResultVar), Value: aggResultID})
 
-				if fact, ok := interned.GroundCompiled(head, resultSub); ok {
-					result.Add(fact)
-					// Counted against the same shared limit evalRules' emit
-					// closure uses (see checkFactLimit): one aggregate-produced
-					// fact per output group, so WithFactLimit applies to
-					// aggregate strata too, not just plain-rule fixpoints.
-					ev.checkFactLimit()
-					// Record the aggregate witness at the same point evalRules'
-					// emit closure records a plain witness: right after the
-					// fact is known to be genuinely produced (GroundCompiled
-					// succeeded). One aggregate fact per group (this loop
-					// never revisits a group), so there is no first-witness
-					// race to guard against the way recorder.record's map
-					// check guards evalRules' iterative re-derivation.
-					if ev.rec != nil {
-						fk := interned.InternedFactHash(fact)
-						ev.rec.record(fk, witness{
-							rule:       flatIdx,
-							isAgg:      true,
-							groupCount: g.count,
-							sample:     g.samples,
-						})
-					}
+			if fact, ok := interned.GroundCompiled(head, resultSub); ok {
+				result.Add(fact)
+				// Counted against the same shared limit evalRules' emit
+				// closure uses (see checkFactLimit): one aggregate-produced
+				// fact per output group, so WithFactLimit applies to
+				// aggregate strata too, not just plain-rule fixpoints.
+				ev.checkFactLimit()
+				// Record the aggregate witness at the same point evalRules'
+				// emit closure records a plain witness: right after the
+				// fact is known to be genuinely produced (GroundCompiled
+				// succeeded). One aggregate fact per group (this loop
+				// never revisits a group), so there is no first-witness
+				// race to guard against the way recorder.record's map
+				// check guards evalRules' iterative re-derivation.
+				if ev.rec != nil {
+					fk := interned.InternedFactHash(fact)
+					ev.rec.record(fk, witness{
+						rule:       flatIdx,
+						isAgg:      true,
+						groupCount: g.count,
+						sample:     g.samples,
+					})
 				}
 			}
 		}
@@ -295,119 +300,79 @@ func computeGroupAggregate(
 	kind syntax.AggregateKind,
 	aggVarName string, aggIsConst bool,
 	values []uint64, count int, dict *interned.Dict,
-) (uint64, error) {
+) (uint64, bool, error) {
 	switch kind {
 	case syntax.AggCount:
-		return dict.Intern(int64(count)), nil
+		return dict.Intern(int64(count)), true, nil
 
 	case syntax.AggSum:
-		// Track exact sum across int64, uint64, and float64.
-		// mode: 0 = int64, 1 = uint64 (used once a uint64 operand appears or
-		// non-negative int64 sum stays unsigned), 2 = float64.
+		// Accumulate integer terms exactly (fast-path int64, falling back to
+		// big.Int on intermediate overflow or uint64 operands) and accumulate
+		// float64 terms separately so sum is independent of row order:
+		//   - [MaxInt64, 10, -20] yields MaxInt64-10 in any order.
+		//   - [MaxInt64, 10, 0.5] promotes to float64 in any order.
+		//   - pure int64 sums whose final total exceeds int64 return errInt64Overflow.
+		//   - sums with uint64 operands allow [MinInt64, MaxUint64] and return
+		//     errUint64Overflow when > MaxUint64.
 		var sumInt int64
-		var sumUint uint64
+		var bigSum, tmp big.Int
 		var sumFloat float64
-		mode := 0
+		var usedBig, hasUint, hasFloat bool
+
 		for _, id := range values {
 			val, err := resolveInternedAggValue(id, dict, "sum", aggVarName, aggIsConst)
 			if err != nil {
-				return 0, err
+				return 0, false, err
 			}
 			switch v := val.(type) {
 			case int64:
-				switch mode {
-				case 0:
+				if !usedBig {
 					next, overflow := addInt64Checked(sumInt, v)
-					if overflow {
-						// Route through the shared errInt64Overflow reason so
-						// both arithmetic paths (is-expressions via applyBinOp
-						// and AggSum here) report one overflow contract and
-						// errors.Is(err, errInt64Overflow) holds for either.
-						return 0, fmt.Errorf("sum: %w: %d + %d", errInt64Overflow, sumInt, v)
+					if !overflow {
+						sumInt = next
+						continue
 					}
-					sumInt = next
-				case 1:
-					if v >= 0 {
-						next, carry := bits.Add64(sumUint, uint64(v), 0)
-						if carry != 0 {
-							return 0, fmt.Errorf("sum: %w: %d + %d", errInt64Overflow, sumUint, v)
-						}
-						sumUint = next
-					} else {
-						absV := uint64(-(v + 1)) + 1
-						if sumUint >= absV {
-							sumUint -= absV
-						} else {
-							diff := absV - sumUint
-							if diff == uint64(math.MaxInt64)+1 {
-								sumInt = math.MinInt64
-							} else {
-								sumInt = -int64(diff)
-							}
-							mode = 0
-						}
-					}
-				case 2:
-					sumFloat += float64(v)
+					bigSum.SetInt64(sumInt)
+					usedBig = true
 				}
+				bigSum.Add(&bigSum, tmp.SetInt64(v))
 			case uint64:
-				switch mode {
-				case 0:
-					if sumInt >= 0 {
-						next, carry := bits.Add64(uint64(sumInt), v, 0)
-						if carry != 0 {
-							return 0, fmt.Errorf("sum: %w: %d + %d", errInt64Overflow, sumInt, v)
-						}
-						sumUint = next
-						mode = 1
-					} else {
-						absSum := uint64(-(sumInt + 1)) + 1
-						if v >= absSum {
-							sumUint = v - absSum
-							mode = 1
-						} else {
-							diff := absSum - v
-							if diff == uint64(math.MaxInt64)+1 {
-								sumInt = math.MinInt64
-							} else {
-								sumInt = -int64(diff)
-							}
-						}
-					}
-				case 1:
-					next, carry := bits.Add64(sumUint, v, 0)
-					if carry != 0 {
-						return 0, fmt.Errorf("sum: %w: %d + %d", errInt64Overflow, sumUint, v)
-					}
-					sumUint = next
-				case 2:
-					sumFloat += float64(v)
+				hasUint = true
+				if !usedBig {
+					bigSum.SetInt64(sumInt)
+					usedBig = true
 				}
+				bigSum.Add(&bigSum, tmp.SetUint64(v))
 			case float64:
-				if mode == 0 {
-					// Promote to float64, converting the running int64 total.
-					// This conversion may itself lose precision for very
-					// large accumulated sums; that's acceptable and matches
-					// ordinary float semantics once a float is involved.
-					sumFloat = float64(sumInt)
-					mode = 2
-				} else if mode == 1 {
-					sumFloat = float64(sumUint)
-					mode = 2
-				}
+				hasFloat = true
 				sumFloat += v
 			default:
-				return 0, fmt.Errorf("cannot sum non-numeric value: %v", val)
+				return 0, false, fmt.Errorf("cannot sum non-numeric value: %v", val)
 			}
 		}
-		switch mode {
-		case 0:
-			return dict.Intern(sumInt), nil
-		case 1:
-			return dict.Intern(sumUint), nil
-		default:
-			return dict.Intern(sumFloat), nil
+
+		if hasFloat {
+			var intAsFloat float64
+			if usedBig {
+				intAsFloat, _ = new(big.Float).SetInt(&bigSum).Float64()
+			} else {
+				intAsFloat = float64(sumInt)
+			}
+			return dict.Intern(intAsFloat + sumFloat), true, nil
 		}
+		if !usedBig {
+			return dict.Intern(sumInt), true, nil
+		}
+		if bigSum.IsInt64() {
+			return dict.Intern(bigSum.Int64()), true, nil
+		}
+		if hasUint && bigSum.IsUint64() {
+			return dict.Intern(bigSum.Uint64()), true, nil
+		}
+		if hasUint && bigSum.Sign() > 0 {
+			return 0, false, fmt.Errorf("sum: %w: %s", errUint64Overflow, bigSum.String())
+		}
+		return 0, false, fmt.Errorf("sum: %w: %s", errInt64Overflow, bigSum.String())
 
 	case syntax.AggMin:
 		return computeExtremum("min", -1, aggVarName, aggIsConst, values, dict)
@@ -416,35 +381,32 @@ func computeGroupAggregate(
 		return computeExtremum("max", 1, aggVarName, aggIsConst, values, dict)
 
 	default:
-		return 0, fmt.Errorf("unknown aggregate kind: %v", kind)
+		return 0, false, fmt.Errorf("unknown aggregate kind: %v", kind)
 	}
 }
 
 // computeExtremum computes min (sign = -1) or max (sign = +1) over a group.
-// The running best is kept as its original int64 or float64 value and every
-// candidate is compared with compareValues, whose mixed int64/float64 path
-// is exact beyond 2^53 -- routing an int64 candidate through float64(v)
-// (as an earlier version did) could return a "minimum" larger than the true
-// minimum and not present in the input at all. Keeping the winner's original
-// value also means an int64 extremum stays an int64 even when floats appear
-// elsewhere in the group. NaN inputs are rejected by resolveInternedAggValue
-// before they ever reach here, so the only remaining !ok from compareValues
-// is a genuine non-numeric mismatch, not NaN.
+// Aligned with .lattice min/max semantics: accepts int64, uint64, float64, and
+// string uniformly via compareValues (rejecting mixed string/numeric, NaN, and
+// unsupported types like bool/composite), and skips Null rows cleanly (if every
+// row in a group is Null, returns hasResult=false so the group emits no fact).
 func computeExtremum(
 	name string, sign int,
 	aggVarName string, aggIsConst bool,
 	values []uint64, dict *interned.Dict,
-) (uint64, error) {
+) (uint64, bool, error) {
 	var best any
 	for _, id := range values {
 		val, err := resolveInternedAggValue(id, dict, name, aggVarName, aggIsConst)
 		if err != nil {
-			return 0, err
+			return 0, false, err
 		}
 		switch val.(type) {
-		case int64, uint64, float64:
+		case datalog.Null:
+			continue
+		case int64, uint64, float64, string:
 		default:
-			return 0, fmt.Errorf("cannot compute %s of non-numeric value: %v", name, val)
+			return 0, false, fmt.Errorf("cannot compute %s of unsupported value %T (%v)", name, val, val)
 		}
 		if best == nil {
 			best = val
@@ -452,18 +414,16 @@ func computeExtremum(
 		}
 		c, ok := compareValues(val, best)
 		if !ok {
-			return 0, fmt.Errorf("cannot compute %s of non-numeric value: %v", name, val)
+			return 0, false, fmt.Errorf("cannot compute %s of incompatible types (%T and %T)", name, best, val)
 		}
 		if sign*c > 0 {
 			best = val
 		}
 	}
 	if best == nil {
-		// Groups are built from at least one body solution each, so this
-		// only fires on a caller bug; fail loudly rather than fabricate a 0.
-		return 0, fmt.Errorf("cannot compute %s of an empty group", name)
+		return 0, false, nil
 	}
-	return dict.Intern(best), nil
+	return dict.Intern(best), true, nil
 }
 
 // resolveInternedAggValue is the single chokepoint every numeric aggregate

@@ -345,9 +345,12 @@ func (e arithmeticOverflowError) Unwrap() error {
 	return e.err
 }
 
-// errInt64Overflow is the shared overflow reason for the int64 checked-arithmetic
-// helpers, reused by applyBinOp and AggSum so the wording stays consistent.
-var errInt64Overflow = fmt.Errorf("integer overflow: result exceeds int64 range")
+// errInt64Overflow and errUint64Overflow are the shared overflow reasons for
+// checked arithmetic in applyBinOp and AggSum.
+var (
+	errInt64Overflow  = fmt.Errorf("integer overflow: result exceeds int64 range")
+	errUint64Overflow = fmt.Errorf("integer overflow: result exceeds uint64 range")
+)
 
 // compareValues compares two values, mirroring the int/float mixing that
 // applyBinOp supports for arithmetic. Mixed int64/float64 operands are

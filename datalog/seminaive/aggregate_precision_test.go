@@ -320,3 +320,127 @@ func TestAggregateSumNaNErrors(t *testing.T) {
 		t.Fatalf("expected the error to name the aggregate (sum), got: %v", err)
 	}
 }
+
+func TestAggMinMaxAlignedWithLatticeStringsAndNull(t *testing.T) {
+	t.Run("strings and skipped Nulls", func(t *testing.T) {
+		b := memory.NewBuilder()
+		b.AddFact(datalog.Fact{Name: "ev", Terms: []datalog.Constant{datalog.String("h1"), datalog.String("2026-12-18T02:00:00Z")}})
+		b.AddFact(datalog.Fact{Name: "ev", Terms: []datalog.Constant{datalog.String("h1"), datalog.Null{}}})
+		b.AddFact(datalog.Fact{Name: "ev", Terms: []datalog.Constant{datalog.String("h1"), datalog.String("2026-12-18T01:00:00Z")}})
+		b.AddFact(datalog.Fact{Name: "ev", Terms: []datalog.Constant{datalog.String("h1"), datalog.String("2026-12-18T03:00:00Z")}})
+		// All-Null group must emit no min/max tuple.
+		b.AddFact(datalog.Fact{Name: "ev", Terms: []datalog.Constant{datalog.String("h2"), datalog.Null{}}})
+
+		rs, err := syntax.ParseAll(`
+first(H, T) :- T = min(Ts) : ev(H, Ts).
+last(H, T) :- T = max(Ts) : ev(H, Ts).
+`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tr, err := seminaive.New().Compile(rs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := tr.Transform(context.Background(), b.Build())
+		if err != nil {
+			t.Fatal(err)
+		}
+		first := map[string]string{}
+		for row, _ := range out.Facts(context.Background(), "first", 2) {
+			first[string(row[0].(datalog.String))] = string(row[1].(datalog.String))
+		}
+		last := map[string]string{}
+		for row, _ := range out.Facts(context.Background(), "last", 2) {
+			last[string(row[0].(datalog.String))] = string(row[1].(datalog.String))
+		}
+		if len(first) != 1 || first["h1"] != "2026-12-18T01:00:00Z" {
+			t.Fatalf("first = %v, want {h1: 2026-12-18T01:00:00Z}", first)
+		}
+		if len(last) != 1 || last["h1"] != "2026-12-18T03:00:00Z" {
+			t.Fatalf("last = %v, want {h1: 2026-12-18T03:00:00Z}", last)
+		}
+	})
+
+	t.Run("rejects mixed string and numeric", func(t *testing.T) {
+		b := memory.NewBuilder()
+		b.AddFact(datalog.Fact{Name: "ev", Terms: []datalog.Constant{datalog.String("h1"), datalog.Integer(1)}})
+		b.AddFact(datalog.Fact{Name: "ev", Terms: []datalog.Constant{datalog.String("h1"), datalog.String("two")}})
+		rs, _ := syntax.ParseAll(`m(H, X) :- X = min(V) : ev(H, V).`)
+		tr, err := seminaive.New().Compile(rs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tr.Transform(context.Background(), b.Build()); err == nil || !strings.Contains(err.Error(), "incompatible") {
+			t.Fatalf("expected incompatible types error, got %v", err)
+		}
+	})
+}
+
+func TestAggSumOrderIndependentAndUintOverflowWording(t *testing.T) {
+	rs, err := syntax.ParseAll(`total(S) :- S = sum(V) : v(?, V).`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr, err := seminaive.New().Compile(rs)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// [MaxInt64, 10, -20] must equal MaxInt64 - 10 regardless of row ordering.
+	intOrders := [][]datalog.Constant{
+		{datalog.Integer(math.MaxInt64), datalog.Integer(10), datalog.Integer(-20)},
+		{datalog.Integer(10), datalog.Integer(math.MaxInt64), datalog.Integer(-20)},
+		{datalog.Integer(-20), datalog.Integer(math.MaxInt64), datalog.Integer(10)},
+	}
+	for i, order := range intOrders {
+		b := memory.NewBuilder()
+		for j, c := range order {
+			b.AddFact(datalog.Fact{Name: "v", Terms: []datalog.Constant{datalog.Integer(int64(j)), c}})
+		}
+		out, err := tr.Transform(context.Background(), b.Build())
+		if err != nil {
+			t.Fatalf("order %d failed: %v", i, err)
+		}
+		var got datalog.Constant
+		for row, _ := range out.Facts(context.Background(), "total", 1) {
+			got = row[0]
+		}
+		want := datalog.Integer(math.MaxInt64 - 10)
+		if got != want {
+			t.Fatalf("order %d: total = %T(%v), want %T(%v)", i, got, got, want, want)
+		}
+	}
+
+	// [MaxInt64, 10, 0.5] must promote cleanly to float64 regardless of row ordering.
+	floatOrders := [][]datalog.Constant{
+		{datalog.Integer(math.MaxInt64), datalog.Integer(10), datalog.Float(0.5)},
+		{datalog.Float(0.5), datalog.Integer(math.MaxInt64), datalog.Integer(10)},
+	}
+	for i, order := range floatOrders {
+		b := memory.NewBuilder()
+		for j, c := range order {
+			b.AddFact(datalog.Fact{Name: "v", Terms: []datalog.Constant{datalog.Integer(int64(j)), c}})
+		}
+		out, err := tr.Transform(context.Background(), b.Build())
+		if err != nil {
+			t.Fatalf("float order %d failed: %v", i, err)
+		}
+		var got datalog.Constant
+		for row, _ := range out.Facts(context.Background(), "total", 1) {
+			got = row[0]
+		}
+		if _, ok := got.(datalog.Float); !ok {
+			t.Fatalf("float order %d: total = %T(%v), want datalog.Float", i, got, got)
+		}
+	}
+
+	// uint64 overflow must report uint64 range, not misleading int64 wording.
+	b := memory.NewBuilder()
+	b.AddFact(datalog.Fact{Name: "v", Terms: []datalog.Constant{datalog.Integer(0), datalog.Uint(math.MaxUint64)}})
+	b.AddFact(datalog.Fact{Name: "v", Terms: []datalog.Constant{datalog.Integer(1), datalog.Integer(5)}})
+	_, err = tr.Transform(context.Background(), b.Build())
+	if err == nil || !strings.Contains(err.Error(), "uint64") {
+		t.Fatalf("expected uint64 overflow wording, got %v", err)
+	}
+}
