@@ -61,6 +61,13 @@ func (m *Manifest) Write(w io.Writer) error {
 // ExportManifest opens all files in db (concurrently) and builds a Manifest
 // capturing each file's row count and file-wide column min/max bounds.
 func (db *Database) ExportManifest(ctx context.Context) (*Manifest, error) {
+	db.mu.RLock()
+	if db.closed {
+		db.mu.RUnlock()
+		return nil, ErrClosed
+	}
+	defer db.mu.RUnlock()
+
 	if err := db.openFilesConcurrently(ctx, db.files); err != nil {
 		return nil, err
 	}
@@ -83,25 +90,37 @@ func (db *Database) ExportManifest(ctx context.Context) (*Manifest, error) {
 	}
 
 	for _, fh := range db.files {
-		pf, _, err := fh.ensureOpen(ctx, db.opener, db.opts.Cache)
+		pf, _, err := fh.ensureOpen(ctx, db.opener, db.cacheOpts)
 		if err != nil {
 			return nil, err
 		}
 		meta := pf.Metadata()
+		root := pf.Root()
 		fm := FileManifest{
 			NumRows: pf.NumRows(),
 			Columns: make(map[string]ColumnManifest),
 		}
-		for colName, ci := range fileCols[fh.path] {
+		for colName := range fileCols[fh.path] {
+			ci, err := resolveColumn(root, colName)
+			if err != nil {
+				// Missing optional column in this drifted file: treated as all-null.
+				if pf.NumRows() > 0 {
+					fm.Columns[colName] = ColumnManifest{AllNull: true, HasNulls: true}
+				}
+				continue
+			}
 			var (
 				haveMinMax bool
 				minC, maxC datalog.Constant
 				minB, maxB []byte
-				hasNulls   bool
+				hasNulls   = ci.optional
 				allNull    = true
 			)
 			for rgIdx := range meta.RowGroups {
 				rg := &meta.RowGroups[rgIdx]
+				if rg.NumRows == 0 {
+					continue
+				}
 				if ci.leafIndex >= len(rg.Columns) {
 					continue
 				}
@@ -130,11 +149,17 @@ func (db *Database) ExportManifest(ctx context.Context) (*Manifest, error) {
 					maxB = append([]byte(nil), rawMax...)
 					haveMinMax = true
 				} else {
-					if c, ok := compareConstants(rgMin, minC); ok && c < 0 {
+					cMin, ok1 := compareConstants(rgMin, minC)
+					cMax, ok2 := compareConstants(rgMax, maxC)
+					if !ok1 || !ok2 {
+						haveMinMax = false
+						break
+					}
+					if cMin < 0 {
 						minC = rgMin
 						minB = append([]byte(nil), rawMin...)
 					}
-					if c, ok := compareConstants(rgMax, maxC); ok && c > 0 {
+					if cMax > 0 {
 						maxC = rgMax
 						maxB = append([]byte(nil), rawMax...)
 					}

@@ -128,6 +128,7 @@ func (wb *workbench) runComposerQuery(input string) (html.Content, string) {
 			if err != nil {
 				return err
 			}
+			defer snap.close()
 			rows, vars, _, err := snap.runQuery(ctx, &q)
 			if err == nil {
 				blk = renderQueryResult(q.String(), vars, rows)

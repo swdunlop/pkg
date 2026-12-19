@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 
 	"gopkg.in/yaml.v3"
 	"swdunlop.dev/pkg/datalog"
@@ -19,6 +20,73 @@ import (
 	"swdunlop.dev/pkg/datalog/seminaive"
 	"swdunlop.dev/pkg/datalog/syntax"
 )
+
+// refCountedCloser keeps an io.Closer (e.g. *parquetedb.Database) alive while
+// lock-free query snapshots hold references to it across reloads.
+type refCountedCloser struct {
+	mu           sync.Mutex
+	c            io.Closer
+	refs         int
+	ownerClosed  bool
+	innerClosed  bool
+}
+
+func newRefCountedCloser(c io.Closer) *refCountedCloser {
+	if c == nil {
+		return nil
+	}
+	return &refCountedCloser{c: c, refs: 1}
+}
+
+func (r *refCountedCloser) acquire() func() {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	if r.innerClosed {
+		r.mu.Unlock()
+		return nil
+	}
+	r.refs++
+	r.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() { _ = r.release() })
+	}
+}
+
+func (r *refCountedCloser) release() error {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	r.refs--
+	shouldClose := r.refs <= 0 && !r.innerClosed
+	if shouldClose {
+		r.innerClosed = true
+	}
+	c := r.c
+	r.mu.Unlock()
+	if shouldClose && c != nil {
+		return c.Close()
+	}
+	return nil
+}
+
+// Close releases the owner's reference (idempotent).
+func (r *refCountedCloser) Close() error {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	if r.ownerClosed {
+		r.mu.Unlock()
+		return nil
+	}
+	r.ownerClosed = true
+	r.mu.Unlock()
+	return r.release()
+}
 
 // session holds one evaluation context: a data source, loaded base facts,
 // and accumulated rules. It is the engine-facing core shared by the REPL
@@ -46,8 +114,8 @@ type session struct {
 	configPath string
 	dataDir    string
 	cfg        jsonfacts.Config
-	dataDB     datalog.Database // facts loaded from data source (replaced on reload)
-	dataCloser io.Closer        // optional closer for lazy/Parquet EDB handles
+	dataDB     datalog.Database  // facts loaded from data source (replaced on reload)
+	dataCloser *refCountedCloser // refcounted closer for lazy/Parquet EDB handles
 
 	// authoringCfg is the AUTHORING-form config: parsed from the same schema
 	// text as cfg but NOT run through ResolveFromFS, so every matcher's
@@ -265,7 +333,7 @@ func (s *session) loadData() error {
 		s.authoringCfg = jsonfacts.Config{}
 		s.schemaText = string(data)
 		s.dataDB = pdb
-		s.dataCloser = pdb
+		s.dataCloser = newRefCountedCloser(pdb)
 		s.derivedDB = nil
 		s.derivedProv = nil
 		s.gen++
@@ -320,6 +388,16 @@ func (s *session) loadData() error {
 	s.derivedDB = nil
 	s.derivedProv = nil
 	s.gen++
+	return nil
+}
+
+// close releases any open lazy/Parquet backing handles held by s.
+func (s *session) close() error {
+	if s.dataCloser != nil {
+		err := s.dataCloser.Close()
+		s.dataCloser = nil
+		return err
+	}
 	return nil
 }
 
@@ -827,12 +905,20 @@ type querySnapshot struct {
 	derivedProv *seminaive.Provenance
 	provEnabled bool
 	gen         uint64
+	release     func()
+}
+
+func (qs *querySnapshot) close() {
+	if qs.release != nil {
+		qs.release()
+		qs.release = nil
+	}
 }
 
 // snapshotForQuery captures the state runQuery reads. Callers that share
 // the session across goroutines must hold their lock around this call
-// (and only this call); single-threaded callers may use session.runQuery
-// directly.
+// (and only this call) and defer snap.close() when done; single-threaded
+// callers may use session.runQuery directly.
 func (s *session) snapshotForQuery() (querySnapshot, error) {
 	db, err := s.buildDB()
 	if err != nil {
@@ -848,6 +934,7 @@ func (s *session) snapshotForQuery() (querySnapshot, error) {
 		derivedProv: s.derivedProv,
 		provEnabled: s.provenanceEnabled,
 		gen:         s.gen,
+		release:     s.dataCloser.acquire(),
 	}, nil
 }
 
@@ -861,6 +948,7 @@ func (s *session) runQuery(ctx context.Context, q *syntax.Query) (rows [][]datal
 	if err != nil {
 		return nil, extractNamedVars(q.Body), nil, err
 	}
+	defer snap.close()
 	return snap.runQuery(ctx, q)
 }
 

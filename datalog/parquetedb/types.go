@@ -40,27 +40,35 @@ const (
 	kindTimestampMicros
 	kindTimestampNanos
 	kindDate
+	kindUUID
 )
 
 type columnInfo struct {
-	name       string // logical top-level name
-	leafIndex  int    // leaf column index in parquet.File / RowGroup.ColumnChunks()
-	kind       colKind
-	parquetTyp parquet.Type
-	repeated   bool // true for LIST<T> / repeated columns
-	termType   datalog.TermType
+	name             string // logical top-level name
+	leafIndex        int    // leaf column index in parquet.File / RowGroup.ColumnChunks()
+	kind             colKind
+	parquetTyp       parquet.Type
+	repeated         bool // true for LIST<T> / repeated columns
+	optional         bool // true when MaxDefinitionLevel() > 0 (column may contain NULLs)
+	maxDefLevel      int  // leaf MaxDefinitionLevel()
+	elemNullDefLevel int  // for LIST<T>, definition level representing a NULL element inside a non-null list (-1 if elements are required)
+	missing          bool // true when column is absent in a drifted partition file (synthesizes Null)
+	termType         datalog.TermType
 }
 
-func classifyColumn(name string, leafIndex int, col *parquet.Column, repeated bool) columnInfo {
+func classifyColumn(name string, leafIndex int, col *parquet.Column, repeated bool, elemNullDefLevel int) (columnInfo, error) {
 	typ := col.Type()
 	lt := typ.LogicalType()
 	phys := typ.Kind()
 
 	ci := columnInfo{
-		name:       name,
-		leafIndex:  leafIndex,
-		parquetTyp: typ,
-		repeated:   repeated,
+		name:             name,
+		leafIndex:        leafIndex,
+		parquetTyp:       typ,
+		repeated:         repeated,
+		optional:         col.MaxDefinitionLevel() > 0,
+		maxDefLevel:      col.MaxDefinitionLevel(),
+		elemNullDefLevel: elemNullDefLevel,
 	}
 
 	if lt != nil && lt.Value != nil {
@@ -68,7 +76,7 @@ func classifyColumn(name string, leafIndex int, col *parquet.Column, repeated bo
 		case *format.StringType, *format.EnumType, *format.JsonType:
 			ci.kind = kindString
 			ci.termType = datalog.TermString
-			return ci
+			return ci, nil
 		case *format.IntType:
 			if v.IsSigned {
 				if phys == parquet.Int32 {
@@ -85,8 +93,11 @@ func classifyColumn(name string, leafIndex int, col *parquet.Column, repeated bo
 				}
 				ci.termType = datalog.TermUint
 			}
-			return ci
+			return ci, nil
 		case *format.TimestampType:
+			if !v.IsAdjustedToUTC {
+				return columnInfo{}, fmt.Errorf("column %q: unsupported non-UTC TIMESTAMP (IsAdjustedToUTC=false)", name)
+			}
 			switch v.Unit.Value.(type) {
 			case *format.MilliSeconds:
 				ci.kind = kindTimestampMillis
@@ -96,11 +107,21 @@ func classifyColumn(name string, leafIndex int, col *parquet.Column, repeated bo
 				ci.kind = kindTimestampNanos
 			}
 			ci.termType = datalog.TermString
-			return ci
+			return ci, nil
 		case *format.DateType:
 			ci.kind = kindDate
 			ci.termType = datalog.TermString
-			return ci
+			return ci, nil
+		case *format.UUIDType:
+			ci.kind = kindUUID
+			ci.termType = datalog.TermString
+			return ci, nil
+		case *format.DecimalType:
+			return columnInfo{}, fmt.Errorf("column %q: unsupported Parquet DECIMAL(%d,%d) logical type", name, v.Precision, v.Scale)
+		case *format.Float16Type:
+			return columnInfo{}, fmt.Errorf("column %q: unsupported Parquet FLOAT16 logical type", name)
+		case *format.TimeType:
+			return columnInfo{}, fmt.Errorf("column %q: unsupported Parquet TIME logical type", name)
 		}
 	}
 
@@ -114,6 +135,8 @@ func classifyColumn(name string, leafIndex int, col *parquet.Column, repeated bo
 	case parquet.Int64:
 		ci.kind = kindInt64
 		ci.termType = datalog.TermInteger
+	case parquet.Int96:
+		return columnInfo{}, fmt.Errorf("column %q: unsupported legacy Parquet INT96 physical type", name)
 	case parquet.Float:
 		ci.kind = kindFloat32
 		ci.termType = datalog.TermFloat
@@ -124,10 +147,9 @@ func classifyColumn(name string, leafIndex int, col *parquet.Column, repeated bo
 		ci.kind = kindBytes
 		ci.termType = datalog.TermString
 	default:
-		ci.kind = kindBytes
-		ci.termType = datalog.TermString
+		return columnInfo{}, fmt.Errorf("column %q: unsupported Parquet physical type %v", name, phys)
 	}
-	return ci
+	return ci, nil
 }
 
 // valueToConstant converts a Parquet Value into a typed datalog.Constant.
@@ -167,9 +189,53 @@ func (ci columnInfo) valueToConstant(v parquet.Value) datalog.Constant {
 	case kindDate:
 		t := time.Unix(int64(v.Int32())*86400, 0).UTC()
 		return datalog.String(t.Format("2006-01-02"))
+	case kindUUID:
+		return datalog.String(formatUUID(v.ByteArray()))
 	default:
 		return datalog.String(v.String())
 	}
+}
+
+func formatUUID(b []byte) string {
+	if len(b) != 16 {
+		return hex.EncodeToString(b)
+	}
+	var dst [36]byte
+	hex.Encode(dst[0:8], b[0:4])
+	dst[8] = '-'
+	hex.Encode(dst[9:13], b[4:6])
+	dst[13] = '-'
+	hex.Encode(dst[14:18], b[6:8])
+	dst[18] = '-'
+	hex.Encode(dst[19:23], b[8:10])
+	dst[23] = '-'
+	hex.Encode(dst[24:36], b[10:16])
+	return string(dst[:])
+}
+
+func parseUUID(s string) ([]byte, bool) {
+	if len(s) != 36 || s[8] != '-' || s[13] != '-' || s[18] != '-' || s[23] != '-' {
+		return nil, false
+	}
+	// Canonical UUIDs emitted by formatUUID are lowercase; reject uppercase
+	// so Bloom/stat lookups match exact Datalog string equality semantics.
+	for i := range len(s) {
+		c := s[i]
+		if c >= 'A' && c <= 'F' {
+			return nil, false
+		}
+	}
+	raw := make([]byte, 16)
+	parts := [][2]int{{0, 8}, {9, 13}, {14, 18}, {19, 23}, {24, 36}}
+	off := 0
+	for _, p := range parts {
+		n, err := hex.Decode(raw[off:], []byte(s[p[0]:p[1]]))
+		if err != nil {
+			return nil, false
+		}
+		off += n
+	}
+	return raw, off == 16
 }
 
 // constantToParquetValue converts a datalog.Constant into a parquet.Value of
@@ -281,6 +347,17 @@ func (ci columnInfo) constantToParquetValue(c datalog.Constant) (parquet.Value, 
 			return parquet.Value{}, false
 		}
 		return parquet.Int32Value(int32(t.Unix() / 86400)), true
+
+	case kindUUID:
+		s, ok := c.(datalog.String)
+		if !ok {
+			return parquet.Value{}, false
+		}
+		raw, ok := parseUUID(string(s))
+		if !ok {
+			return parquet.Value{}, false
+		}
+		return parquet.FixedLenByteArrayValue(raw), true
 	}
 	return parquet.Value{}, false
 }
@@ -349,25 +426,46 @@ func (ci columnInfo) decodeStatBytes(b []byte) (datalog.Constant, bool) {
 			return nil, false
 		}
 		v := int64(binary.LittleEndian.Uint64(b))
-		return datalog.String(time.UnixMilli(v).UTC().Format(tsLayoutMillis)), true
+		t := time.UnixMilli(v).UTC()
+		if yr := t.Year(); yr < 0 || yr > 9999 {
+			return nil, false
+		}
+		return datalog.String(t.Format(tsLayoutMillis)), true
 	case kindTimestampMicros:
 		if len(b) != 8 {
 			return nil, false
 		}
 		v := int64(binary.LittleEndian.Uint64(b))
-		return datalog.String(time.UnixMicro(v).UTC().Format(tsLayoutMicros)), true
+		t := time.UnixMicro(v).UTC()
+		if yr := t.Year(); yr < 0 || yr > 9999 {
+			return nil, false
+		}
+		return datalog.String(t.Format(tsLayoutMicros)), true
 	case kindTimestampNanos:
 		if len(b) != 8 {
 			return nil, false
 		}
 		v := int64(binary.LittleEndian.Uint64(b))
-		return datalog.String(time.Unix(0, v).UTC().Format(tsLayoutNanos)), true
+		t := time.Unix(0, v).UTC()
+		if yr := t.Year(); yr < 0 || yr > 9999 {
+			return nil, false
+		}
+		return datalog.String(t.Format(tsLayoutNanos)), true
 	case kindDate:
 		if len(b) != 4 {
 			return nil, false
 		}
 		v := int32(binary.LittleEndian.Uint32(b))
-		return datalog.String(time.Unix(int64(v)*86400, 0).UTC().Format("2006-01-02")), true
+		t := time.Unix(int64(v)*86400, 0).UTC()
+		if yr := t.Year(); yr < 0 || yr > 9999 {
+			return nil, false
+		}
+		return datalog.String(t.Format("2006-01-02")), true
+	case kindUUID:
+		if len(b) != 16 {
+			return nil, false
+		}
+		return datalog.String(formatUUID(b)), true
 	}
 	return nil, false
 }
@@ -555,8 +653,24 @@ func compareConstants(a, b datalog.Constant) (int, bool) {
 		if r, ok := b.(datalog.String); ok {
 			return strings.Compare(string(l), string(r)), true
 		}
+	case datalog.Bool:
+		if r, ok := b.(datalog.Bool); ok {
+			switch {
+			case !bool(l) && bool(r):
+				return -1, true
+			case bool(l) && !bool(r):
+				return 1, true
+			default:
+				return 0, true
+			}
+		}
 	}
 	return 0, false
+}
+
+func isNaNConstant(c datalog.Constant) bool {
+	f, ok := c.(datalog.Float)
+	return ok && math.IsNaN(float64(f))
 }
 
 func compareInt64Float64(l int64, r float64) int {
@@ -635,7 +749,7 @@ func resolveColumn(root *parquet.Column, name string) (columnInfo, error) {
 		return columnInfo{}, fmt.Errorf("column %q not found in Parquet schema", name)
 	}
 	if target.Leaf() {
-		return classifyColumn(name, target.Index(), target, target.MaxRepetitionLevel() > 0), nil
+		return classifyColumn(name, target.Index(), target, target.MaxRepetitionLevel() > 0, -1)
 	}
 	// Unwrap standard Parquet LIST<T> group (e.g., list.element) if it has a single leaf.
 	var leaves []*parquet.Column
@@ -654,5 +768,13 @@ func resolveColumn(root *parquet.Column, name string) (columnInfo, error) {
 		return columnInfo{}, fmt.Errorf("column %q is a nested group with %d leaf columns (expected 1)", name, len(leaves))
 	}
 	leaf := leaves[0]
-	return classifyColumn(name, leaf.Index(), leaf, leaf.MaxRepetitionLevel() > 0), nil
+	elemNullDef := -1
+	if leaf.MaxRepetitionLevel() > 0 && leaf.Optional() {
+		// In a 3-level Parquet LIST<T> with an optional element leaf,
+		// MaxDefinitionLevel() is a non-null element, MaxDefinitionLevel()-1 is
+		// a NULL element inside a non-null list, and lower levels represent an
+		// empty or NULL list.
+		elemNullDef = leaf.MaxDefinitionLevel() - 1
+	}
+	return classifyColumn(name, leaf.Index(), leaf, leaf.MaxRepetitionLevel() > 0, elemNullDef)
 }

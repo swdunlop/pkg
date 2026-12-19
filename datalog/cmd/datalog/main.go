@@ -59,6 +59,7 @@ func main() {
 	}
 
 	r := newREPL()
+	defer r.close()
 
 	if *configPath != "" {
 		dir := *dataDir

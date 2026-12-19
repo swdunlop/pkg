@@ -962,6 +962,7 @@ func (h *mcpHandlers) query(ctx context.Context, in queryInput) (queryOutput, er
 	if err != nil {
 		return queryOutput{}, err
 	}
+	defer snap.close()
 	// cold records whether this snapshot arrived with no cached fixpoint
 	// (session.derivedDB was nil as of lockedSnapshot), i.e. whether
 	// runQuery's cold path is about to compute one and leave it in

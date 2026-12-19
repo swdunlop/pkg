@@ -92,11 +92,18 @@ type Options struct {
 	// min/max statistics so large multi-file fleets can prune non-matching
 	// partition files before issuing a single cold footer GET.
 	Manifest *Manifest
+
+	// MaxZipEntryBytes caps the maximum uncompressed size of a deflated entry
+	// inflated into RAM by [OpenZip]. <= 0 defaults to 256 MiB.
+	MaxZipEntryBytes int64
 }
 
 func (o Options) withDefaults() Options {
 	if o.MaxFileConcurrency <= 0 {
 		o.MaxFileConcurrency = 16
+	}
+	if o.MaxZipEntryBytes <= 0 {
+		o.MaxZipEntryBytes = 256 << 20
 	}
 	return o
 }

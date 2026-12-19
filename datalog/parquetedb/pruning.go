@@ -2,6 +2,8 @@ package parquetedb
 
 import (
 	"fmt"
+	"io"
+	"math"
 	"sort"
 	"strings"
 
@@ -10,6 +12,11 @@ import (
 	"swdunlop.dev/pkg/datalog"
 	"swdunlop.dev/pkg/datalog/parquetedb/rangereader"
 )
+
+// maxBloomProbes caps how many bound values we probe against a row-group Bloom
+// filter before falling back to page/row scanning (avoids O(N) xxHash probes on
+// huge semi-join sets where a false positive is almost certain anyway).
+const maxBloomProbes = 1024
 
 // readBufSize matches the parquet.ReadBufferSize option passed to OpenFile so
 // prefetched dictionary/page ranges cover bufio.Reader's initial fill without
@@ -192,6 +199,9 @@ func matchRange(c datalog.Constant, r datalog.RangeTerm) bool {
 // rangeOverlapsMinMax reports whether a closed interval [minC, maxC] of non-null
 // column values can contain any value satisfying f.
 func (f *colFilter) overlapsMinMax(minC, maxC datalog.Constant, hasNulls bool) bool {
+	if isNaNConstant(minC) || isNaNConstant(maxC) {
+		return true
+	}
 	if f.hasBound {
 		if len(f.boundVals) == 0 {
 			return false
@@ -207,7 +217,8 @@ func (f *colFilter) overlapsMinMax(minC, maxC datalog.Constant, hasNulls bool) b
 					return c >= 0
 				})
 				if idx < len(f.sortedNonNull) {
-					if cMax, ok := compareConstants(f.sortedNonNull[idx], maxC); ok && cMax <= 0 {
+					cMax, okMax := compareConstants(f.sortedNonNull[idx], maxC)
+					if !okMax || cMax <= 0 {
 						anyCouldMatch = true
 					}
 				}
@@ -226,13 +237,6 @@ func (f *colFilter) overlapsMinMax(minC, maxC datalog.Constant, hasNulls bool) b
 				cMin, ok1 := compareConstants(bv, minC)
 				cMax, ok2 := compareConstants(bv, maxC)
 				if !ok1 || !ok2 {
-					if _, isBool := minC.(datalog.Bool); isBool {
-						if bv == minC || bv == maxC {
-							anyCouldMatch = true
-							break
-						}
-						continue
-					}
 					anyCouldMatch = true
 					break
 				}
@@ -335,6 +339,9 @@ func rowGroupStatsMatch(meta *format.FileMetaData, rgIdx int, filters []colFilte
 	// If omitNull is set and any projected column is 100% null in this RG, skip!
 	if omitNull {
 		for _, ci := range neededCols {
+			if ci.missing {
+				return false
+			}
 			if ci.leafIndex >= len(rg.Columns) {
 				continue
 			}
@@ -349,6 +356,16 @@ func rowGroupStatsMatch(meta *format.FileMetaData, rgIdx int, filters []colFilte
 		f := &filters[i]
 		if f.hasBound && len(f.boundVals) == 0 {
 			return false
+		}
+		if f.col.missing {
+			// Missing column synthesizes NULL for every row.
+			if len(f.ranges) > 0 {
+				return false
+			}
+			if f.hasBound && !f.hasNull {
+				return false
+			}
+			continue
 		}
 		if f.col.leafIndex >= len(rg.Columns) {
 			continue
@@ -371,7 +388,9 @@ func rowGroupStatsMatch(meta *format.FileMetaData, rgIdx int, filters []colFilte
 		if !ok {
 			continue
 		}
-		hasNulls := stats.NullCount > 0 || cm.NumValues == 0
+		// parquet-go decodes an omitted optional null_count as 0; for optional
+		// columns we must conservatively assume nulls may be present.
+		hasNulls := f.col.optional || stats.NullCount > 0 || cm.NumValues == 0
 		if !f.overlapsMinMax(minC, maxC, hasNulls) {
 			return false
 		}
@@ -405,7 +424,7 @@ func collectWave2Ranges(
 			cm := &cc.MetaData
 
 			// Page Index (ColumnIndex + OffsetIndex) for filtered column.
-			if cc.ColumnIndexOffset > 0 && cc.ColumnIndexLength > 0 {
+			if !f.col.missing && f.col.kind != kindBytes && cc.ColumnIndexOffset > 0 && cc.ColumnIndexLength > 0 {
 				ranges = append(ranges, rangereader.ByteRange{
 					Offset: cc.ColumnIndexOffset,
 					Length: int64(cc.ColumnIndexLength),
@@ -419,8 +438,8 @@ func collectWave2Ranges(
 				}
 			}
 
-			// Bloom filter (for equality bound filters when BloomFilterOffset is present).
-			if f.hasBound && len(f.boundVals) > 0 && cm.BloomFilterOffset > 0 {
+			// Bloom filter (for equality bound filters when BloomFilterLength is present).
+			if !f.col.missing && f.col.kind != kindBytes && f.hasBound && len(f.boundVals) > 0 && len(f.boundVals) <= maxBloomProbes && !f.hasNull && cm.BloomFilterOffset > 0 {
 				bfLen := int64(cm.BloomFilterLength)
 				if bfLen <= 0 {
 					// Unknown length (older writer): skip blind over-read.
@@ -437,7 +456,7 @@ func collectWave2Ranges(
 			}
 
 			// Dictionary page (for equality bound filters when all data pages are dict-encoded).
-			if f.hasBound && len(f.boundVals) > 0 && canPruneWithDictionary(cm) {
+			if !f.col.missing && f.hasBound && len(f.boundVals) > 0 && !f.hasNull && canPruneWithDictionary(cm) {
 				dictStart := cm.DictionaryPageOffset
 				dictEnd := cm.DataPageOffset
 				if dictEnd > dictStart {
@@ -473,64 +492,134 @@ func collectWave2Ranges(
 
 // pruneRowGroupTier2 evaluates Bloom filters, dictionary pages, and Page Indexes
 // (all already in RAM from Wave 2) for one row group. Returns the surviving row
-// intervals within the row group (empty slice means the row group is pruned).
+// intervals within the row group (empty slice means the row group is pruned)
+// plus any opened FilePages (keyed by leafIndex) whose dictionary was already
+// decoded so scanFile can reuse them without re-decoding.
 func pruneRowGroupTier2(
 	pf *parquet.File,
+	reader io.ReaderAt,
 	rgIdx int,
 	filters []colFilter,
-) ([]rowInterval, error) {
+) ([]rowInterval, map[int]*parquet.FilePages, error) {
 	meta := pf.Metadata()
 	rgMeta := &meta.RowGroups[rgIdx]
 	numRows := rgMeta.NumRows
 	if numRows == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	rg := pf.RowGroups()[rgIdx]
 	chunks := rg.ColumnChunks()
 
 	intervals := []rowInterval{{start: 0, end: numRows}}
+	var openedPages map[int]*parquet.FilePages
+	closeOpened := func() {
+		for _, fp := range openedPages {
+			_ = fp.Close()
+		}
+		openedPages = nil
+	}
 
 	for i := range filters {
 		f := &filters[i]
+		if f.col.missing {
+			if len(f.ranges) > 0 || (f.hasBound && !f.hasNull) {
+				closeOpened()
+				return nil, nil, nil
+			}
+			continue
+		}
 		if f.col.leafIndex >= len(chunks) {
 			continue
 		}
 		cc := chunks[f.col.leafIndex]
+		fcc, isFileChunk := cc.(*parquet.FileColumnChunk)
 		ccMeta := &rgMeta.Columns[f.col.leafIndex]
 		cm := &ccMeta.MetaData
 
 		// 1. Bloom filter check (for bound values when BloomFilterLength > 0).
-		if f.hasBound && len(f.boundVals) > 0 && !f.hasNull && cm.BloomFilterOffset > 0 && cm.BloomFilterLength > 0 {
-			if bf := cc.BloomFilter(); bf != nil {
+		// Skip kindBytes (non-UTF8 bytes hex-encode to strings in Datalog, so
+		// raw Bloom checks would false-prune) and high-cardinality sets.
+		if f.col.kind != kindBytes && f.hasBound && len(f.boundVals) > 0 && len(f.boundVals) <= maxBloomProbes && !f.hasNull && cm.BloomFilterOffset > 0 && cm.BloomFilterLength > 0 {
+			var bf parquet.BloomFilter
+			if isFileChunk && reader != nil {
+				fbf, err := fcc.BloomFilterFrom(reader)
+				if err != nil {
+					closeOpened()
+					return nil, nil, fmt.Errorf("read bloom filter on %s: %w", f.col.name, err)
+				}
+				if fbf != nil {
+					bf = fbf
+				}
+			} else {
+				bf = cc.BloomFilter()
+			}
+			if bf != nil {
 				anyHit := false
 				for _, bv := range f.boundVals {
+					if isNaNConstant(bv) {
+						anyHit = true
+						break
+					}
 					pv, ok := f.col.constantToParquetValue(bv)
 					if !ok {
 						continue
 					}
 					hit, err := bf.Check(pv)
 					if err != nil {
-						return nil, fmt.Errorf("bloom filter check on %s: %w", f.col.name, err)
+						closeOpened()
+						return nil, nil, fmt.Errorf("bloom filter check on %s: %w", f.col.name, err)
 					}
 					if hit {
 						anyHit = true
 						break
 					}
+					// IEEE 754 +0.0 == -0.0, but their raw bits hash differently
+					// in Parquet xxHash64 Bloom filters; probe both signs of zero.
+					if f.col.kind == kindFloat32 && pv.Float() == 0 {
+						negZero := parquet.FloatValue(float32(math.Copysign(0, -1)))
+						hit, err := bf.Check(negZero)
+						if err != nil {
+							closeOpened()
+							return nil, nil, fmt.Errorf("bloom filter check on %s: %w", f.col.name, err)
+						}
+						if hit {
+							anyHit = true
+							break
+						}
+					} else if f.col.kind == kindFloat64 && pv.Double() == 0 {
+						negZero := parquet.DoubleValue(math.Copysign(0, -1))
+						hit, err := bf.Check(negZero)
+						if err != nil {
+							closeOpened()
+							return nil, nil, fmt.Errorf("bloom filter check on %s: %w", f.col.name, err)
+						}
+						if hit {
+							anyHit = true
+							break
+						}
+					}
 				}
 				if !anyHit {
-					return nil, nil
+					closeOpened()
+					return nil, nil, nil
 				}
 			}
 		}
 
 		// 2. Dictionary page short-circuit (only when all data pages use dictionary).
 		if f.hasBound && len(f.boundVals) > 0 && !f.hasNull && canPruneWithDictionary(cm) {
-			pages := cc.Pages()
-			if fp, ok := pages.(*parquet.FilePages); ok {
+			var fp *parquet.FilePages
+			if isFileChunk && reader != nil {
+				fp = fcc.PagesFrom(reader)
+			} else if p, ok := cc.Pages().(*parquet.FilePages); ok {
+				fp = p
+			}
+			if fp != nil {
 				dict, err := fp.ReadDictionary()
-				_ = pages.Close()
 				if err != nil {
-					return nil, fmt.Errorf("read dictionary for %s: %w", f.col.name, err)
+					_ = fp.Close()
+					closeOpened()
+					return nil, nil, fmt.Errorf("read dictionary for %s: %w", f.col.name, err)
 				}
 				if dict != nil {
 					anyHit := false
@@ -543,23 +632,53 @@ func pruneRowGroupTier2(
 						}
 					}
 					if !anyHit {
-						return nil, nil
+						_ = fp.Close()
+						closeOpened()
+						return nil, nil, nil
 					}
 				}
-			} else {
-				_ = pages.Close()
+				// Retain fp so scanFile reuses the already-decoded dictionary.
+				if openedPages == nil {
+					openedPages = make(map[int]*parquet.FilePages)
+				}
+				if prev, dup := openedPages[f.col.leafIndex]; dup {
+					_ = prev.Close()
+				}
+				openedPages[f.col.leafIndex] = fp
 			}
 		}
 
 		// 3. Page Index (ColumnIndex + OffsetIndex) pruning.
-		if ccMeta.ColumnIndexOffset > 0 && ccMeta.OffsetIndexOffset > 0 {
-			colIdx, err := cc.ColumnIndex()
-			if err != nil {
-				return nil, fmt.Errorf("read column index for %s: %w", f.col.name, err)
-			}
-			offIdx, err := cc.OffsetIndex()
-			if err != nil {
-				return nil, fmt.Errorf("read offset index for %s: %w", f.col.name, err)
+		// Disabled for kindBytes (hex-encoded non-UTF8 bytes do not follow raw
+		// byte order) and unsupported ColumnOrders.
+		if f.col.kind != kindBytes && columnOrderUsable(meta, f.col.leafIndex) && ccMeta.ColumnIndexOffset > 0 && ccMeta.OffsetIndexOffset > 0 {
+			var (
+				colIdx parquet.ColumnIndex
+				offIdx parquet.OffsetIndex
+				err    error
+			)
+			if isFileChunk && reader != nil {
+				colIdx, err = fcc.ColumnIndexFrom(reader)
+				if err != nil {
+					closeOpened()
+					return nil, nil, fmt.Errorf("read column index for %s: %w", f.col.name, err)
+				}
+				offIdx, err = fcc.OffsetIndexFrom(reader)
+				if err != nil {
+					closeOpened()
+					return nil, nil, fmt.Errorf("read offset index for %s: %w", f.col.name, err)
+				}
+			} else {
+				colIdx, err = cc.ColumnIndex()
+				if err != nil {
+					closeOpened()
+					return nil, nil, fmt.Errorf("read column index for %s: %w", f.col.name, err)
+				}
+				offIdx, err = cc.OffsetIndex()
+				if err != nil {
+					closeOpened()
+					return nil, nil, fmt.Errorf("read offset index for %s: %w", f.col.name, err)
+				}
 			}
 			nPages := min(colIdx.NumPages(), offIdx.NumPages())
 			var colIntervals []rowInterval
@@ -568,6 +687,11 @@ func pruneRowGroupTier2(
 				pageEnd := numRows
 				if p+1 < nPages {
 					pageEnd = offIdx.FirstRowIndex(p + 1)
+				}
+				// DataPage V1 multi-page repeated row: next page starts at the
+				// same row index, so this page contributes to [pageStart, pageStart+1).
+				if pageEnd == pageStart {
+					pageEnd = min(pageStart+1, numRows)
 				}
 				if pageEnd <= pageStart {
 					continue
@@ -580,25 +704,41 @@ func pruneRowGroupTier2(
 				}
 				minC := f.col.valueToConstant(colIdx.MinValue(p))
 				maxC := f.col.valueToConstant(colIdx.MaxValue(p))
-				hasNulls := colIdx.NullCount(p) > 0
+				// Conservatively assume nulls may exist on optional columns because
+				// ColumnIndex.null_counts is optional in Parquet.
+				hasNulls := f.col.optional || colIdx.NullCount(p) > 0
 				if f.overlapsMinMax(minC, maxC, hasNulls) {
 					colIntervals = append(colIntervals, rowInterval{start: pageStart, end: pageEnd})
 				}
 			}
 			intervals = intersectIntervals(intervals, mergeIntervals(colIntervals))
 			if len(intervals) == 0 {
-				return nil, nil
+				closeOpened()
+				return nil, nil, nil
 			}
 		}
 	}
 
-	return intervals, nil
+	return intervals, openedPages, nil
+}
+
+func columnOrderUsable(meta *format.FileMetaData, leafIndex int) bool {
+	if meta != nil && leafIndex < len(meta.ColumnOrders) && meta.ColumnOrders[leafIndex].Value != nil {
+		switch meta.ColumnOrders[leafIndex].Value.(type) {
+		case *format.TypeDefinedOrder, *format.IEEE754TotalOrder:
+			return true
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // collectWave3Ranges gathers the exact byte ranges of surviving data pages (and
 // dictionary pages) for all needed columns across surviving row groups.
 func collectWave3Ranges(
 	pf *parquet.File,
+	reader io.ReaderAt,
 	surviving map[int][]rowInterval,
 	rgOrder []int,
 	neededCols []columnInfo,
@@ -617,7 +757,7 @@ func collectWave3Ranges(
 		chunks := rg.ColumnChunks()
 
 		for _, ci := range neededCols {
-			if ci.leafIndex >= len(chunks) {
+			if ci.missing || ci.leafIndex >= len(chunks) {
 				continue
 			}
 			ccMeta := &rgMeta.Columns[ci.leafIndex]
@@ -631,7 +771,15 @@ func collectWave3Ranges(
 			// Check if we can fetch only the surviving pages via OffsetIndex.
 			fullRG := len(intervals) == 1 && intervals[0].start == 0 && intervals[0].end == numRows
 			if !fullRG && ccMeta.OffsetIndexOffset > 0 {
-				offIdx, err := chunks[ci.leafIndex].OffsetIndex()
+				var (
+					offIdx parquet.OffsetIndex
+					err    error
+				)
+				if fcc, ok := chunks[ci.leafIndex].(*parquet.FileColumnChunk); ok && reader != nil {
+					offIdx, err = fcc.OffsetIndexFrom(reader)
+				} else {
+					offIdx, err = chunks[ci.leafIndex].OffsetIndex()
+				}
 				if err == nil && offIdx.NumPages() > 0 {
 					// Include dictionary page if the chunk has one.
 					if cm.DictionaryPageOffset > 0 && cm.DataPageOffset > cm.DictionaryPageOffset {
@@ -648,7 +796,10 @@ func collectWave3Ranges(
 						if p+1 < nPages {
 							pEnd = offIdx.FirstRowIndex(p + 1)
 						}
-						if intervalsOverlap(intervals, rowInterval{start: pStart, end: pEnd}) {
+						if pEnd == pStart {
+							pEnd = min(pStart+1, numRows)
+						}
+						if pEnd > pStart && intervalsOverlap(intervals, rowInterval{start: pStart, end: pEnd}) {
 							off := offIdx.Offset(p)
 							sz := offIdx.CompressedPageSize(p)
 							paddedEnd := max(off+sz, min(chunkEnd, off+readBufSize))
