@@ -459,6 +459,24 @@ func reconcileRuleRevisions(old, fresh *ruleStore) []string {
 		}
 		changed = append(changed, fmt.Sprintf("rule group %s/%d removed", k.Head, k.Arity))
 	}
+	oldExtras := make(map[string]string, len(old.Extras))
+	for _, ex := range old.Extras {
+		oldExtras[ex.File] = ex.Text
+	}
+	freshExtras := make(map[string]bool, len(fresh.Extras))
+	for _, ex := range fresh.Extras {
+		freshExtras[ex.File] = true
+		if oldText, ok := oldExtras[ex.File]; !ok {
+			changed = append(changed, fmt.Sprintf("rule file %s added", ex.File))
+		} else if oldText != ex.Text {
+			changed = append(changed, fmt.Sprintf("rule file %s modified", ex.File))
+		}
+	}
+	for _, ex := range old.Extras {
+		if !freshExtras[ex.File] {
+			changed = append(changed, fmt.Sprintf("rule file %s removed", ex.File))
+		}
+	}
 	return changed
 }
 

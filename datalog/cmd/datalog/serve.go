@@ -61,19 +61,11 @@ func runServe(args []string) {
 	}
 
 	// Flags are parsed before positionals (stdlib flag.FlagSet stops at the
-	// first non-flag argument), so flags.Args() here is exactly the rules
-	// files given on the command line, in order. --rules and
-	// positional rule files are mutually exclusive (doc/features/
-	// workbench-v2.md work item 1): the directory store and the legacy
-	// monolithic-file(s) path both set session.rulesText, and there is no
-	// sensible way to merge "load this directory" with "also load these
-	// specific files" without inventing an ordering the store doesn't have.
+	// first non-flag argument), so flags.Args() here is the read-only rule
+	// files given on the command line, in order. When --rules is also given,
+	// these positional files act as read-only base rules layered beneath the
+	// editable --rules directory store.
 	ruleFiles := flags.Args()
-
-	if err := rulesSourceConflict(*rulesDir, ruleFiles); err != nil {
-		fmt.Fprintf(os.Stderr, "datalog serve: %v\n", err)
-		os.Exit(1)
-	}
 
 	// newWorkbenchAsync, not newWorkbench: serve's whole reason for this
 	// split (doc/features/workbench-scale.md design decision 3) is bringing

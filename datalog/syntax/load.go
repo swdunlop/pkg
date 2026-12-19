@@ -47,6 +47,7 @@ func LoadFile(filePath string) (Ruleset, error) {
 		if err != nil {
 			return fmt.Errorf("%s: %w", clean, err)
 		}
+		tagRulesetSource(&rs, clean)
 
 		active[clean] = true
 		stack = append(stack, clean)
@@ -114,6 +115,7 @@ func LoadFS(fsys fs.FS, name string) (Ruleset, error) {
 		if err != nil {
 			return fmt.Errorf("%s: %w", clean, err)
 		}
+		tagRulesetSource(&rs, clean)
 
 		active[clean] = true
 		stack = append(stack, clean)
@@ -150,6 +152,18 @@ func LoadFS(fsys fs.FS, name string) (Ruleset, error) {
 		return Ruleset{}, err
 	}
 	return merged, nil
+}
+
+func tagRulesetSource(rs *Ruleset, source string) {
+	for i := range rs.Rules {
+		rs.Rules[i].Source = source
+	}
+	for i := range rs.AggRules {
+		rs.AggRules[i].Source = source
+	}
+	for i := range rs.Lattices {
+		rs.Lattices[i].Source = source
+	}
 }
 
 func appendRuleset(dst *Ruleset, src Ruleset) {

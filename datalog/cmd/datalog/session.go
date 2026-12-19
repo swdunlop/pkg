@@ -109,6 +109,14 @@ type session struct {
 	aggRules []syntax.AggregateRule
 	lattices []syntax.LatticeDecl
 
+	// Read-only base rules loaded from positional rule files when also using
+	// a --rules directory store. Preserved across every loadRuleStore rebuild.
+	baseFacts     []datalog.Fact
+	baseRules     []syntax.Rule
+	baseAggRules  []syntax.AggregateRule
+	baseLattices  []syntax.LatticeDecl
+	baseRulesText string
+
 	// engineOpts is threaded into every seminaive.Engine this session's
 	// methods build (setRules/setRulesWithQueries's trial Compile,
 	// evaluate/evaluateSnapshot, runQuery's two stages). newMCPHandlers
@@ -635,7 +643,13 @@ func (s *session) setRules(source string) ([]string, error) {
 	s.derivedDB = nil
 	s.derivedProv = nil
 	s.gen++
-	return ruleset.Warnings, nil
+	warnings := append([]string(nil), ruleset.Warnings...)
+	if db, berr := s.buildDB(); berr == nil {
+		for _, u := range seminaive.New(defaultEngineOpts(s.engineOpts...)...).CheckUndefined(ruleset, db) {
+			warnings = append(warnings, u.String())
+		}
+	}
+	return warnings, nil
 }
 
 // setRulesWithQueries replaces the session's Datalog program atomically,
@@ -674,7 +688,13 @@ func (s *session) setRulesWithQueries(source string) ([]syntax.Query, []string, 
 	s.derivedDB = nil
 	s.derivedProv = nil
 	s.gen++
-	return ruleset.Queries, ruleset.Warnings, nil
+	warnings := append([]string(nil), ruleset.Warnings...)
+	if db, berr := s.buildDB(); berr == nil {
+		for _, u := range seminaive.New(defaultEngineOpts(s.engineOpts...)...).CheckUndefined(ruleset, db) {
+			warnings = append(warnings, u.String())
+		}
+	}
+	return ruleset.Queries, warnings, nil
 }
 
 // loadRuleStore is the ONE chokepoint that rebuilds a session's rules from a
@@ -711,18 +731,50 @@ func (s *session) setRulesWithQueries(source string) ([]syntax.Query, []string, 
 // collectively fail stratification loads "successfully" here and errors
 // LOUDLY at the first evaluation instead — the same query-time failure a
 // malformed monolithic rules file always produced, never a silent drop.
+// freezeBaseRules snapshots the currently loaded positional rule files as
+// the immutable read-only base layer preserved across subsequent
+// loadRuleStore rebuilds when both positional files and --rules are used.
+func (s *session) freezeBaseRules(text string) {
+	s.baseFacts = append([]datalog.Fact(nil), s.facts...)
+	s.baseRules = append([]syntax.Rule(nil), s.rules...)
+	s.baseAggRules = append([]syntax.AggregateRule(nil), s.aggRules...)
+	s.baseLattices = append([]syntax.LatticeDecl(nil), s.lattices...)
+	s.baseRulesText = strings.TrimRight(text, "\n")
+}
+
 func (s *session) loadRuleStore(store *ruleStore) error {
-	s.facts = nil
-	s.rules = nil
-	s.aggRules = nil
-	s.lattices = nil
+	s.facts = append([]datalog.Fact(nil), s.baseFacts...)
+	s.rules = append([]syntax.Rule(nil), s.baseRules...)
+	s.aggRules = append([]syntax.AggregateRule(nil), s.baseAggRules...)
+	s.lattices = append([]syntax.LatticeDecl(nil), s.baseLattices...)
+	for _, ex := range store.Extras {
+		if _, _, err := s.loadRuleset(syntax.Ruleset{
+			Rules:    ex.Rules,
+			AggRules: ex.AggRules,
+			Lattices: ex.Lattices,
+		}); err != nil {
+			return fmt.Errorf("%s: %w", ex.File, err)
+		}
+	}
 	for _, k := range store.Order {
 		g := store.Groups[k]
-		if _, _, err := s.loadProgram(g.Text); err != nil {
+		if _, _, err := s.loadRuleset(syntax.Ruleset{
+			Rules:    g.Rules,
+			AggRules: g.AggRules,
+			Lattices: g.Lattices,
+		}); err != nil {
 			return fmt.Errorf("%s: %w", g.File, err)
 		}
 	}
-	s.rulesText = store.export()
+	storeText := store.export()
+	switch {
+	case s.baseRulesText != "" && storeText != "":
+		s.rulesText = s.baseRulesText + "\n\n" + storeText
+	case s.baseRulesText != "":
+		s.rulesText = s.baseRulesText
+	default:
+		s.rulesText = storeText
+	}
 	s.derivedDB = nil
 	s.derivedProv = nil
 	s.gen++
@@ -747,15 +799,8 @@ func (s *session) loadFile(path string) ([]syntax.Query, []string, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	for _, r := range ruleset.Rules {
-		if r.Head.Pred == "_q_" {
-			return nil, nil, fmt.Errorf("predicate name _q_ is reserved for query evaluation")
-		}
-	}
-	for _, ar := range ruleset.AggRules {
-		if ar.Head.Pred == "_q_" {
-			return nil, nil, fmt.Errorf("predicate name _q_ is reserved for query evaluation")
-		}
+	if err := validateNoReservedPred(ruleset); err != nil {
+		return nil, nil, err
 	}
 	return s.loadRuleset(ruleset)
 }

@@ -65,11 +65,6 @@ func runMCP(args []string) {
 		os.Exit(1)
 	}
 
-	if err := rulesSourceConflict(*rulesDir, flags.Args()); err != nil {
-		fmt.Fprintf(os.Stderr, "datalog mcp: %v\n", err)
-		os.Exit(1)
-	}
-
 	h, closeFn, err := newMCPHandlers(*dataDir, *configPath, flags.Args(), *rulesDir, *timeout, *maxFacts, false, *provenance)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "datalog mcp: %v\n", err)
@@ -355,39 +350,9 @@ func newMCPHandlers(dataDir, configPath string, ruleFiles []string, rulesDir str
 		}
 	}
 
-	var store *ruleStore
-	if rulesDir != "" {
-		// loadRuleStore validates all-or-nothing and names the offending
-		// file on any error (rulestore.go's doc comment) — a startup failure
-		// here is exactly as fatal as a malformed monolithic rules file
-		// always was, just attributed to one file in the directory instead
-		// of the single positional argument.
-		s, err := loadRuleStore(rulesDir)
-		if err != nil {
-			closeFn()
-			return nil, nil, fmt.Errorf("loading rules directory %s: %w", rulesDir, err)
-		}
-		store = s
-		// session.loadRuleStore is the one rebuild chokepoint (session.go,
-		// doc/features/workbench-v2.md work item 1 design decision 3): it
-		// loads every group through session.loadProgram — the same
-		// fact-routing path the positional-file path below uses — rather
-		// than writing sess.rules/aggRules/facts directly here. loadProgram
-		// routes ground facts (body-less rules) into s.facts, where buildDB
-		// folds them into the BASE database; appending them into s.rules
-		// instead would evaluate them as derived rules, silently changing
-		// base/derived classification (listPredicates) and base-DB contents
-		// versus loading the identical statements from a monolith. Queries
-		// cannot occur here (loadRuleStore already rejected them per file),
-		// so the returned queries slice is always empty; errors are wrapped
-		// with the group's filename so attribution survives the shared path.
-		if err := sess.loadRuleStore(s); err != nil {
-			closeFn()
-			return nil, nil, fmt.Errorf("loading rules directory %s: %w", rulesDir, err)
-		}
-	} else {
+	if len(ruleFiles) > 0 {
 		var rulesText strings.Builder
-		for _, rf := range ruleFiles {
+		for i, rf := range ruleFiles {
 			data, err := os.ReadFile(rf)
 			if err != nil {
 				closeFn()
@@ -412,9 +377,46 @@ func newMCPHandlers(dataDir, configPath string, ruleFiles []string, rulesDir str
 				fmt.Fprintf(os.Stderr, "datalog: %s: %d embedded query statement(s) ignored "+
 					"(startup rule files load rules only; use the query tool to run queries)\n", rf, len(queries))
 			}
-			rulesText.Write(data)
+			if i > 0 {
+				rulesText.WriteString("\n\n")
+			}
+			rulesText.WriteString(strings.TrimRight(string(data), "\n"))
 		}
 		sess.rulesText = rulesText.String()
+		if rulesDir != "" {
+			sess.freezeBaseRules(sess.rulesText)
+		}
+	}
+
+	var store *ruleStore
+	if rulesDir != "" {
+		// loadRuleStore validates all-or-nothing and names the offending
+		// file on any error (rulestore.go's doc comment) — a startup failure
+		// here is exactly as fatal as a malformed monolithic rules file
+		// always was, just attributed to one file in the directory instead
+		// of the single positional argument.
+		s, err := loadRuleStore(rulesDir)
+		if err != nil {
+			closeFn()
+			return nil, nil, fmt.Errorf("loading rules directory %s: %w", rulesDir, err)
+		}
+		store = s
+		// session.loadRuleStore is the one rebuild chokepoint (session.go):
+		// it preserves any read-only base rules loaded from positional files
+		// above and layers the store's extra files and managed groups on top.
+		if err := sess.loadRuleStore(s); err != nil {
+			closeFn()
+			return nil, nil, fmt.Errorf("loading rules directory %s: %w", rulesDir, err)
+		}
+	}
+
+	if len(sess.rules) > 0 || len(sess.aggRules) > 0 {
+		if db, err := sess.buildDB(); err == nil {
+			rs := syntax.Ruleset{Rules: sess.rules, AggRules: sess.aggRules, Lattices: sess.lattices}
+			for _, u := range seminaive.New(defaultEngineOpts(sess.engineOpts...)...).CheckUndefined(rs, db) {
+				fmt.Fprintf(os.Stderr, "datalog: warning: %s\n", u.String())
+			}
+		}
 	}
 
 	// schemaRev is built from whatever sess.authoringCfg ended up holding above
@@ -978,6 +980,7 @@ type queryOutput struct {
 	Total     int          `json:"total"`
 	Truncated bool         `json:"truncated"`
 	Stats     []statOutput `json:"stats"`
+	Warnings  []string     `json:"warnings,omitempty"`
 }
 
 func (h *mcpHandlers) query(ctx context.Context, in queryInput) (queryOutput, error) {
@@ -1053,12 +1056,19 @@ func (h *mcpHandlers) query(ctx context.Context, in queryInput) (queryOutput, er
 		}
 	}
 
+	var warnings []string
+	fullRS := syntax.Ruleset{Rules: snap.rules, AggRules: snap.aggRules, Lattices: snap.lattices}
+	for _, u := range seminaive.New(defaultEngineOpts(snap.engineOpts...)...).CheckUndefinedFor(syntax.Ruleset{Queries: []syntax.Query{*q}}, fullRS, snap.db) {
+		warnings = append(warnings, u.String())
+	}
+
 	return queryOutput{
 		Vars:      vars,
 		Rows:      outRows,
 		Total:     n,
 		Truncated: n > serialize,
 		Stats:     outStats,
+		Warnings:  warnings,
 	}, nil
 }
 
@@ -1088,28 +1098,84 @@ func rejectAnonQueryVars(q *syntax.Query) error {
 				"name every column you want returned (e.g. %s), or use an underscore-prefixed "+
 				"variable (e.g. _Ignored) for positions you don't care about", exampleNamedQuery(q))
 		}
+		for _, na := range atom.NamedArgs {
+			v, ok := na.Term.(datalog.Variable)
+			if !ok || !strings.HasPrefix(string(v), "?") {
+				continue
+			}
+			return fmt.Errorf("query: anonymous variables ('?' or bare '_') are not allowed outside negated atoms: "+
+				"name every column you want returned (e.g. %s), or use an underscore-prefixed "+
+				"variable (e.g. _Ignored) for positions you don't care about", exampleNamedQuery(q))
+		}
 	}
 	return nil
 }
 
-// exampleNamedQuery rewrites the offending query with A, B, C... in place
-// of its anonymous variables, so the error shows the fix applied to the
-// model's own query rather than an unrelated example.
+// exampleNamedQuery rewrites the offending query with fresh variable names
+// (A..Z, then V1, V2, ...) in place of its anonymous variables, skipping any
+// variable names already present in q, so the error shows a valid query with
+// the fix applied rather than leaving ?8/?9 behind.
 func exampleNamedQuery(q *syntax.Query) string {
-	names := []string{"A", "B", "C", "D", "E", "F", "G", "H"}
-	next := 0
+	used := make(map[string]bool)
+	for _, atom := range q.Body {
+		for _, term := range atom.Terms {
+			if v, ok := term.(datalog.Variable); ok && !strings.HasPrefix(string(v), "?") {
+				used[string(v)] = true
+			}
+		}
+		for _, na := range atom.NamedArgs {
+			if v, ok := na.Term.(datalog.Variable); ok && !strings.HasPrefix(string(v), "?") {
+				used[string(v)] = true
+			}
+		}
+	}
+
+	letterIdx := 0
+	numIdx := 1
+	nextName := func() datalog.Variable {
+		for letterIdx < 26 {
+			cand := string(rune('A' + letterIdx))
+			letterIdx++
+			if !used[cand] {
+				used[cand] = true
+				return datalog.Variable(cand)
+			}
+		}
+		for {
+			cand := fmt.Sprintf("V%d", numIdx)
+			numIdx++
+			if !used[cand] {
+				used[cand] = true
+				return datalog.Variable(cand)
+			}
+		}
+	}
+
 	fixed := syntax.Query{Body: make([]syntax.Atom, len(q.Body))}
 	for i, atom := range q.Body {
-		terms := make([]datalog.Term, len(atom.Terms))
-		for j, term := range atom.Terms {
-			if v, ok := term.(datalog.Variable); ok && strings.HasPrefix(string(v), "?") && next < len(names) {
-				terms[j] = datalog.Variable(names[next])
-				next++
-				continue
+		var terms []datalog.Term
+		if len(atom.Terms) > 0 {
+			terms = make([]datalog.Term, len(atom.Terms))
+			for j, term := range atom.Terms {
+				if v, ok := term.(datalog.Variable); ok && strings.HasPrefix(string(v), "?") {
+					terms[j] = nextName()
+					continue
+				}
+				terms[j] = term
 			}
-			terms[j] = term
 		}
-		fixed.Body[i] = syntax.Atom{Pred: atom.Pred, Terms: terms, Negated: atom.Negated, Expr: atom.Expr}
+		var named []syntax.NamedArg
+		if len(atom.NamedArgs) > 0 {
+			named = make([]syntax.NamedArg, len(atom.NamedArgs))
+			for j, na := range atom.NamedArgs {
+				if v, ok := na.Term.(datalog.Variable); ok && strings.HasPrefix(string(v), "?") {
+					named[j] = syntax.NamedArg{Name: na.Name, Term: nextName()}
+					continue
+				}
+				named[j] = na
+			}
+		}
+		fixed.Body[i] = syntax.Atom{Pred: atom.Pred, Terms: terms, NamedArgs: named, Negated: atom.Negated, Expr: atom.Expr}
 	}
 	return strings.TrimSpace(fixed.String())
 }
@@ -1269,7 +1335,7 @@ type listPredicatesInput struct{}
 type predicateInfo struct {
 	Name  string `json:"name"`
 	Arity int    `json:"arity"`
-	Facts int    `json:"facts"`
+	Facts int    `json:"facts" jsonschema:"number of currently known facts, or -1 for a lazy source (such as a Parquet unnest/omit_null column) whose exact count is unknown until evaluated"`
 	Use   string `json:"use,omitempty"`
 }
 

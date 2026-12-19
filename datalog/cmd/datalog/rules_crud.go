@@ -244,11 +244,21 @@ func (h *mcpHandlers) putRuleGroup(in putRuleGroupInput) (putRuleGroupOutput, er
 		return putRuleGroupOutput{}, fmt.Errorf("put_rule_group: %w", err)
 	}
 
-	// Trial-compile the FULL prospective ruleset: every OTHER group's parsed
+	// Trial-compile the FULL prospective ruleset: read-only base rules plus
+	// read-only extra files in the store plus every OTHER group's parsed
 	// Rules/AggRules untouched, plus this group's freshly parsed statements —
 	// so a group that compiles in isolation but breaks stratification/safety
-	// against the rest of the store is refused before any disk write.
-	prospective := syntax.Ruleset{}
+	// against the rest of the session is refused before any disk write.
+	prospective := syntax.Ruleset{
+		Rules:    append([]syntax.Rule(nil), h.sess.baseRules...),
+		AggRules: append([]syntax.AggregateRule(nil), h.sess.baseAggRules...),
+		Lattices: append([]syntax.LatticeDecl(nil), h.sess.baseLattices...),
+	}
+	for _, ex := range h.rules.Extras {
+		prospective.Rules = append(prospective.Rules, ex.Rules...)
+		prospective.AggRules = append(prospective.AggRules, ex.AggRules...)
+		prospective.Lattices = append(prospective.Lattices, ex.Lattices...)
+	}
 	for _, k := range h.rules.Order {
 		if k == wantKey {
 			continue // superseded by newGroup below
@@ -262,7 +272,11 @@ func (h *mcpHandlers) putRuleGroup(in putRuleGroupInput) (putRuleGroupOutput, er
 	prospective.AggRules = append(prospective.AggRules, newGroup.AggRules...)
 	prospective.Lattices = append(prospective.Lattices, newGroup.Lattices...)
 
-	if _, err := seminaive.New(defaultEngineOpts(h.sess.engineOpts...)...).Compile(prospective); err != nil {
+	resolvedProspective, err := resolveNamedArgsForDB(prospective, h.sess.dataDB)
+	if err != nil {
+		return putRuleGroupOutput{}, fmt.Errorf("put_rule_group: %s/%d: %w", in.Head, in.Arity, err)
+	}
+	if _, err := seminaive.New(defaultEngineOpts(h.sess.engineOpts...)...).Compile(resolvedProspective); err != nil {
 		return putRuleGroupOutput{}, fmt.Errorf("put_rule_group: %s/%d compiles alone but breaks the full ruleset: %w",
 			in.Head, in.Arity, err)
 	}
@@ -285,6 +299,16 @@ func (h *mcpHandlers) putRuleGroup(in putRuleGroupInput) (putRuleGroupOutput, er
 		return putRuleGroupOutput{}, err
 	}
 
+	groupPath := filepath.Join(h.rules.Dir, wantKey.filename())
+	for i := range newGroup.Rules {
+		newGroup.Rules[i].Source = groupPath
+	}
+	for i := range newGroup.AggRules {
+		newGroup.AggRules[i].Source = groupPath
+	}
+	for i := range newGroup.Lattices {
+		newGroup.Lattices[i].Source = groupPath
+	}
 	isCreate := !exists
 	h.rules.Groups[wantKey] = &ruleStoreGroup{
 		Key:      wantKey,
@@ -319,6 +343,15 @@ func (h *mcpHandlers) putRuleGroup(in putRuleGroupInput) (putRuleGroupOutput, er
 	if err != nil {
 		return putRuleGroupOutput{}, err
 	}
+	warnings := append([]string(nil), ruleset.Warnings...)
+	target := syntax.Ruleset{
+		Rules:    newGroup.Rules,
+		AggRules: newGroup.AggRules,
+		Lattices: newGroup.Lattices,
+	}
+	for _, u := range seminaive.New(defaultEngineOpts(h.sess.engineOpts...)...).CheckUndefinedFor(target, prospective, full) {
+		warnings = append(warnings, u.String())
+	}
 	if h.onChange != nil {
 		h.onChange()
 	}
@@ -329,7 +362,7 @@ func (h *mcpHandlers) putRuleGroup(in putRuleGroupInput) (putRuleGroupOutput, er
 		Revision:   newRevision,
 		File:       wantKey.filename(),
 		Predicates: countPredicates(full),
-		Warnings:   ruleset.Warnings,
+		Warnings:   warnings,
 	}, nil
 }
 

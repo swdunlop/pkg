@@ -310,7 +310,8 @@ type Provenance struct {
 	// rule field (isAgg true). stratify.go's stratum.aggRuleIdx carries this
 	// same flat numbering through stratification's regrouping, exactly like
 	// ruleIdx does for plain rules.
-	aggRules []syntax.AggregateRule
+	aggRules    []syntax.AggregateRule
+	ruleOrigIdx []int // original index of each rules[i] in syntax.Ruleset.Rules
 
 	// dict is the frozen Dict from the evaluation that produced the current
 	// witnesses. It is immutable after publish (see internal/interned's
@@ -406,7 +407,7 @@ func WithProvenance() Option {
 	return func(e *Engine) { e.provenance = true }
 }
 
-func newProvenanceSnapshot(rules []syntax.Rule, aggRules []syntax.AggregateRule, lattices map[latticeKey]syntax.LatticeDecl, dict *interned.Dict, witnesses map[uint64]witness, existing interned.InternedFactSet, edbFallback datalog.Database) *Provenance {
+func newProvenanceSnapshot(rules []syntax.Rule, ruleOrigIdx []int, aggRules []syntax.AggregateRule, lattices map[latticeKey]syntax.LatticeDecl, dict *interned.Dict, witnesses map[uint64]witness, existing interned.InternedFactSet, edbFallback datalog.Database) *Provenance {
 	factsByKey := make(map[uint64]interned.InternedFact, len(existing.Index))
 	for pa := range existing.ByPred {
 		for _, f := range existing.Get(pa.Pred, pa.Arity) {
@@ -414,7 +415,7 @@ func newProvenanceSnapshot(rules []syntax.Rule, aggRules []syntax.AggregateRule,
 		}
 	}
 	p := &Provenance{}
-	p.install(rules, aggRules, lattices, dict, witnesses, existing.Index, factsByKey, edbFallback)
+	p.install(rules, ruleOrigIdx, aggRules, lattices, dict, witnesses, existing.Index, factsByKey, edbFallback)
 	return p
 }
 
@@ -423,10 +424,11 @@ func newProvenanceSnapshot(rules []syntax.Rule, aggRules []syntax.AggregateRule,
 // Nothing about a failed or in-progress Transform is ever visible through p:
 // the caller's *Provenance is only mutated here, at the very end of a
 // successful run.
-func (p *Provenance) install(rules []syntax.Rule, aggRules []syntax.AggregateRule, lattices map[latticeKey]syntax.LatticeDecl, dict *interned.Dict, witnesses map[uint64]witness, present map[uint64]struct{}, factsByKey map[uint64]interned.InternedFact, edbFallback datalog.Database) {
+func (p *Provenance) install(rules []syntax.Rule, ruleOrigIdx []int, aggRules []syntax.AggregateRule, lattices map[latticeKey]syntax.LatticeDecl, dict *interned.Dict, witnesses map[uint64]witness, present map[uint64]struct{}, factsByKey map[uint64]interned.InternedFact, edbFallback datalog.Database) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.rules = rules
+	p.ruleOrigIdx = ruleOrigIdx
 	p.aggRules = aggRules
 	p.lattices = lattices
 	p.dict = dict
@@ -534,6 +536,24 @@ func (p *Provenance) aggRuleDoc(idx int) string {
 	return p.aggRules[idx].Doc
 }
 
+func (p *Provenance) ruleIdentity(idx int) (origIdx int, source string, line int) {
+	if idx < 0 || idx >= len(p.rules) {
+		return -1, "", 0
+	}
+	origIdx = idx
+	if idx < len(p.ruleOrigIdx) {
+		origIdx = p.ruleOrigIdx[idx]
+	}
+	return origIdx, p.rules[idx].Source, p.rules[idx].Line
+}
+
+func (p *Provenance) aggRuleIdentity(idx int) (origIdx int, source string, line int) {
+	if idx < 0 || idx >= len(p.aggRules) {
+		return -1, "", 0
+	}
+	return idx, p.aggRules[idx].Source, p.aggRules[idx].Line
+}
+
 // Derivation is one step of a witness-provenance explanation: the resolved
 // fact, the rule that derived it (rendered as text -- and, once the
 // predicate-docs feature lands, as Doc), the ground detail lines for its
@@ -551,6 +571,18 @@ type Derivation struct {
 	Rule    string // the deriving rule's rendered text, doc block excluded (empty when Base)
 	Doc     string // the deriving rule's %% doc text (or .lattice %% doc when the rule itself is undocumented)
 	Lattice string // non-empty when Fact belongs to a .lattice predicate (e.g. "min(hops)")
+
+	// RuleIndex identifies the deriving rule within the syntax.Ruleset passed
+	// to Compile: 0-based index into Ruleset.Rules when Aggregate is false, or
+	// into Ruleset.AggRules when Aggregate is true. Set to -1 for nodes without
+	// a deriving rule (Base facts, Repeated back-references, or synthetic
+	// aggregate sample containers).
+	RuleIndex int
+
+	// RuleSource and RuleLine carry the deriving rule's source file path and
+	// 1-based line number from syntax.Rule / syntax.AggregateRule, when set.
+	RuleSource string
+	RuleLine   int
 
 	Detail []string // ground renderings of constraints, is-expressions, builtins, and negated atoms
 
@@ -609,7 +641,7 @@ func (p *Provenance) Explain(fact datalog.Fact) (Derivation, bool) {
 	fk, ok := p.resolveKey(fact)
 	if !ok {
 		if p.hasBaseFactInEDB(fact) {
-			return Derivation{Fact: fact, Base: true}, true
+			return Derivation{Fact: fact, Base: true, RuleIndex: -1}, true
 		}
 		return Derivation{}, false
 	}
@@ -747,33 +779,37 @@ func (p *Provenance) factKey(fact datalog.Fact) (uint64, bool) {
 func (p *Provenance) explainLocked(fk uint64, fact datalog.Fact) Derivation {
 	w, ok := p.witnesses[fk]
 	if !ok {
-		return Derivation{Fact: fact, Base: true}
+		return Derivation{Fact: fact, Base: true, RuleIndex: -1}
 	}
 	if w.isAgg {
 		return p.explainAggLocked(w, fact, func(bw bodyWitness) Derivation {
 			bfact := p.dict.DeInternFact(bw.fact)
 			_, hasWitness := p.witnesses[bw.key]
-			return Derivation{Fact: bfact, Base: !hasWitness}
+			return Derivation{Fact: bfact, Base: !hasWitness, RuleIndex: -1}
 		})
 	}
 	body := make([]Derivation, len(w.body))
 	for i, bw := range w.body {
 		bfact := p.dict.DeInternFact(bw.fact)
 		_, hasWitness := p.witnesses[bw.key]
-		body[i] = Derivation{Fact: bfact, Base: !hasWitness}
+		body[i] = Derivation{Fact: bfact, Base: !hasWitness, RuleIndex: -1}
 	}
 	doc := p.ruleDoc(w.rule)
 	latBadge, latDoc := p.latticeMeta(fact.Name, len(fact.Terms))
 	if doc == "" && latDoc != "" {
 		doc = latDoc
 	}
+	ruleIdx, ruleSrc, ruleLine := p.ruleIdentity(w.rule)
 	return Derivation{
-		Fact:    fact,
-		Rule:    p.ruleText(w.rule),
-		Doc:     doc,
-		Lattice: latBadge,
-		Detail:  w.detail,
-		Body:    body,
+		Fact:       fact,
+		Rule:       p.ruleText(w.rule),
+		Doc:        doc,
+		Lattice:    latBadge,
+		RuleIndex:  ruleIdx,
+		RuleSource: ruleSrc,
+		RuleLine:   ruleLine,
+		Detail:     w.detail,
+		Body:       body,
 	}
 }
 
@@ -796,12 +832,16 @@ func (p *Provenance) explainAggLocked(w witness, fact datalog.Fact, bodyDerive f
 		for j, bw := range s.body {
 			sb[j] = bodyDerive(bw)
 		}
-		samples[i] = Derivation{Fact: fact, Detail: s.detail, Body: sb}
+		samples[i] = Derivation{Fact: fact, RuleIndex: -1, Detail: s.detail, Body: sb}
 	}
+	ruleIdx, ruleSrc, ruleLine := p.aggRuleIdentity(w.rule)
 	return Derivation{
 		Fact:       fact,
 		Rule:       p.aggRuleText(w.rule),
 		Doc:        p.aggRuleDoc(w.rule),
+		RuleIndex:  ruleIdx,
+		RuleSource: ruleSrc,
+		RuleLine:   ruleLine,
 		Body:       samples,
 		Aggregate:  true,
 		GroupCount: w.groupCount,
@@ -867,7 +907,7 @@ func (p *Provenance) ExplainTree(fact datalog.Fact, opts ...TreeOption) (Derivat
 	fk, ok := p.resolveKey(fact)
 	if !ok {
 		if p.hasBaseFactInEDB(fact) {
-			return Derivation{Fact: fact, Base: true}, true
+			return Derivation{Fact: fact, Base: true, RuleIndex: -1}, true
 		}
 		return Derivation{}, false
 	}
@@ -886,11 +926,11 @@ func (p *Provenance) explainTreeLocked(fk uint64, fact datalog.Fact, depth int, 
 	w, hasWitness := p.witnesses[fk]
 	if !hasWitness {
 		seen[fk] = true
-		return Derivation{Fact: fact, Base: true}
+		return Derivation{Fact: fact, Base: true, RuleIndex: -1}
 	}
 
 	if seen[fk] {
-		return Derivation{Fact: fact, Repeated: true}
+		return Derivation{Fact: fact, Repeated: true, RuleIndex: -1}
 	}
 	seen[fk] = true
 
@@ -903,12 +943,16 @@ func (p *Provenance) explainTreeLocked(fk uint64, fact datalog.Fact, depth int, 
 	if doc == "" && latDoc != "" {
 		doc = latDoc
 	}
+	ruleIdx, ruleSrc, ruleLine := p.ruleIdentity(w.rule)
 	d := Derivation{
-		Fact:    fact,
-		Rule:    p.ruleText(w.rule),
-		Doc:     doc,
-		Lattice: latBadge,
-		Detail:  w.detail,
+		Fact:       fact,
+		Rule:       p.ruleText(w.rule),
+		Doc:        doc,
+		Lattice:    latBadge,
+		RuleIndex:  ruleIdx,
+		RuleSource: ruleSrc,
+		RuleLine:   ruleLine,
+		Detail:     w.detail,
 	}
 
 	if depth >= cfg.maxDepth || *nodes >= cfg.maxNodes {
@@ -944,10 +988,14 @@ func (p *Provenance) explainTreeLocked(fk uint64, fact datalog.Fact, depth int, 
 // sample) and only its constituent body facts participate in seen/Repeated
 // sharing -- matching explainAggLocked's one-step shape.
 func (p *Provenance) explainTreeAggLocked(w witness, fact datalog.Fact, depth int, cfg *treeConfig, nodes *int, seen map[uint64]bool) Derivation {
+	ruleIdx, ruleSrc, ruleLine := p.aggRuleIdentity(w.rule)
 	d := Derivation{
 		Fact:       fact,
 		Rule:       p.aggRuleText(w.rule),
 		Doc:        p.aggRuleDoc(w.rule),
+		RuleIndex:  ruleIdx,
+		RuleSource: ruleSrc,
+		RuleLine:   ruleLine,
 		Aggregate:  true,
 		GroupCount: w.groupCount,
 		Sampled:    w.groupCount > len(w.sample),
@@ -975,7 +1023,7 @@ func (p *Provenance) explainTreeAggLocked(w witness, fact datalog.Fact, depth in
 			bfact := p.dict.DeInternFact(bw.fact)
 			sb = append(sb, p.explainTreeLocked(bw.key, bfact, depth+1, cfg, nodes, seen))
 		}
-		d.Body = append(d.Body, Derivation{Fact: fact, Detail: s.detail, Body: sb})
+		d.Body = append(d.Body, Derivation{Fact: fact, RuleIndex: -1, Detail: s.detail, Body: sb})
 	}
 	return d
 }

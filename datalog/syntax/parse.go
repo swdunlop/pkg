@@ -858,6 +858,13 @@ func (p *parser) takeDoc() string {
 	return strings.Join(p.current.doc, "\n")
 }
 
+func (p *parser) lineOf(pos int) int {
+	if pos > len(p.lex.input) {
+		pos = len(p.lex.input)
+	}
+	return 1 + strings.Count(p.lex.input[:pos], "\n")
+}
+
 func (p *parser) parseStatement() (Statement, error) {
 	doc := p.takeDoc()
 
@@ -888,7 +895,7 @@ func (p *parser) parseStatement() (Statement, error) {
 		if _, err := p.expectStatementEnd(tokDot); err != nil {
 			return nil, err
 		}
-		return &Rule{Head: head, Doc: doc}, nil
+		return &Rule{Head: head, Doc: doc, Line: p.lineOf(headPos)}, nil
 	case tokAnon:
 		// single-atom query: atom?
 		if _, err := p.expectStatementEnd(tokAnon); err != nil {
@@ -959,7 +966,7 @@ func (p *parser) parseStatement() (Statement, error) {
 							// not flow through parseTerm.
 							return nil, p.errorf(varTok.pos, "expected variable on left of aggregate '=', got reserved literal %q", varTok.val)
 						}
-						return p.parseAggregateBody(head, varTok.val, kind, doc)
+						return p.parseAggregateBody(head, varTok.val, kind, doc, p.lineOf(headPos))
 					}
 				}
 			}
@@ -981,7 +988,7 @@ func (p *parser) parseStatement() (Statement, error) {
 	if _, err := p.expectStatementEnd(tokDot); err != nil {
 		return nil, err
 	}
-	return &Rule{Head: head, Body: body, Doc: doc}, nil
+	return &Rule{Head: head, Body: body, Doc: doc, Line: p.lineOf(headPos)}, nil
 }
 
 // validateHeadAtom rejects atoms that cannot legally stand as a rule/fact
@@ -1009,7 +1016,7 @@ func (p *parser) validateHeadAtom(head Atom, pos int) error {
 	return nil
 }
 
-func (p *parser) parseAggregateBody(head Atom, resultVar string, kind AggregateKind, doc string) (*AggregateRule, error) {
+func (p *parser) parseAggregateBody(head Atom, resultVar string, kind AggregateKind, doc string, line int) (*AggregateRule, error) {
 	var aggTerm datalog.Term
 	if kind != AggCount {
 		if _, err := p.expect(tokLParen); err != nil {
@@ -1041,6 +1048,7 @@ func (p *parser) parseAggregateBody(head Atom, resultVar string, kind AggregateK
 		AggTerm:   aggTerm,
 		Body:      body,
 		Doc:       doc,
+		Line:      line,
 	}, nil
 }
 
@@ -1191,6 +1199,7 @@ func (p *parser) parseDirective(doc string) (Statement, error) {
 		Pred:    predTok.val,
 		Columns: cols,
 		Doc:     doc,
+		Line:    p.lineOf(dotPos),
 	}, nil
 }
 

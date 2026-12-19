@@ -114,6 +114,15 @@ type Rule struct {
 	// leading space per line stripped. "" means no doc comment. See
 	// writeDoc for the canonical round-trip form.
 	Doc string
+
+	// Source is the file path this rule was loaded from (populated by
+	// [LoadFile] and [LoadFS], or set by callers); empty when parsed from an
+	// unnamed string.
+	Source string
+
+	// Line is the 1-based line number of this rule's head in its source
+	// text, or 0 if constructed programmatically.
+	Line int
 }
 
 func (r Rule) String() string {
@@ -219,6 +228,14 @@ type AggregateRule struct {
 	// Doc is an optional doc comment attached to this aggregate rule. See
 	// Rule.Doc.
 	Doc string
+
+	// Source is the file path this aggregate rule was loaded from (populated
+	// by [LoadFile] and [LoadFS], or set by callers).
+	Source string
+
+	// Line is the 1-based line number of this rule's head in its source
+	// text, or 0 if constructed programmatically.
+	Line int
 }
 
 func (AggregateRule) isStatement() {}
@@ -315,6 +332,8 @@ type LatticeDecl struct {
 	Pred    string
 	Columns []LatticeColumn
 	Doc     string
+	Source  string
+	Line    int
 }
 
 func (LatticeDecl) isStatement() {}

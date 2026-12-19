@@ -190,8 +190,16 @@ func (c *Cache) MaxCacheBytes() int64 {
 	return c.opts.MaxCacheBytes
 }
 
-// ContextReader returns an [io.ReaderAt] bound to ctx so libraries expecting
-// io.ReaderAt (such as parquet-go) propagate cancellation into cache misses.
+// ContextReader returns an [io.ReaderAt] bound to ctx so scan-scoped readers
+// expecting io.ReaderAt (such as parquet-go's FileColumnChunk.PagesFrom)
+// propagate cancellation into cache misses.
+//
+// LIFETIME WARNING: Never pass a ContextReader to any API that caches or
+// retains the io.ReaderAt beyond ctx's lifetime (for example parquet.OpenFile,
+// FileColumnChunk.BloomFilterFrom, or any long-lived handle): once ctx is
+// canceled, the retained reader permanently fails with ctx.Err() for every
+// subsequent caller. Instead, prefetch the needed byte ranges under ctx with
+// [Cache.Prefetch] and pass the long-lived *Cache directly.
 func (c *Cache) ContextReader(ctx context.Context) io.ReaderAt {
 	return ctxReaderAt{cache: c, ctx: ctx}
 }

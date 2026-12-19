@@ -583,9 +583,11 @@ const mcpListPredicatesDescription = `List every predicate currently known to th
 from data (via the schema's sources/matchers) and predicates defined by
 rules (via put_rule_group or the rules the operator loaded at startup),
 together with their arity, current fact count, and - when the schema
-declared it - a human-readable "use" description. Call this to get an
-overview before writing rules or queries, or after a schema or rule-group
-write to confirm what changed.`
+declared it - a human-readable "use" description. A fact count of -1
+means the predicate is backed by a lazy source (such as a Parquet
+unnest or omit_null column) whose exact count is unknown until it has
+been evaluated. Call this to get an overview before writing rules or
+queries, or after a schema or rule-group write to confirm what changed.`
 
 // mcpDescribeDescription documents describe.
 const mcpDescribeDescription = `Describe one predicate by name: everything known about it, across every
@@ -599,7 +601,9 @@ For each arity the predicate is known under, returns:
   arity        - the arity itself.
   factCount    - how many facts currently exist for this predicate/arity
                  (0 for a predicate that is only referenced, never loaded
-                 or derived).
+                 or derived; -1 for a lazy source such as a Parquet unnest
+                 or omit_null column whose exact count is unknown until
+                 evaluated).
   declaration  - name, docs ("use", markdown), and per-term names/docs/
                  types, when known. For a rule-derived predicate this may
                  be ASSEMBLED automatically: a term gets a name when every

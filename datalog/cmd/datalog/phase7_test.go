@@ -10,6 +10,7 @@ import (
 
 	"swdunlop.dev/pkg/datalog"
 	"swdunlop.dev/pkg/datalog/memory"
+	"swdunlop.dev/pkg/datalog/syntax"
 )
 
 func TestReplWhyBriefAndLoadInclude(t *testing.T) {
@@ -107,5 +108,60 @@ temp_proc(Pid, Name) :- proc(pid: Pid, name: Name, path: Path), @ci_starts_with(
 	}
 	if !strings.Contains(out.Tree, "Process executing out of temp directory.") {
 		t.Fatalf("expected doc comment in narrative MCP explain:\n%s", out.Tree)
+	}
+}
+
+func TestExampleNamedQueryMoreThanEightAnonVars(t *testing.T) {
+	stmt, err := syntax.ParseStatement(`service(K, _, _, _, _, _, _, _, _, _, _)?`)
+	if err != nil {
+		t.Fatalf("ParseStatement: %v", err)
+	}
+	q := stmt.(*syntax.Query)
+	got := exampleNamedQuery(q)
+	if strings.Contains(got, "?") && !strings.HasSuffix(got, "?") {
+		t.Fatalf("exampleNamedQuery left anonymous '?' in suggestion: %q", got)
+	}
+	if strings.Contains(got, "?8") || strings.Contains(got, "?9") {
+		t.Fatalf("exampleNamedQuery left ?8/?9 in suggestion: %q", got)
+	}
+	// Suggestion must itself parse as a valid query with no anonymous variables.
+	reParsed, err := syntax.ParseStatement(got)
+	if err != nil {
+		t.Fatalf("exampleNamedQuery produced unparseable query %q: %v", got, err)
+	}
+	if err := rejectAnonQueryVars(reParsed.(*syntax.Query)); err != nil {
+		t.Fatalf("exampleNamedQuery suggestion %q still rejected: %v", got, err)
+	}
+	// Must not reuse K.
+	if strings.Count(got, ", K,") > 0 {
+		t.Fatalf("exampleNamedQuery collided with existing var K: %q", got)
+	}
+}
+
+func TestQueryStatsDoesNotDuplicateRuleStratum(t *testing.T) {
+	b := memory.NewBuilder()
+	_ = b.AddFact(datalog.Fact{Name: "seed", Terms: []datalog.Constant{datalog.String("k1")}})
+	s := &session{provenanceEnabled: true, dataDB: b.Build()}
+	if _, err := s.setRules(`hit(K) :- seed(K).`); err != nil {
+		t.Fatalf("setRules: %v", err)
+	}
+	h := &mcpHandlers{sess: s}
+	qout, err := h.query(context.Background(), queryInput{Query: `hit(K)?`})
+	if err != nil {
+		t.Fatalf("query: %v", err)
+	}
+	hitCount := 0
+	for _, st := range qout.Stats {
+		if st.RuleCount == 0 && st.AggCount == 0 {
+			t.Errorf("unexpected empty 0-rule/0-agg stratum in query stats: %+v", st)
+		}
+		for _, p := range st.Predicates {
+			if p == "hit" {
+				hitCount++
+			}
+		}
+	}
+	if hitCount != 1 {
+		t.Errorf("stratum 'hit' appeared %d times in query stats, want 1: %+v", hitCount, qout.Stats)
 	}
 }

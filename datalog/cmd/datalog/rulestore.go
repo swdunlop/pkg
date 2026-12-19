@@ -11,25 +11,6 @@ import (
 	"swdunlop.dev/pkg/datalog/syntax"
 )
 
-// errRulesSourceConflict is returned by rulesSourceConflict when both a
-// --rules directory and one or more positional rule files were given —
-// the one error message shared verbatim by `datalog serve` and `datalog
-// mcp` (mcp.go's runMCP, serve.go's runServe), so the wording and the
-// condition it fires on can't drift between the two dispatch sites.
-var errRulesSourceConflict = fmt.Errorf("use --rules or positional rule files, not both")
-
-// rulesSourceConflict reports whether rulesDir and ruleFiles were BOTH
-// given — the two ways of naming a session's rules are mutually exclusive
-// (doc/features/workbench-v2.md work item 1), since there is no sensible
-// way to merge "load this directory" with "also load these specific
-// files" without inventing an ordering the directory store doesn't have.
-func rulesSourceConflict(rulesDir string, ruleFiles []string) error {
-	if rulesDir != "" && len(ruleFiles) > 0 {
-		return errRulesSourceConflict
-	}
-	return nil
-}
-
 // groupKey identifies one rule group: all rules and aggregate rules sharing
 // a head predicate name and arity (doc/features/workbench-v2.md design
 // decision 4, "The monolithic ruleset file is retired" — the canonical
@@ -279,18 +260,30 @@ type ruleStoreGroup struct {
 	Revision int
 }
 
-// ruleStore is a loaded rules/ directory: every group file, parsed and
-// validated, keyed by groupKey and also available in filename order. This
-// is the load-time result threaded into a session (session.rulesText is set
-// to ruleStore.export()) and is the seam a later task's CRUD layer builds
-// on: per-group Text is already isolated here, so adding revision counters
-// and put/get/delete methods needs no change to how loading works — see
-// doc/features/workbench-v2.md work item 1's note that this task leaves
-// "a small, obvious seam, not speculative machinery."
+// ruleStoreExtra is a read-only .dl file inside a rules/ directory whose
+// filename does not match <head>_<arity>.dl (for example, a technique-named
+// multi-head file such as active_setup.dl). It is loaded into the session
+// alongside managed group files and participates in evaluation, provenance,
+// and live watcher reloads, but is not exposed to put_rule_group or
+// delete_rule_group.
+type ruleStoreExtra struct {
+	File     string // base filename, e.g. "active_setup.dl"
+	Path     string // full path on disk
+	Text     string
+	Rules    []syntax.Rule
+	AggRules []syntax.AggregateRule
+	Lattices []syntax.LatticeDecl
+}
+
+// ruleStore is a loaded rules/ directory: every managed group file
+// (<head>_<arity>.dl), parsed and validated, keyed by groupKey and also
+// available in filename order, plus any read-only non-group .dl files
+// (Extras) present in the same directory.
 type ruleStore struct {
 	Dir    string
 	Order  []groupKey // filename order, matching directory listing order
 	Groups map[groupKey]*ruleStoreGroup
+	Extras []ruleStoreExtra // sorted by filename; read-only non-group .dl files
 
 	// deletedHighWater tracks, per groupKey that has ever been DELETED from
 	// this store during its process lifetime, the highest Revision that key
@@ -315,18 +308,32 @@ type ruleStore struct {
 	deletedHighWater map[groupKey]int
 }
 
-// export concatenates every group's Text in filename order, exactly as
-// exportGroups does for an in-memory split — the store's own Export
+// export concatenates every file's Text in filename order (both managed
+// group files and read-only extra .dl files) — the store's own Export
 // operation, and also how a loaded rules/ directory's content is rendered
-// into session.rulesText for every existing surface (REPL history, the
-// workbench's Rules pane, etc.) that expects one document.
+// into session.rulesText for every existing surface that expects one document.
 func (rs *ruleStore) export() string {
+	type item struct {
+		file string
+		text string
+	}
+	items := make([]item, 0, len(rs.Order)+len(rs.Extras))
+	for _, k := range rs.Order {
+		g := rs.Groups[k]
+		items = append(items, item{file: g.File, text: g.Text})
+	}
+	for _, ex := range rs.Extras {
+		items = append(items, item{file: ex.File, text: ex.Text})
+	}
+	sort.Slice(items, func(i, j int) bool {
+		return items[i].file < items[j].file
+	})
 	var buf strings.Builder
-	for i, k := range rs.Order {
+	for i, it := range items {
 		if i > 0 {
 			buf.WriteString("\n\n")
 		}
-		buf.WriteString(rs.Groups[k].Text)
+		buf.WriteString(it.text)
 	}
 	return buf.String()
 }
@@ -366,9 +373,32 @@ func loadRuleStore(dir string) (*ruleStore, error) {
 
 	rs := &ruleStore{Dir: dir, Groups: map[groupKey]*ruleStoreGroup{}}
 	for _, name := range names {
+		full := filepath.Join(dir, name)
 		key, err := parseGroupFilename(name)
 		if err != nil {
-			return nil, fmt.Errorf("rules store: %w", err)
+			// Non-<head>_<arity>.dl file (e.g. a technique-named file like
+			// active_setup.dl that may contain multiple heads): load it as a
+			// read-only extra file alongside managed group files.
+			data, rerr := os.ReadFile(full)
+			if rerr != nil {
+				return nil, fmt.Errorf("rules store: reading %s: %w", name, rerr)
+			}
+			ruleset, perr := syntax.LoadFile(full)
+			if perr != nil {
+				return nil, fmt.Errorf("rules store: %s: %w", name, perr)
+			}
+			if rerr := validateNoReservedPred(ruleset); rerr != nil {
+				return nil, fmt.Errorf("rules store: %s: %w", name, rerr)
+			}
+			rs.Extras = append(rs.Extras, ruleStoreExtra{
+				File:     name,
+				Path:     full,
+				Text:     strings.TrimRight(string(data), "\n"),
+				Rules:    ruleset.Rules,
+				AggRules: ruleset.AggRules,
+				Lattices: ruleset.Lattices,
+			})
+			continue
 		}
 		// filename() is injective over groupKeys, but parseGroupFilename is
 		// deliberately lenient about spellings it would never emit (a
@@ -383,7 +413,6 @@ func loadRuleStore(dir string) (*ruleStore, error) {
 				name, key.Head, key.Arity, canonical)
 		}
 
-		full := filepath.Join(dir, name)
 		data, err := os.ReadFile(full)
 		if err != nil {
 			return nil, fmt.Errorf("rules store: reading %s: %w", name, err)
@@ -406,6 +435,15 @@ func loadRuleStore(dir string) (*ruleStore, error) {
 		}
 
 		g := groups[key]
+		for i := range g.Rules {
+			g.Rules[i].Source = full
+		}
+		for i := range g.AggRules {
+			g.AggRules[i].Source = full
+		}
+		for i := range g.Lattices {
+			g.Lattices[i].Source = full
+		}
 		rs.Groups[key] = &ruleStoreGroup{
 			Key:      key,
 			File:     name,

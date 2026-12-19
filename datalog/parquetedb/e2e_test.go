@@ -11,7 +11,7 @@ import (
 	"github.com/parquet-go/parquet-go"
 	"swdunlop.dev/pkg/datalog"
 	"swdunlop.dev/pkg/datalog/parquetedb"
-	"swdunlop.dev/pkg/datalog/parquetedb/internal/s3sim"
+	"swdunlop.dev/pkg/datalog/parquetedb/s3sim"
 	"swdunlop.dev/pkg/datalog/seminaive"
 	"swdunlop.dev/pkg/datalog/syntax"
 )

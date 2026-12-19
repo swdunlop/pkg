@@ -276,10 +276,12 @@ func (e *Engine) Compile(ruleset syntax.Ruleset) (datalog.Transformer, error) {
 		}
 	}
 
-	// Separate facts from rules.
+	// Separate facts from rules, keeping each non-fact rule's original index
+	// in ruleset.Rules so provenance Derivations can report exact RuleIndex.
 	var facts []datalog.Fact
 	var rules []syntax.Rule
-	for _, r := range ruleset.Rules {
+	var ruleOrigIdx []int
+	for i, r := range ruleset.Rules {
 		if err := checkRuleArity(r.Head, r.Body); err != nil {
 			return nil, err
 		}
@@ -301,6 +303,7 @@ func (e *Engine) Compile(ruleset syntax.Ruleset) (datalog.Transformer, error) {
 				}
 			}
 			rules = append(rules, r)
+			ruleOrigIdx = append(ruleOrigIdx, i)
 		}
 	}
 	for _, ar := range ruleset.AggRules {
@@ -346,6 +349,7 @@ func (e *Engine) Compile(ruleset syntax.Ruleset) (datalog.Transformer, error) {
 
 	return &transformer{
 		rules:         rules,
+		ruleOrigIdx:   ruleOrigIdx,
 		aggRules:      ruleset.AggRules,
 		lattices:      lattices,
 		latticeList:   ruleset.Lattices,

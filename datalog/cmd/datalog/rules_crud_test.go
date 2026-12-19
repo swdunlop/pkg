@@ -1,11 +1,15 @@
 package main
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"swdunlop.dev/pkg/datalog"
+	"swdunlop.dev/pkg/datalog/memory"
 )
 
 // This file covers the rule-group CRUD tools (phase 1b,
@@ -705,5 +709,75 @@ func TestDeleteRuleGroup_DanglingReferenceIsNotAnError(t *testing.T) {
 	}
 	if sample.Total != 0 {
 		t.Errorf("sample_facts: b/1 total = %d, want 0 (a/1 deleted, b depends on it)", sample.Total)
+	}
+}
+
+func TestPutRuleGroup_NamedColumnArgs(t *testing.T) {
+	h, _ := newCrudTestHandlers(t, nil)
+
+	b := memory.NewBuilder()
+	b.AddDeclaration(datalog.Declaration{
+		Name: "autorun",
+		Terms: []datalog.TermDeclaration{
+			{Name: "entity_key", Type: datalog.TermString},
+			{Name: "autorun_kind", Type: datalog.TermString},
+			{Name: "norm_path", Type: datalog.TermString},
+		},
+	})
+	_ = b.AddFact(datalog.Fact{
+		Name: "autorun",
+		Terms: []datalog.Constant{
+			datalog.String("k1"),
+			datalog.String("active_setup"),
+			datalog.String(`c:\windows\evil.exe`),
+		},
+	})
+	h.sess.dataDB = b.Build()
+
+	out, err := h.putRuleGroup(putRuleGroupInput{
+		Head:  "hit",
+		Arity: 2,
+		Text:  `hit(Key, Path) :- autorun(entity_key: Key, autorun_kind: "active_setup", norm_path: Path).`,
+	})
+	if err != nil {
+		t.Fatalf("put_rule_group with named column args failed: %v", err)
+	}
+	if out.IsStale || out.Revision != 1 {
+		t.Fatalf("unexpected put_rule_group output: %+v", out)
+	}
+
+	qout, err := h.query(context.Background(), queryInput{Query: `hit(K, P)?`})
+	if err != nil {
+		t.Fatalf("query hit(K, P)? failed: %v", err)
+	}
+	if len(qout.Rows) != 1 || qout.Rows[0][0] != "k1" || qout.Rows[0][1] != `c:\windows\evil.exe` {
+		t.Fatalf("unexpected query rows: %+v", qout.Rows)
+	}
+	if len(qout.Warnings) != 0 {
+		t.Fatalf("unexpected query warnings for defined predicate: %v", qout.Warnings)
+	}
+}
+
+func TestPutRuleGroup_AndQuery_WarnOnUndefinedPredicate(t *testing.T) {
+	h, _ := newCrudTestHandlers(t, nil)
+
+	out, err := h.putRuleGroup(putRuleGroupInput{
+		Head:  "attack_hit",
+		Arity: 4,
+		Text:  `attack_hit("T1547.014", Key, "oops", Path) :- nosuch(Key, Path).`,
+	})
+	if err != nil {
+		t.Fatalf("put_rule_group: %v", err)
+	}
+	if len(out.Warnings) != 1 || !strings.Contains(out.Warnings[0], "nosuch/2") {
+		t.Fatalf("put_rule_group warnings = %v, want warning mentioning nosuch/2", out.Warnings)
+	}
+
+	qout, err := h.query(context.Background(), queryInput{Query: `nosuch(K, P)?`})
+	if err != nil {
+		t.Fatalf("query nosuch: %v", err)
+	}
+	if len(qout.Warnings) != 1 || !strings.Contains(qout.Warnings[0], "nosuch/2") {
+		t.Fatalf("query warnings = %v, want warning mentioning nosuch/2", qout.Warnings)
 	}
 }

@@ -12,24 +12,89 @@ import (
 	"swdunlop.dev/pkg/datalog/syntax"
 )
 
-// -- rulesSourceConflict ------------------------------------------------------
+// -- base rules beside --rules store -----------------------------------------
 
-// TestRulesSourceConflict covers the three states runServe/runMCP's shared
-// --rules-vs-positional-files check must distinguish: neither given (fine,
-// no rules at all), exactly one given (fine), and both given (error) --
-// "specifying both is an error" per the brief.
-func TestRulesSourceConflict(t *testing.T) {
-	if err := rulesSourceConflict("", nil); err != nil {
-		t.Errorf("neither given: got error %v, want nil", err)
+// TestBaseRulesBesideRuleStore verifies that positional rule files act as
+// read-only base rules layered beneath an editable --rules directory store:
+// base predicates are queryable, store groups can depend on or extend them,
+// list_rule_groups only surfaces editable store groups, and put/delete_rule_group
+// never lose base rules or base facts.
+func TestBaseRulesBesideRuleStore(t *testing.T) {
+	dir := t.TempDir()
+	basePath := filepath.Join(dir, "base.dl")
+	mustWriteFile(t, basePath, `
+technique("T1547.014", "Active Setup").
+seed("host-a").
+attack_hit("T1547.014", H) :- seed(H).
+`)
+	rulesDir := filepath.Join(dir, "store")
+	if err := os.MkdirAll(rulesDir, 0o755); err != nil {
+		t.Fatal(err)
 	}
-	if err := rulesSourceConflict("rules", nil); err != nil {
-		t.Errorf("only --rules given: got error %v, want nil", err)
+	mustWriteFile(t, filepath.Join(rulesDir, "custom_1.dl"), `custom(H) :- attack_hit("T1547.014", H).`+"\n")
+
+	dataDir := t.TempDir()
+	h, closeFn, err := newMCPHandlers(dataDir, "", []string{basePath}, rulesDir, 5*time.Second, defaultMaxFacts, false, true)
+	if err != nil {
+		t.Fatalf("newMCPHandlers(base + --rules): %v", err)
 	}
-	if err := rulesSourceConflict("", []string{"a.dl"}); err != nil {
-		t.Errorf("only positional files given: got error %v, want nil", err)
+	defer closeFn()
+
+	// list_rule_groups exposes only editable groups from --rules, not base.dl.
+	lg, err := h.listRuleGroups(listRuleGroupsInput{})
+	if err != nil {
+		t.Fatalf("list_rule_groups: %v", err)
 	}
-	if err := rulesSourceConflict("rules", []string{"a.dl"}); err == nil {
-		t.Errorf("both given: got nil error, want a conflict error")
+	if len(lg.Groups) != 1 || lg.Groups[0].Head != "custom" || lg.Groups[0].Arity != 1 {
+		t.Fatalf("list_rule_groups = %+v, want only custom/1", lg.Groups)
+	}
+
+	// Base predicates and store predicates that depend on them both query cleanly.
+	qout, err := h.query(context.Background(), queryInput{Query: `custom(H), technique("T1547.014", Name)?`})
+	if err != nil {
+		t.Fatalf("query custom + base technique: %v", err)
+	}
+	if len(qout.Rows) != 1 || qout.Rows[0][0] != "host-a" || qout.Rows[0][1] != "Active Setup" {
+		t.Fatalf("unexpected rows: %+v", qout.Rows)
+	}
+
+	// put_rule_group can add another rule for attack_hit/2 (extending the base head)
+	// without modifying base.dl.
+	if _, err := h.putRuleGroup(putRuleGroupInput{
+		Head:  "attack_hit",
+		Arity: 2,
+		Text:  `attack_hit("T1053", H) :- seed(H).`,
+	}); err != nil {
+		t.Fatalf("put_rule_group extending base head: %v", err)
+	}
+
+	qout, err = h.query(context.Background(), queryInput{Query: `attack_hit(T, H)?`})
+	if err != nil {
+		t.Fatalf("query attack_hit: %v", err)
+	}
+	if len(qout.Rows) != 2 {
+		t.Fatalf("attack_hit rows = %+v, want 2 (1 base + 1 store)", qout.Rows)
+	}
+
+	// Deleting the store's attack_hit_2.dl leaves the read-only base rule intact.
+	if _, err := h.deleteRuleGroup(deleteRuleGroupInput{Head: "attack_hit", Arity: 2, Revision: 1}); err != nil {
+		t.Fatalf("delete_rule_group: %v", err)
+	}
+	qout, err = h.query(context.Background(), queryInput{Query: `attack_hit(T, H)?`})
+	if err != nil {
+		t.Fatalf("query attack_hit after delete: %v", err)
+	}
+	if len(qout.Rows) != 1 || qout.Rows[0][0] != "T1547.014" {
+		t.Fatalf("attack_hit rows after delete = %+v, want base T1547.014 preserved", qout.Rows)
+	}
+
+	// Trial-compile in put_rule_group must reject cycles introduced against base rules.
+	if _, err := h.putRuleGroup(putRuleGroupInput{
+		Head:  "seed",
+		Arity: 1,
+		Text:  `seed(H) :- not attack_hit("T1547.014", H), technique(_, H).`,
+	}); err == nil {
+		t.Fatalf("expected put_rule_group to reject unstratifiable negation cycle across base rules")
 	}
 }
 
@@ -256,18 +321,65 @@ func TestLoadRuleStoreHeadMismatchNamesFile(t *testing.T) {
 	}
 }
 
-// TestLoadRuleStoreInvalidFilename: a *.dl file whose name doesn't parse as
-// a group key fails the whole load, naming that file.
-func TestLoadRuleStoreInvalidFilename(t *testing.T) {
+// TestLoadRuleStoreLoadsExtraTechniqueFiles: a *.dl file in the store whose
+// filename does not match <head>_<arity>.dl (such as active_setup.dl with
+// multiple heads) loads as a read-only extra file alongside managed group files.
+func TestLoadRuleStoreLoadsExtraTechniqueFiles(t *testing.T) {
 	dir := t.TempDir()
-	mustWriteFile(t, filepath.Join(dir, "notagroupkey.dl"), "foo(1).\n")
+	mustWriteFile(t, filepath.Join(dir, "active_setup.dl"), `
+helper("h1").
+attack_hit("T1547.014", H) :- helper(H).
+`)
+	mustWriteFile(t, filepath.Join(dir, "extra_1.dl"), `extra(H) :- attack_hit("T1547.014", H).`+"\n")
 
-	_, err := loadRuleStore(dir)
-	if err == nil {
-		t.Fatalf("expected an invalid-filename error, got nil")
+	store, err := loadRuleStore(dir)
+	if err != nil {
+		t.Fatalf("loadRuleStore with technique-named file: %v", err)
 	}
-	if !strings.Contains(err.Error(), "notagroupkey.dl") {
-		t.Errorf("error does not name the offending file: %v", err)
+	if len(store.Extras) != 1 || store.Extras[0].File != "active_setup.dl" {
+		t.Fatalf("store.Extras = %+v, want [active_setup.dl]", store.Extras)
+	}
+	if len(store.Order) != 1 || store.Order[0] != (groupKey{Head: "extra", Arity: 1}) {
+		t.Fatalf("store.Order = %+v, want [extra/1]", store.Order)
+	}
+
+	dataDir := t.TempDir()
+	h, closeFn, err := newMCPHandlers(dataDir, "", nil, dir, 5*time.Second, defaultMaxFacts, false, true)
+	if err != nil {
+		t.Fatalf("newMCPHandlers: %v", err)
+	}
+	defer closeFn()
+
+	// Both the extra technique file and managed group evaluate cleanly.
+	qout, err := h.query(context.Background(), queryInput{Query: `extra(H)?`})
+	if err != nil {
+		t.Fatalf("query extra(H)?: %v", err)
+	}
+	if len(qout.Rows) != 1 || qout.Rows[0][0] != "h1" {
+		t.Fatalf("extra(H)? rows = %+v, want [[h1]]", qout.Rows)
+	}
+
+	// list_rule_groups only shows managed group files, not read-only extras.
+	lg, err := h.listRuleGroups(listRuleGroupsInput{})
+	if err != nil {
+		t.Fatalf("list_rule_groups: %v", err)
+	}
+	if len(lg.Groups) != 1 || lg.Groups[0].File != "extra_1.dl" {
+		t.Fatalf("list_rule_groups = %+v, want only extra_1.dl", lg.Groups)
+	}
+
+	// reconcileRuleRevisions detects edits to extra files too.
+	mustWriteFile(t, filepath.Join(dir, "active_setup.dl"), `
+helper("h2").
+attack_hit("T1547.014", H) :- helper(H).
+`)
+	fresh, err := loadRuleStore(dir)
+	if err != nil {
+		t.Fatalf("loadRuleStore reload: %v", err)
+	}
+	changed := reconcileRuleRevisions(store, fresh)
+	if len(changed) != 1 || !strings.Contains(changed[0], "active_setup.dl") {
+		t.Fatalf("reconcileRuleRevisions = %v, want active_setup.dl modified", changed)
 	}
 }
 

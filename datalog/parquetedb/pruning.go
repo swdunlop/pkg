@@ -1,6 +1,7 @@
 package parquetedb
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"math"
@@ -496,8 +497,10 @@ func collectWave2Ranges(
 // plus any opened FilePages (keyed by leafIndex) whose dictionary was already
 // decoded so scanFile can reuse them without re-decoding.
 func pruneRowGroupTier2(
+	ctx context.Context,
 	pf *parquet.File,
 	reader io.ReaderAt,
+	cachedReader io.ReaderAt,
 	rgIdx int,
 	filters []colFilter,
 ) ([]rowInterval, map[int]*parquet.FilePages, error) {
@@ -540,10 +543,22 @@ func pruneRowGroupTier2(
 		// Skip kindBytes (non-UTF8 bytes hex-encode to strings in Datalog, so
 		// raw Bloom checks would false-prune), kindJSON (raw JSON byte formatting
 		// differs from parsed values), and high-cardinality sets.
+		//
+		// IMPORTANT: parquet-go's FileColumnChunk.BloomFilterFrom caches the
+		// returned *FileBloomFilter (including the io.ReaderAt passed to it)
+		// inside the FileColumnChunk for the lifetime of *parquet.File. Passing
+		// a per-query ctxReaderAt would permanently poison the cached filter
+		// once the first query's context is canceled! Use the long-lived
+		// cachedReader (fh.cache / fh.rawSrc, already prefetched under ctx in
+		// Wave 2) and check ctx.Err() explicitly before probing.
 		if f.col.kind != kindBytes && f.col.kind != kindJSON && f.hasBound && len(f.boundVals) > 0 && len(f.boundVals) <= maxBloomProbes && !f.hasNull && cm.BloomFilterOffset > 0 && cm.BloomFilterLength > 0 {
+			if err := ctx.Err(); err != nil {
+				closeOpened()
+				return nil, nil, err
+			}
 			var bf parquet.BloomFilter
-			if isFileChunk && reader != nil {
-				fbf, err := fcc.BloomFilterFrom(reader)
+			if isFileChunk && cachedReader != nil {
+				fbf, err := fcc.BloomFilterFrom(cachedReader)
 				if err != nil {
 					closeOpened()
 					return nil, nil, fmt.Errorf("read bloom filter on %s: %w", f.col.name, err)
@@ -653,19 +668,25 @@ func pruneRowGroupTier2(
 		// Disabled for kindBytes (hex-encoded non-UTF8 bytes do not follow raw
 		// byte order), kindJSON (raw JSON text order does not match parsed values),
 		// and unsupported ColumnOrders.
+		// Pass the long-lived cachedReader (not per-query ctxReaderAt) so no
+		// FileColumnChunk metadata method can ever retain a short-lived context.
 		if f.col.kind != kindBytes && f.col.kind != kindJSON && columnOrderUsable(meta, f.col.leafIndex) && ccMeta.ColumnIndexOffset > 0 && ccMeta.OffsetIndexOffset > 0 {
+			if err := ctx.Err(); err != nil {
+				closeOpened()
+				return nil, nil, err
+			}
 			var (
 				colIdx parquet.ColumnIndex
 				offIdx parquet.OffsetIndex
 				err    error
 			)
-			if isFileChunk && reader != nil {
-				colIdx, err = fcc.ColumnIndexFrom(reader)
+			if isFileChunk && cachedReader != nil {
+				colIdx, err = fcc.ColumnIndexFrom(cachedReader)
 				if err != nil {
 					closeOpened()
 					return nil, nil, fmt.Errorf("read column index for %s: %w", f.col.name, err)
 				}
-				offIdx, err = fcc.OffsetIndexFrom(reader)
+				offIdx, err = fcc.OffsetIndexFrom(cachedReader)
 				if err != nil {
 					closeOpened()
 					return nil, nil, fmt.Errorf("read offset index for %s: %w", f.col.name, err)
@@ -739,12 +760,16 @@ func columnOrderUsable(meta *format.FileMetaData, leafIndex int) bool {
 // collectWave3Ranges gathers the exact byte ranges of surviving data pages (and
 // dictionary pages) for all needed columns across surviving row groups.
 func collectWave3Ranges(
+	ctx context.Context,
 	pf *parquet.File,
-	reader io.ReaderAt,
+	cachedReader io.ReaderAt,
 	surviving map[int][]rowInterval,
 	rgOrder []int,
 	neededCols []columnInfo,
 ) ([]rangereader.ByteRange, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	meta := pf.Metadata()
 	var ranges []rangereader.ByteRange
 
@@ -777,8 +802,8 @@ func collectWave3Ranges(
 					offIdx parquet.OffsetIndex
 					err    error
 				)
-				if fcc, ok := chunks[ci.leafIndex].(*parquet.FileColumnChunk); ok && reader != nil {
-					offIdx, err = fcc.OffsetIndexFrom(reader)
+				if fcc, ok := chunks[ci.leafIndex].(*parquet.FileColumnChunk); ok && cachedReader != nil {
+					offIdx, err = fcc.OffsetIndexFrom(cachedReader)
 				} else {
 					offIdx, err = chunks[ci.leafIndex].OffsetIndex()
 				}

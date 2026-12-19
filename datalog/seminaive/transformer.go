@@ -171,6 +171,7 @@ func assembleHeadDocs(rules []syntax.Rule, aggRules []syntax.AggregateRule, latt
 // transformer implements datalog.Transformer using semi-naive evaluation.
 type transformer struct {
 	rules         []syntax.Rule
+	ruleOrigIdx   []int // index of each rules[i] in the original syntax.Ruleset.Rules passed to Compile
 	aggRules      []syntax.AggregateRule
 	lattices      map[latticeKey]syntax.LatticeDecl
 	latticeList   []syntax.LatticeDecl
@@ -390,7 +391,7 @@ func (t *transformer) Transform(ctx context.Context, input datalog.Database) (da
 				}
 			}
 
-			if stats != nil {
+			if stats != nil && (len(s.rules) > 0 || len(s.aggRules) > 0) {
 				ss.Duration = time.Since(stratumStart)
 				stats = append(stats, ss)
 			}
@@ -436,7 +437,7 @@ func (t *transformer) Transform(ctx context.Context, input datalog.Database) (da
 		if isPushdown {
 			edbFallback = pdb
 		}
-		prov = newProvenanceSnapshot(t.rules, t.aggRules, t.lattices, dict, rec.witnesses, existing, edbFallback)
+		prov = newProvenanceSnapshot(t.rules, t.ruleOrigIdx, t.aggRules, t.lattices, dict, rec.witnesses, existing, edbFallback)
 	}
 
 	if isPushdown {

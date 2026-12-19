@@ -1047,6 +1047,16 @@ func (db *Database) scanFile(
 		}
 	}()
 
+	// Long-lived io.ReaderAt for FileColumnChunk metadata calls (BloomFilterFrom,
+	// ColumnIndexFrom, OffsetIndexFrom) whose results or reader references may be
+	// cached on *parquet.File beyond this query's context.
+	var cachedReader io.ReaderAt
+	if cache != nil {
+		cachedReader = cache
+	} else {
+		cachedReader = fh.rawSrc
+	}
+
 	var finalRGs []int
 	for _, rgIdx := range survivingRGs {
 		if err := ctx.Err(); err != nil {
@@ -1055,7 +1065,7 @@ func (db *Database) scanFile(
 		var ivs []rowInterval
 		if len(filters) > 0 {
 			var opened map[int]*parquet.FilePages
-			ivs, opened, err = pruneRowGroupTier2(pf, ctxReader, rgIdx, filters)
+			ivs, opened, err = pruneRowGroupTier2(ctx, pf, ctxReader, cachedReader, rgIdx, filters)
 			if err != nil {
 				return false, err
 			}
@@ -1100,7 +1110,7 @@ func (db *Database) scanFile(
 		for bStart < len(finalRGs) {
 			rgIdx := finalRGs[bStart]
 			if cache != nil {
-				rgRanges, err := collectWave3Ranges(pf, ctxReader, survivingIntervals, []int{rgIdx}, neededCols)
+				rgRanges, err := collectWave3Ranges(ctx, pf, cachedReader, survivingIntervals, []int{rgIdx}, neededCols)
 				if err != nil {
 					return false, err
 				}

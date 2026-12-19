@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"swdunlop.dev/pkg/datalog/parquetedb/rangereader"
-	"swdunlop.dev/pkg/datalog/parquetedb/internal/s3sim"
+	"swdunlop.dev/pkg/datalog/parquetedb/s3sim"
 )
 
 func writeTempPatternFile(t *testing.T, size int) (*os.File, []byte) {
