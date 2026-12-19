@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"iter"
+	"math"
+	"slices"
 	"strings"
 	"testing"
 
@@ -400,4 +402,234 @@ func TestPushdownErrorPropagation(t *testing.T) {
 	if !errors.Is(err, wantErr) {
 		t.Fatalf("expected error wrapping %v, got %v", wantErr, err)
 	}
+}
+
+func TestPushdownSoundnessRegressions(t *testing.T) {
+	t.Run("json destructuring pattern stays projected", func(t *testing.T) {
+		comp, err := datalog.ParseComposite([]byte(`{"user":"alice"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		edb := &spyPushdownDB{
+			tables: map[datalog.PredArity][][]datalog.Constant{
+				{Name: "event", Arity: 2}: {{datalog.Integer(1), comp}},
+			},
+		}
+		rs, err := syntax.ParseAll(`found(Id, U) :- event(Id, {user: U}).`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tr, err := seminaive.New().Compile(rs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := tr.Transform(context.Background(), edb)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for row, err := range out.Facts(context.Background(), "found", 2) {
+			if err != nil {
+				t.Fatal(err)
+			}
+			got = append(got, row[1].String())
+		}
+		if len(got) != 1 || got[0] != `"alice"` {
+			t.Fatalf("found = %v, want [\"alice\"]", got)
+		}
+	})
+
+	t.Run("constant plus range in same stratum keeps constant", func(t *testing.T) {
+		edb := &spyPushdownDB{
+			tables: map[datalog.PredArity][][]datalog.Constant{
+				{Name: "p", Arity: 1}: {{datalog.Integer(1)}, {datalog.Integer(100)}},
+			},
+		}
+		rs, err := syntax.ParseAll(`
+			r1(1) :- p(1).
+			r2(X) :- p(X), X > 50.
+		`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tr, err := seminaive.New().Compile(rs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := tr.Transform(context.Background(), edb)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r1Count := 0
+		for range out.Facts(context.Background(), "r1", 1) {
+			r1Count++
+		}
+		if r1Count != 1 {
+			t.Fatalf("r1 count = %d, want 1", r1Count)
+		}
+	})
+
+	t.Run("external joined with pushdown EDB not starved", func(t *testing.T) {
+		edb := &spyPushdownDB{
+			tables: map[datalog.PredArity][][]datalog.Constant{
+				{Name: "login", Arity: 2}: {{datalog.String("alice"), datalog.Integer(1)}},
+			},
+		}
+		ext := func(ctx context.Context, b seminaive.Bindings) iter.Seq2[[]datalog.Constant, error] {
+			return func(yield func([]datalog.Constant, error) bool) {
+				for _, bt := range b.Bound {
+					if bt.Position == 0 && len(bt.Values) == 0 {
+						return // starved!
+					}
+				}
+				yield([]datalog.Constant{datalog.String("alice"), datalog.String("admin")}, nil)
+			}
+		}
+		rs, err := syntax.ParseAll(`out(U, Role) :- login(U, _), ext_user(U, Role).`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tr, err := seminaive.New(seminaive.WithExternal("ext_user", 2, ext)).Compile(rs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := tr.Transform(context.Background(), edb)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := 0
+		for range out.Facts(context.Background(), "out", 2) {
+			got++
+		}
+		if got != 1 {
+			t.Fatalf("out count = %d, want 1", got)
+		}
+	})
+
+	t.Run("mixed EDB+IDB and arity-overloaded readyPreds", func(t *testing.T) {
+		edb := &spyPushdownDB{
+			tables: map[datalog.PredArity][][]datalog.Constant{
+				{Name: "seed", Arity: 1}:    {{datalog.String("alice")}},
+				{Name: "trigger", Arity: 1}: {{datalog.String("bob")}},
+				{Name: "events", Arity: 2}:  {{datalog.String("alice"), datalog.Integer(1)}, {datalog.String("bob"), datalog.Integer(2)}},
+				{Name: "p", Arity: 2}:       {{datalog.String("k"), datalog.Integer(9)}},
+				{Name: "q", Arity: 1}:       {{datalog.String("k")}},
+			},
+		}
+		rs, err := syntax.ParseAll(`
+			seed(X) :- trigger(X).
+			hit(U, E) :- seed(U), events(U, E).
+			p(X) :- trigger(X).
+			ov(X) :- p(X, _), q(X).
+		`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tr, err := seminaive.New().Compile(rs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := tr.Transform(context.Background(), edb)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var hits []string
+		for row, err := range out.Facts(context.Background(), "hit", 2) {
+			if err != nil {
+				t.Fatal(err)
+			}
+			hits = append(hits, string(row[0].(datalog.String)))
+		}
+		slices.Sort(hits)
+		if !slices.Equal(hits, []string{"alice", "bob"}) {
+			t.Fatalf("hits = %v, want [alice bob]", hits)
+		}
+		ovCount := 0
+		for range out.Facts(context.Background(), "ov", 1) {
+			ovCount++
+		}
+		if ovCount != 1 {
+			t.Fatalf("ov count = %d, want 1", ovCount)
+		}
+	})
+
+	t.Run("lattice on PushdownDatabase folds base rows without resurrection", func(t *testing.T) {
+		edb := &spyPushdownDB{
+			tables: map[datalog.PredArity][][]datalog.Constant{
+				{Name: "dist", Arity: 2}: {
+					{datalog.String("a"), datalog.Integer(10)},
+					{datalog.String("a"), datalog.Integer(5)},
+				},
+				{Name: "edge", Arity: 3}: {
+					{datalog.String("a"), datalog.String("b"), datalog.Integer(2)},
+				},
+			},
+		}
+		rs, err := syntax.ParseAll(`
+			.lattice dist(node, min(cost)).
+			dist(Y, C) :- dist(X, D), edge(X, Y, W), C is D + W.
+		`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tr, err := seminaive.New().Compile(rs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := tr.Transform(context.Background(), edb)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := map[string][]int64{}
+		for row, err := range out.Facts(context.Background(), "dist", 2) {
+			if err != nil {
+				t.Fatal(err)
+			}
+			k := string(row[0].(datalog.String))
+			got[k] = append(got[k], int64(row[1].(datalog.Integer)))
+		}
+		if !slices.Equal(got["a"], []int64{5}) || !slices.Equal(got["b"], []int64{7}) {
+			t.Fatalf("dist = %v, want {a:[5] b:[7]}", got)
+		}
+	})
+
+	t.Run("layeredDatabase QueryPushdown matches Composite by value and NaN", func(t *testing.T) {
+		c1, _ := datalog.ParseComposite([]byte(`{"a":1,"b":2}`))
+		c2, _ := datalog.ParseComposite([]byte(`{"b":2,"a":1}`))
+		edb := &spyPushdownDB{
+			tables: map[datalog.PredArity][][]datalog.Constant{
+				{Name: "src", Arity: 2}: {{c1, datalog.Float(math.NaN())}},
+			},
+		}
+		rs, err := syntax.ParseAll(`derived(C, F) :- src(C, F).`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tr, err := seminaive.New().Compile(rs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := tr.Transform(context.Background(), edb)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pdb := out.(datalog.PushdownDatabase)
+		n := 0
+		for _, err := range pdb.QueryPushdown(context.Background(), datalog.PushdownQuery{
+			Predicate: "derived",
+			Arity:     2,
+			Bound: []datalog.BoundTerm{
+				{Position: 0, Values: []datalog.Constant{c2}},
+				{Position: 1, Values: []datalog.Constant{datalog.Float(math.NaN())}},
+			},
+		}) {
+			if err != nil {
+				t.Fatal(err)
+			}
+			n++
+		}
+		if n != 1 {
+			t.Fatalf("QueryPushdown composite+NaN matched %d rows, want 1", n)
+		}
+	})
 }

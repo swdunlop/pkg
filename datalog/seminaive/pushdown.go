@@ -20,8 +20,8 @@ type pushdownState struct {
 	edbPreds      map[datalog.PredArity]bool
 	pureEDB       map[datalog.PredArity]bool
 	mixedPreds    map[datalog.PredArity]bool
-	derivedHeads  map[string]bool
-	readyPreds    map[string]bool // predicates fully materialized so far (safe as anchors)
+	derivedHeads  map[datalog.PredArity]bool
+	readyPreds    map[datalog.PredArity]bool // predicates fully materialized so far (safe as anchors)
 	safeProj      map[datalog.PredArity][]bool
 	fullLoaded    map[datalog.PredArity]bool
 	fetchedSingle map[datalog.PredArity]map[int]map[uint64]bool // pa -> pos -> already-fetched dict IDs
@@ -33,8 +33,8 @@ func (t *transformer) initPushdownState(pdb datalog.PushdownDatabase) *pushdownS
 		edbPreds:      make(map[datalog.PredArity]bool),
 		pureEDB:       make(map[datalog.PredArity]bool),
 		mixedPreds:    make(map[datalog.PredArity]bool),
-		derivedHeads:  make(map[string]bool),
-		readyPreds:    make(map[string]bool),
+		derivedHeads:  make(map[datalog.PredArity]bool),
+		readyPreds:    make(map[datalog.PredArity]bool),
 		safeProj:      make(map[datalog.PredArity][]bool),
 		fullLoaded:    make(map[datalog.PredArity]bool),
 		fetchedSingle: make(map[datalog.PredArity]map[int]map[uint64]bool),
@@ -50,22 +50,29 @@ func (t *transformer) initPushdownState(pdb datalog.PushdownDatabase) *pushdownS
 	}
 
 	for _, r := range t.rules {
-		ps.derivedHeads[r.Head.Pred] = true
+		ps.derivedHeads[datalog.PredArity{Name: r.Head.Pred, Arity: len(r.Head.Terms)}] = true
 	}
 	for _, ar := range t.aggRules {
-		ps.derivedHeads[ar.Head.Pred] = true
+		ps.derivedHeads[datalog.PredArity{Name: ar.Head.Pred, Arity: len(ar.Head.Terms)}] = true
 	}
 
 	assertedPreds := make(map[datalog.PredArity]bool)
-	assertedNames := make(map[string]bool)
 	for _, f := range t.facts {
 		pa := datalog.PredArity{Name: f.Name, Arity: len(f.Terms)}
 		assertedPreds[pa] = true
-		assertedNames[f.Name] = true
 	}
 
 	for pa := range ps.edbPreds {
-		if ps.derivedHeads[pa.Name] || assertedPreds[pa] {
+		// Lattice predicates are eagerly loaded and folded into l.mem so
+		// superseded base EDB rows are never resurrected by layeredDatabase.
+		if _, isLat := t.lattices[latticeKey{pred: pa.Name, arity: pa.Arity}]; isLat {
+			ps.fullLoaded[pa] = true
+			if !ps.derivedHeads[pa] {
+				ps.readyPreds[pa] = true
+			}
+			continue
+		}
+		if ps.derivedHeads[pa] || assertedPreds[pa] {
 			ps.mixedPreds[pa] = true
 		} else {
 			ps.pureEDB[pa] = true
@@ -74,24 +81,15 @@ func (t *transformer) initPushdownState(pdb datalog.PushdownDatabase) *pushdownS
 
 	// Non-EDB, non-derived predicates (e.g. ground facts asserted in the ruleset)
 	// are already completely present in existing before stratum 0.
-	for name := range assertedNames {
-		if !ps.derivedHeads[name] && !ps.hasAnyEDBName(name) {
-			ps.readyPreds[name] = true
+	for pa := range assertedPreds {
+		if !ps.derivedHeads[pa] && !ps.edbPreds[pa] {
+			ps.readyPreds[pa] = true
 		}
 	}
 
 	// Compute program-wide safe column projections per EDB predicate.
 	ps.computeSafeProjections(t)
 	return ps
-}
-
-func (ps *pushdownState) hasAnyEDBName(name string) bool {
-	for pa := range ps.edbPreds {
-		if pa.Name == name {
-			return true
-		}
-	}
-	return false
 }
 
 // computeSafeProjections determines, for each EDB predicate, which term
@@ -166,7 +164,10 @@ func (ps *pushdownState) computeSafeProjections(t *transformer) {
 					mask[i] = true
 				case datalog.Variable:
 					name := string(v)
-					if !isAnonymousVar(name) && varCounts[name] > 1 {
+					// Any variable referenced more than once (including parser-generated
+					// ?N destructuring intermediates bound by @json_get/@json_type/etc.)
+					// must be projected; true wildcards occur once (varCounts == 1).
+					if varCounts[name] > 1 {
 						mask[i] = true
 					}
 				}
@@ -190,8 +191,13 @@ func (ps *pushdownState) computeSafeProjections(t *transformer) {
 }
 
 // loadFromPushdown initializes dict, existing, and declarations without eagerly
-// scanning the PushdownDatabase.
-func (t *transformer) loadFromPushdown(pdb datalog.PushdownDatabase) (*interned.Dict, interned.InternedFactSet, []datalog.Declaration, error) {
+// scanning non-lattice predicates from the PushdownDatabase. Lattice predicates
+// present in pdb are eagerly loaded so seedFromExisting folds them and
+// layeredDatabase serves only winning folded values.
+func (t *transformer) loadFromPushdown(ctx context.Context, pdb datalog.PushdownDatabase) (*interned.Dict, interned.InternedFactSet, []datalog.Declaration, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, interned.InternedFactSet{}, nil, err
+	}
 	dict := interned.NewDict()
 	existing := interned.NewInternedFactSet()
 
@@ -202,6 +208,36 @@ func (t *transformer) loadFromPushdown(pdb datalog.PushdownDatabase) (*interned.
 		if !seenArity[k] {
 			seenArity[k] = true
 			decls = append(decls, d)
+		}
+	}
+
+	// Eagerly load any .lattice predicates present in the pushdown EDB.
+	if len(t.lattices) > 0 {
+		edbPreds := make(map[datalog.PredArity]bool)
+		for pred, arity := range pdb.Predicates() {
+			edbPreds[datalog.PredArity{Name: pred, Arity: arity}] = true
+		}
+		for _, d := range decls {
+			if !d.DocOnly {
+				edbPreds[datalog.PredArity{Name: d.Name, Arity: len(d.Terms)}] = true
+			}
+		}
+		for lk := range t.lattices {
+			pa := datalog.PredArity{Name: lk.pred, Arity: lk.arity}
+			if !edbPreds[pa] {
+				continue
+			}
+			q := datalog.PushdownQuery{Predicate: pa.Name, Arity: pa.Arity}
+			for row, err := range pdb.QueryPushdown(ctx, q) {
+				if err != nil {
+					return nil, interned.InternedFactSet{}, nil, err
+				}
+				ifact, err := dict.InternFact(datalog.Fact{Name: pa.Name, Terms: row})
+				if err != nil {
+					return nil, interned.InternedFactSet{}, nil, fmt.Errorf("intern lattice fact: %w", err)
+				}
+				existing.Add(ifact)
+			}
 		}
 	}
 
@@ -326,17 +362,35 @@ func (t *transformer) fetchStratumEDBPredicate(
 		// Safe if derived in a strictly earlier stratum (readyPreds), OR if an
 		// EDB predicate already fully loaded or already fetched earlier in this
 		// stratum (smallest-first order), OR if a non-EDB non-derived predicate.
-		if ps.readyPreds[other.Pred] {
+		if ps.readyPreds[otherPA] {
 			return true
 		}
 		if ps.fullLoaded[otherPA] || stratumFetched[otherPA] {
 			// Only safe if other is not also derived in the current or a later stratum.
-			return !ps.derivedHeads[other.Pred]
+			return !ps.derivedHeads[otherPA]
 		}
-		if !ps.edbPreds[otherPA] && !ps.derivedHeads[other.Pred] {
+		if !ps.edbPreds[otherPA] && !ps.derivedHeads[otherPA] {
 			return true
 		}
 		return false
+	}
+
+	mergeRangeIntoHull := func(pos int, occRange datalog.RangeTerm) {
+		if rangeVeto[pos] {
+			return
+		}
+		if prev, exists := rangeHull[pos]; !exists {
+			cp := occRange
+			rangeHull[pos] = &cp
+		} else {
+			merged, ok := unionRangeTerm(*prev, occRange)
+			if !ok {
+				rangeVeto[pos] = true
+				delete(rangeHull, pos)
+			} else {
+				*prev = merged
+			}
+		}
 	}
 
 	processBody := func(body []syntax.Atom) {
@@ -356,6 +410,22 @@ func (t *transformer) fetchStratumEDBPredicate(
 						boundIDs[pos] = make(map[uint64]bool)
 					}
 					boundIDs[pos][dict.InternConstant(tv)] = true
+					// Also include the constant as a point interval in rangeHull so
+					// mixing a constant rule (`p(1)`) and a range rule (`p(X), X > 50`)
+					// in the same stratum never prunes the constant match.
+					switch tv.(type) {
+					case datalog.Integer, datalog.Uint, datalog.Float, datalog.String:
+						mergeRangeIntoHull(pos, datalog.RangeTerm{
+							Position:     pos,
+							Min:          tv,
+							MinInclusive: true,
+							Max:          tv,
+							MaxInclusive: true,
+						})
+					default:
+						rangeVeto[pos] = true
+						delete(rangeHull, pos)
+					}
 
 				case datalog.Variable:
 					varName := string(tv)
@@ -409,19 +479,9 @@ func (t *transformer) fetchStratumEDBPredicate(
 					occRange, hasRange := extractBodyRangeForVar(body, varName, pos)
 					if !hasRange {
 						rangeVeto[pos] = true
-					} else if !rangeVeto[pos] {
-						if prev, exists := rangeHull[pos]; !exists {
-							cp := occRange
-							rangeHull[pos] = &cp
-						} else {
-							merged, ok := unionRangeTerm(*prev, occRange)
-							if !ok {
-								rangeVeto[pos] = true
-								delete(rangeHull, pos)
-							} else {
-								*prev = merged
-							}
-						}
+						delete(rangeHull, pos)
+					} else {
+						mergeRangeIntoHull(pos, occRange)
 					}
 				}
 			}
@@ -704,6 +764,29 @@ func filterOutPureEDB(dict *interned.Dict, existing interned.InternedFactSet, pu
 	return out
 }
 
+// constantsEqual compares two datalog.Constant values using dictionary identity
+// semantics (structural Canonical() equality for *Composite, NaN == NaN, and
+// numeric equality across Integer/Uint/Float via compareValues).
+func constantsEqual(a, b datalog.Constant) bool {
+	if ca, ok := a.(*datalog.Composite); ok {
+		cb, ok := b.(*datalog.Composite)
+		return ok && ca != nil && cb != nil && ca.Canonical() == cb.Canonical()
+	}
+	if _, ok := b.(*datalog.Composite); ok {
+		return false
+	}
+	if fa, ok := a.(datalog.Float); ok {
+		if fb, ok := b.(datalog.Float); ok && math.IsNaN(float64(fa)) && math.IsNaN(float64(fb)) {
+			return true
+		}
+	}
+	if a == b {
+		return true
+	}
+	c, ok := compareValues(interned.ConstantToAny(a), interned.ConstantToAny(b))
+	return ok && c == 0
+}
+
 // matchPushdownRow checks if a row satisfies a PushdownQuery (used when
 // serving QueryPushdown against the in-memory IDB layer of layeredDatabase).
 func matchPushdownRow(row []datalog.Constant, q datalog.PushdownQuery) bool {
@@ -714,15 +797,9 @@ func matchPushdownRow(row []datalog.Constant, q datalog.PushdownQuery) bool {
 		if bt.Position < 0 || bt.Position >= len(row) {
 			return false
 		}
-		rv := interned.ConstantToAny(row[bt.Position])
 		matched := false
 		for _, cand := range bt.Values {
-			cv := interned.ConstantToAny(cand)
-			if row[bt.Position] == cand {
-				matched = true
-				break
-			}
-			if c, ok := compareValues(rv, cv); ok && c == 0 {
+			if constantsEqual(row[bt.Position], cand) {
 				matched = true
 				break
 			}

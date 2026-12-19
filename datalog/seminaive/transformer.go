@@ -251,7 +251,7 @@ func (t *transformer) Transform(ctx context.Context, input datalog.Database) (da
 		ps       *pushdownState
 	)
 	if isPushdown {
-		dict, existing, decls, err = t.loadFromPushdown(pdb)
+		dict, existing, decls, err = t.loadFromPushdown(ctx, pdb)
 		if err != nil {
 			return nil, err
 		}
@@ -295,7 +295,7 @@ func (t *transformer) Transform(ctx context.Context, input datalog.Database) (da
 		strata := t.strata
 
 		if len(t.externals) > 0 {
-			if err := t.fetchExternals(ctx, dict, existing); err != nil {
+			if err := t.fetchExternals(ctx, ps, dict, existing); err != nil {
 				return nil, fmt.Errorf("external predicates: %w", err)
 			}
 		}
@@ -377,10 +377,16 @@ func (t *transformer) Transform(ctx context.Context, input datalog.Database) (da
 
 			if ps != nil {
 				for _, r := range s.rules {
-					ps.readyPreds[r.Head.Pred] = true
+					pa := datalog.PredArity{Name: r.Head.Pred, Arity: len(r.Head.Terms)}
+					if !ps.edbPreds[pa] || ps.fullLoaded[pa] {
+						ps.readyPreds[pa] = true
+					}
 				}
 				for _, ar := range s.aggRules {
-					ps.readyPreds[ar.Head.Pred] = true
+					pa := datalog.PredArity{Name: ar.Head.Pred, Arity: len(ar.Head.Terms)}
+					if !ps.edbPreds[pa] || ps.fullLoaded[pa] {
+						ps.readyPreds[pa] = true
+					}
 				}
 			}
 
@@ -608,7 +614,7 @@ func (t *transformer) loadFromGeneric(ctx context.Context, input datalog.Databas
 // into existing before rule evaluation begins. For each external predicate referenced
 // in rules, it collects all possible pushdown values from input facts and constants,
 // calls the external function once with the complete set, and adds results to existing.
-func (t *transformer) fetchExternals(ctx context.Context, dict *interned.Dict, existing interned.InternedFactSet) error {
+func (t *transformer) fetchExternals(ctx context.Context, ps *pushdownState, dict *interned.Dict, existing interned.InternedFactSet) error {
 	// derivedHeads collects every predicate that appears as the head of a
 	// rule or aggregate rule. fetchExternals runs before any stratum is
 	// evaluated, so facts for these predicates are not known yet — even if
@@ -699,6 +705,13 @@ func (t *transformer) fetchExternals(ctx context.Context, dict *interned.Dict, e
 						// candidate set. Leave this position unbound rather than
 						// pushing down a partial (or empty) set.
 						continue
+					}
+					if ps != nil {
+						otherPA := datalog.PredArity{Name: other.Pred, Arity: len(other.Terms)}
+						if ps.edbPreds[otherPA] && !ps.fullLoaded[otherPA] {
+							// Pushdown EDB predicate has not been materialized yet.
+							continue
+						}
 					}
 					for j, ot := range other.Terms {
 						if ov, ok := ot.(datalog.Variable); ok && string(ov) == varName {
