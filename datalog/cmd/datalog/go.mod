@@ -3,8 +3,8 @@ module swdunlop.dev/pkg/datalog/cmd/datalog
 go 1.26.4
 
 require (
-	swdunlop.dev/pkg/datalog v0.0.0
-	swdunlop.dev/pkg/datalog/parquetedb v0.0.0
+	swdunlop.dev/pkg/datalog v0.1.0
+	swdunlop.dev/pkg/datalog/parquetedb v0.1.0
 )
 
 require (
@@ -121,10 +121,4 @@ require (
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20260622175928-b703f567277d // indirect
 	google.golang.org/grpc v1.81.1 // indirect
 	google.golang.org/protobuf v1.36.12 // indirect
-)
-
-// Until swdunlop.dev/pkg/datalog is published; then require its version and drop this.
-replace (
-	swdunlop.dev/pkg/datalog => ../..
-	swdunlop.dev/pkg/datalog/parquetedb => ../../parquetedb
 )

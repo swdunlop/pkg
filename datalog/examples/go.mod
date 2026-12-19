@@ -4,8 +4,8 @@ go 1.26.0
 
 require (
 	gopkg.in/yaml.v3 v3.0.1
-	swdunlop.dev/pkg/datalog v0.0.0
-	swdunlop.dev/pkg/datalog/parquetedb v0.0.0
+	swdunlop.dev/pkg/datalog v0.1.0
+	swdunlop.dev/pkg/datalog/parquetedb v0.1.0
 )
 
 require (
@@ -21,8 +21,3 @@ require (
 	golang.org/x/sys v0.48.0 // indirect
 	google.golang.org/protobuf v1.36.12 // indirect
 )
-
-// Until swdunlop.dev/pkg/datalog is published; then require its version and drop this.
-replace swdunlop.dev/pkg/datalog => ..
-
-replace swdunlop.dev/pkg/datalog/parquetedb => ../parquetedb
