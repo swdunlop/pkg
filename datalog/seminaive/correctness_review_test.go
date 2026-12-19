@@ -245,15 +245,15 @@ func TestTimeDiffOutOfRangeStaysFloatPlatformIndependent(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			result, ok := seminaive.TimeDiff([]any{c.a, c.b})
+			result, ok := seminaive.TimeDiff([]datalog.Constant{datalog.Float(c.a), datalog.Float(c.b)})
 			if !ok {
 				t.Fatal("expected TimeDiff to succeed")
 			}
-			f, isFloat := result.(float64)
+			f, isFloat := result.(datalog.Float)
 			if !isFloat {
-				t.Fatalf("expected out-of-range diff to stay float64, got %T (%v) -- platform-dependent int64 saturation", result, result)
+				t.Fatalf("expected out-of-range diff to stay datalog.Float, got %T (%v) -- platform-dependent int64 saturation", result, result)
 			}
-			if f != c.a-c.b {
+			if float64(f) != c.a-c.b {
 				t.Fatalf("expected diff %v, got %v", c.a-c.b, f)
 			}
 		})
@@ -265,15 +265,15 @@ func TestTimeDiffOutOfRangeStaysFloatPlatformIndependent(t *testing.T) {
 // int64, so the fix doesn't regress the documented "int64 when both inputs
 // are whole seconds" behavior.
 func TestTimeDiffInRangeWholeSecondsStillIntegerizes(t *testing.T) {
-	result, ok := seminaive.TimeDiff([]any{int64(100), int64(40)})
+	result, ok := seminaive.TimeDiff([]datalog.Constant{datalog.Integer(100), datalog.Integer(40)})
 	if !ok {
 		t.Fatal("expected TimeDiff to succeed")
 	}
-	i, isInt := result.(int64)
+	i, isInt := result.(datalog.Integer)
 	if !isInt {
-		t.Fatalf("expected in-range whole-second diff to be int64, got %T (%v)", result, result)
+		t.Fatalf("expected in-range whole-second diff to be datalog.Integer, got %T (%v)", result, result)
 	}
-	if i != 60 {
+	if int64(i) != 60 {
 		t.Fatalf("expected diff 60, got %v", i)
 	}
 }
@@ -284,15 +284,15 @@ func TestTimeDiffInRangeWholeSecondsStillIntegerizes(t *testing.T) {
 // interned.NormalizeNumeric's documented inclusive lower bound.
 func TestTimeDiffMinInt64BoundaryIsInclusive(t *testing.T) {
 	const minInt64AsFloat = -9223372036854775808.0
-	result, ok := seminaive.TimeDiff([]any{minInt64AsFloat, 0.0})
+	result, ok := seminaive.TimeDiff([]datalog.Constant{datalog.Float(minInt64AsFloat), datalog.Float(0.0)})
 	if !ok {
 		t.Fatal("expected TimeDiff to succeed")
 	}
-	i, isInt := result.(int64)
+	i, isInt := result.(datalog.Integer)
 	if !isInt {
 		t.Fatalf("expected -2^63 diff to integerize to math.MinInt64, got %T (%v)", result, result)
 	}
-	if i != math.MinInt64 {
+	if int64(i) != math.MinInt64 {
 		t.Fatalf("expected diff math.MinInt64, got %v", i)
 	}
 }
@@ -300,15 +300,15 @@ func TestTimeDiffMinInt64BoundaryIsInclusive(t *testing.T) {
 // TestTimeDiffFractionalStillFloat is a sanity check that a fractional diff
 // (not a whole number of seconds) still comes back as float64.
 func TestTimeDiffFractionalStillFloat(t *testing.T) {
-	result, ok := seminaive.TimeDiff([]any{100.5, 40.0})
+	result, ok := seminaive.TimeDiff([]datalog.Constant{datalog.Float(100.5), datalog.Float(40.0)})
 	if !ok {
 		t.Fatal("expected TimeDiff to succeed")
 	}
-	f, isFloat := result.(float64)
+	f, isFloat := result.(datalog.Float)
 	if !isFloat {
-		t.Fatalf("expected fractional diff to be float64, got %T (%v)", result, result)
+		t.Fatalf("expected fractional diff to be datalog.Float, got %T (%v)", result, result)
 	}
-	if f != 60.5 {
+	if float64(f) != 60.5 {
 		t.Fatalf("expected diff 60.5, got %v", f)
 	}
 }
@@ -429,9 +429,9 @@ func TestOrdinaryDivisionAndMultiplicationStillWork(t *testing.T) {
 // asserts such a program compiles and fires (arity is still enforced by
 // checkBodySafety).
 func TestAtSignExternalNotRejectedAsUnknownBuiltin(t *testing.T) {
-	lookup := func(ctx context.Context, b seminaive.Bindings) iter.Seq[[]any] {
-		return func(yield func([]any) bool) {
-			yield([]any{"enriched"})
+	lookup := func(ctx context.Context, b seminaive.Bindings) iter.Seq2[[]datalog.Constant, error] {
+		return func(yield func([]datalog.Constant, error) bool) {
+			yield([]datalog.Constant{datalog.String("enriched")}, nil)
 		}
 	}
 	rs, err := syntax.ParseAll(`out(X, V) :- ev(X), @enrich(V).`)

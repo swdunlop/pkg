@@ -1,8 +1,9 @@
 package seminaive
 
 import (
+	"iter"
+
 	"swdunlop.dev/pkg/datalog"
-	"swdunlop.dev/pkg/datalog/internal/interned"
 )
 
 // registerJSONBuiltins installs the composite destructuring builtins. They are
@@ -50,7 +51,7 @@ var builtinBuiltinArity = map[string]int{
 
 // jsonGet implements @json_get(Obj, Key, V) / @json_get(Arr, Idx, V).
 // Fails on missing key, out-of-range index, or non-composite input.
-func jsonGet(inputs []any) (any, bool) {
+func jsonGet(inputs []datalog.Constant) (datalog.Constant, bool) {
 	if len(inputs) != 2 {
 		return nil, false
 	}
@@ -60,31 +61,23 @@ func jsonGet(inputs []any) (any, bool) {
 	}
 	switch c.Kind() {
 	case "object":
-		key, ok := inputs[1].(string)
+		key, ok := inputs[1].(datalog.String)
 		if !ok {
 			return nil, false
 		}
-		v, present := c.Get(key)
-		if !present {
-			return nil, false
-		}
-		return interned.ConstantToAny(v), true
+		return c.Get(string(key))
 	case "array":
-		idx, ok := inputs[1].(int64)
-		if !ok || idx < 0 || idx >= int64(c.Len()) {
+		idx, ok := inputs[1].(datalog.Integer)
+		if !ok || idx < 0 || idx >= datalog.Integer(c.Len()) {
 			return nil, false
 		}
-		v, present := c.Index(int(idx))
-		if !present {
-			return nil, false
-		}
-		return interned.ConstantToAny(v), true
+		return c.Index(int(idx))
 	}
 	return nil, false
 }
 
 // jsonLen implements @json_len(ArrOrObj, N).
-func jsonLen(inputs []any) (any, bool) {
+func jsonLen(inputs []datalog.Constant) (datalog.Constant, bool) {
 	if len(inputs) != 1 {
 		return nil, false
 	}
@@ -92,42 +85,42 @@ func jsonLen(inputs []any) (any, bool) {
 	if !ok || c.Kind() == "" {
 		return nil, false
 	}
-	return int64(c.Len()), true
+	return datalog.Integer(c.Len()), true
 }
 
-// jsonType implements @json_type(V, T), classifying any engine value as
+// jsonType implements @json_type(V, T), classifying any constant as
 // "object", "array", "string", "integer", "uint", "float", "bool", "null", or "id".
-func jsonType(inputs []any) (any, bool) {
+func jsonType(inputs []datalog.Constant) (datalog.Constant, bool) {
 	if len(inputs) != 1 {
 		return nil, false
 	}
 	switch v := inputs[0].(type) {
 	case *datalog.Composite:
 		if k := v.Kind(); k != "" {
-			return k, true
+			return datalog.String(k), true
 		}
 		return nil, false
-	case string:
-		return "string", true
-	case int64:
-		return "integer", true
-	case uint64:
-		return "uint", true
-	case float64:
-		return "float", true
+	case datalog.String:
+		return datalog.String("string"), true
+	case datalog.Integer:
+		return datalog.String("integer"), true
+	case datalog.Uint:
+		return datalog.String("uint"), true
+	case datalog.Float:
+		return datalog.String("float"), true
 	case datalog.Bool:
-		return "bool", true
+		return datalog.String("bool"), true
 	case datalog.Null:
-		return "null", true
+		return datalog.String("null"), true
 	case datalog.ID:
-		return "id", true
+		return datalog.String("id"), true
 	}
 	return nil, false
 }
 
 // jsonSlice implements @json_slice(Arr, From, T): the suffix of Arr starting
 // at index From. Slices strictly shrink, so list-tail recursion terminates.
-func jsonSlice(inputs []any) (any, bool) {
+func jsonSlice(inputs []datalog.Constant) (datalog.Constant, bool) {
 	if len(inputs) != 2 {
 		return nil, false
 	}
@@ -135,42 +128,46 @@ func jsonSlice(inputs []any) (any, bool) {
 	if !ok {
 		return nil, false
 	}
-	from, ok := inputs[1].(int64)
-	if !ok || from < 0 || from > int64(c.Len()) {
+	from, ok := inputs[1].(datalog.Integer)
+	if !ok || from < 0 || from > datalog.Integer(c.Len()) {
 		return nil, false
 	}
 	return c.Slice(int(from))
 }
 
 // jsonEach implements @json_each(Arr, Elem), yielding each array element.
-func jsonEach(inputs []any, yield func(outputs []any) bool) {
-	if len(inputs) != 1 {
-		return
-	}
-	c, ok := inputs[0].(*datalog.Composite)
-	if !ok {
-		return
-	}
-	for elem := range c.Each() {
-		if !yield([]any{interned.ConstantToAny(elem)}) {
+func jsonEach(inputs []datalog.Constant) iter.Seq[[]datalog.Constant] {
+	return func(yield func([]datalog.Constant) bool) {
+		if len(inputs) != 1 {
 			return
+		}
+		c, ok := inputs[0].(*datalog.Composite)
+		if !ok {
+			return
+		}
+		for elem := range c.Each() {
+			if !yield([]datalog.Constant{elem}) {
+				return
+			}
 		}
 	}
 }
 
 // jsonItems implements @json_items(Obj, K, V), yielding each key/value pair
 // in sorted key order.
-func jsonItems(inputs []any, yield func(outputs []any) bool) {
-	if len(inputs) != 1 {
-		return
-	}
-	c, ok := inputs[0].(*datalog.Composite)
-	if !ok {
-		return
-	}
-	for k, v := range c.Items() {
-		if !yield([]any{k, interned.ConstantToAny(v)}) {
+func jsonItems(inputs []datalog.Constant) iter.Seq[[]datalog.Constant] {
+	return func(yield func([]datalog.Constant) bool) {
+		if len(inputs) != 1 {
 			return
+		}
+		c, ok := inputs[0].(*datalog.Composite)
+		if !ok {
+			return
+		}
+		for k, v := range c.Items() {
+			if !yield([]datalog.Constant{datalog.String(k), v}) {
+				return
+			}
 		}
 	}
 }

@@ -21,6 +21,7 @@ import (
 	"github.com/swdunlop/html-go/datastar"
 	"swdunlop.dev/pkg/datalog"
 	"swdunlop.dev/pkg/datalog/cmd/datalog/view"
+	"swdunlop.dev/pkg/datalog/seminaive"
 )
 
 // runServe implements the `datalog serve` subcommand: a hypermedia
@@ -404,15 +405,16 @@ func (wb *workbench) runLoadJob(done chan<- struct{}) {
 		ctx, cancel := wb.h.evalContext(jobCtx)
 		wb.h.mu.Lock()
 		ruleset, engineOpts, db, snapGen, buildErr := wb.h.sess.snapshotForEvaluate()
-		prov := wb.h.sess.newEvalProvenance()
+		withProv := wb.h.sess.provenanceEnabled
 		wb.h.mu.Unlock()
 
 		var evaluated datalog.Database
+		var prov *seminaive.Provenance
 		evalErr := buildErr
 		if buildErr == nil {
 			evalErr = <-runRecovered(func() error {
 				var err error
-				evaluated, err = evaluateSnapshot(ctx, ruleset, engineOpts, db, prov)
+				evaluated, prov, err = evaluateSnapshot(ctx, ruleset, engineOpts, db, withProv)
 				return err
 			})
 		}

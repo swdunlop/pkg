@@ -126,10 +126,9 @@ func TestEndToEndMultiStratumPushdownOverS3Sim(t *testing.T) {
 		decls = append(decls, d)
 	}
 
-	prov := seminaive.NewProvenance()
 	tr, err := seminaive.New(
 		seminaive.WithDeclarations(decls),
-		seminaive.WithProvenance(prov),
+		seminaive.WithProvenance(),
 	).Compile(rs)
 	if err != nil {
 		t.Fatal(err)
@@ -138,6 +137,10 @@ func TestEndToEndMultiStratumPushdownOverS3Sim(t *testing.T) {
 	out, err := tr.Transform(context.Background(), edb)
 	if err != nil {
 		t.Fatal(err)
+	}
+	prov, ok := seminaive.ProvenanceOf(out)
+	if !ok {
+		t.Fatal("expected Provenance on output database")
 	}
 
 	// Verify exact derived fact.

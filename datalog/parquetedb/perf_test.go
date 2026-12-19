@@ -478,8 +478,7 @@ func TestS3ScaleReport(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		prov := seminaive.NewProvenance()
-		tr, err := seminaive.New(seminaive.WithProvenance(prov)).Compile(rs)
+		tr, err := seminaive.New(seminaive.WithProvenance()).Compile(rs)
 		if err != nil {
 			t.Fatal(err)
 		}

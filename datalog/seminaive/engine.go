@@ -18,21 +18,13 @@ const defaultMaxIter = 10000
 // Bindings describes which term positions have known values during external predicate evaluation.
 type Bindings struct {
 	Arity int
-	Bound []BoundTerm
-}
-
-// BoundTerm describes a term position with a set of known possible values (semi-join reduction).
-// The external function receives the full set of values that could appear at this position,
-// enabling efficient batch lookups rather than per-value API calls.
-type BoundTerm struct {
-	Position int
-	Values   []any // all distinct possible values (string, int64, float64)
+	Bound []datalog.BoundTerm
 }
 
 // ExternalFunc is called once per Transform with the complete set of pushed-down bindings.
 // The Bindings describe the semi-join reduction — all possible values for bound positions.
-// Returns an iterator of complete tuples (all positions filled with string, int64, or float64 values).
-type ExternalFunc func(ctx context.Context, b Bindings) iter.Seq[[]any]
+// Returns an iterator of complete tuples paired with any I/O or context error.
+type ExternalFunc func(ctx context.Context, b Bindings) iter.Seq2[[]datalog.Constant, error]
 
 // externalPredicate holds the registered metadata for an external predicate.
 type externalPredicate struct {
@@ -40,15 +32,15 @@ type externalPredicate struct {
 	fn    ExternalFunc
 }
 
-// BuiltinFunc computes a derived value from resolved input arguments.
+// BuiltinFunc computes a derived constant from resolved input arguments.
 // Convention: all args except the last in the atom are inputs; the last is the output.
-// Returns the result value to intern, or (nil, false) if the builtin cannot produce a result.
-type BuiltinFunc func(inputs []any) (any, bool)
+// Returns the result constant to intern, or (nil, false) if the builtin cannot produce a result.
+type BuiltinFunc func(inputs []datalog.Constant) (datalog.Constant, bool)
 
-// MultiBuiltinFunc yields zero or more output tuples for the given inputs.
+// MultiBuiltinFunc yields zero or more output constant tuples for the given inputs.
 // Convention: the last N args of the atom (N declared at registration) are
-// outputs; the rest are inputs. Yield returns false to stop enumeration.
-type MultiBuiltinFunc func(inputs []any, yield func(outputs []any) bool)
+// outputs; the rest are inputs.
+type MultiBuiltinFunc func(inputs []datalog.Constant) iter.Seq[[]datalog.Constant]
 
 // multiBuiltin holds a registered multi-result builtin and its output count.
 type multiBuiltin struct {
@@ -75,7 +67,7 @@ type Engine struct {
 	externals     map[string]externalPredicate
 	decls         datalog.DeclarationSet
 	profile       func([]StratumStats)
-	provenance    *Provenance
+	provenance    bool
 }
 
 var _ syntax.Engine = (*Engine)(nil)
@@ -123,6 +115,31 @@ type FactLimitError struct {
 
 func (e FactLimitError) Error() string {
 	return fmt.Sprintf("seminaive: derived fact limit (%d) exceeded", e.Limit)
+}
+
+// Is allows errors.Is(err, FactLimitError{}) to match any FactLimitError,
+// and errors.Is(err, FactLimitError{Limit: n}) to match that exact limit.
+func (e FactLimitError) Is(target error) bool {
+	t, ok := target.(FactLimitError)
+	return ok && (t.Limit == 0 || t.Limit == e.Limit)
+}
+
+// MaxIterationsError is returned by Transform (matchable with errors.As or
+// errors.Is) when a recursive stratum fails to reach fixpoint within the
+// limit configured with WithMaxIterations.
+type MaxIterationsError struct {
+	Limit int
+}
+
+func (e MaxIterationsError) Error() string {
+	return fmt.Sprintf("fixpoint not reached after %d iterations; results would be incomplete (raise the limit with seminaive.WithMaxIterations)", e.Limit)
+}
+
+// Is allows errors.Is(err, MaxIterationsError{}) to match any MaxIterationsError,
+// and errors.Is(err, MaxIterationsError{Limit: n}) to match that exact limit.
+func (e MaxIterationsError) Is(target error) bool {
+	t, ok := target.(MaxIterationsError)
+	return ok && (t.Limit == 0 || t.Limit == e.Limit)
 }
 
 // WithBuiltin registers a named binding builtin that can be used in rule

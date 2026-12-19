@@ -2,6 +2,7 @@ package seminaive_test
 
 import (
 	"context"
+	"iter"
 	"sort"
 	"strings"
 	"testing"
@@ -13,27 +14,31 @@ import (
 )
 
 // rangeBuiltin yields 0..n-1 for input n.
-func rangeBuiltin(inputs []any, yield func(outputs []any) bool) {
-	n, ok := inputs[0].(int64)
-	if !ok {
-		return
-	}
-	for i := range n {
-		if !yield([]any{i}) {
+func rangeBuiltin(inputs []datalog.Constant) iter.Seq[[]datalog.Constant] {
+	return func(yield func([]datalog.Constant) bool) {
+		n, ok := inputs[0].(datalog.Integer)
+		if !ok {
 			return
+		}
+		for i := range int64(n) {
+			if !yield([]datalog.Constant{datalog.Integer(i)}) {
+				return
+			}
 		}
 	}
 }
 
 // splitBuiltin yields (index, part) pairs for a comma-separated string.
-func splitBuiltin(inputs []any, yield func(outputs []any) bool) {
-	s, ok := inputs[0].(string)
-	if !ok {
-		return
-	}
-	for i, part := range strings.Split(s, ",") {
-		if !yield([]any{int64(i), part}) {
+func splitBuiltin(inputs []datalog.Constant) iter.Seq[[]datalog.Constant] {
+	return func(yield func([]datalog.Constant) bool) {
+		s, ok := inputs[0].(datalog.String)
+		if !ok {
 			return
+		}
+		for i, part := range strings.Split(string(s), ",") {
+			if !yield([]datalog.Constant{datalog.Integer(i), datalog.String(part)}) {
+				return
+			}
 		}
 	}
 }

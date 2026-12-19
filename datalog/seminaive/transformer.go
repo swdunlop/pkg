@@ -182,7 +182,7 @@ type transformer struct {
 	multiBuiltins map[string]multiBuiltin
 	externals     map[string]externalPredicate
 	profile       func([]StratumStats)
-	provenance    *Provenance
+	provenance    bool
 }
 
 var _ datalog.Transformer = (*transformer)(nil)
@@ -272,7 +272,7 @@ func (t *transformer) Transform(ctx context.Context, input datalog.Database) (da
 	// evaluator/emit-seam check on it is a single nil comparison -- no
 	// allocation, no bookkeeping.
 	var rec *recorder
-	if t.provenance != nil {
+	if t.provenance {
 		rec = newRecorder()
 	}
 
@@ -424,17 +424,13 @@ func (t *transformer) Transform(ctx context.Context, input datalog.Database) (da
 	// read it via Provenance.Explain/ExplainTree after Transform has
 	// returned, and interned.Dict's own clone-before-publish discipline
 	// means nothing else retains a mutable alias to this dict afterward.
-	if t.provenance != nil {
-		// existing.Index is the produced database's own fact-key set (input,
-		// asserted, and derived facts alike) -- the authority Explain uses to
-		// tell a genuinely-produced witness-less base fact from a fact that
-		// was never produced but whose terms merely happen to be interned.
-		// See Provenance.present.
+	var prov *Provenance
+	if t.provenance {
 		var edbFallback datalog.Database
 		if isPushdown {
 			edbFallback = pdb
 		}
-		t.provenance.install(t.rules, t.aggRules, dict, rec.witnesses, existing.Index, edbFallback)
+		prov = newProvenanceSnapshot(t.rules, t.aggRules, dict, rec.witnesses, existing.Index, edbFallback)
 	}
 
 	if isPushdown {
@@ -445,10 +441,15 @@ func (t *transformer) Transform(ctx context.Context, input datalog.Database) (da
 			pureEDB:    ps.pureEDB,
 			mixedPreds: ps.mixedPreds,
 			decls:      decls,
+			prov:       prov,
 		}, nil
 	}
 
-	return interned.Memory.Wrap(dict, existing, decls), nil
+	out := interned.Memory.Wrap(dict, existing, decls)
+	if prov != nil {
+		return &provenanceDB{Database: out, prov: prov}, nil
+	}
+	return out, nil
 }
 
 // loadInput reads facts from the input database into a dict and interned fact set.
@@ -457,6 +458,9 @@ func (t *transformer) Transform(ctx context.Context, input datalog.Database) (da
 func (t *transformer) loadInput(ctx context.Context, input datalog.Database) (*interned.Dict, interned.InternedFactSet, []datalog.Declaration, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, interned.InternedFactSet{}, nil, err
+	}
+	if pdb, ok := input.(*provenanceDB); ok {
+		input = pdb.Database
 	}
 	// Fast path: reuse internals from a memory database.
 	if srcDict, srcFacts, _, ok := interned.Memory.Unwrap(input); ok {
@@ -732,6 +736,9 @@ func (t *transformer) fetchExternals(ctx context.Context, dict *interned.Dict, e
 
 	// Call each external function and materialize results.
 	for predName, pd := range pushdowns {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		b := Bindings{Arity: pd.ep.arity}
 		for pos, ids := range pd.positions {
 			if pd.unbounded[pos] {
@@ -740,15 +747,21 @@ func (t *transformer) fetchExternals(ctx context.Context, dict *interned.Dict, e
 				// collected here (see unbounded's doc comment above).
 				continue
 			}
-			bt := BoundTerm{Position: pos}
+			bt := datalog.BoundTerm{Position: pos}
 			for id := range ids {
-				bt.Values = append(bt.Values, dict.Resolve(id))
+				bt.Values = append(bt.Values, dict.ResolveConstant(id))
 			}
 			b.Bound = append(b.Bound, bt)
 		}
 
 		predID := dict.Intern(predName)
-		for tuple := range pd.ep.fn(ctx, b) {
+		for tuple, err := range pd.ep.fn(ctx, b) {
+			if err != nil {
+				return fmt.Errorf("external predicate %s: %w", predName, err)
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if len(tuple) != pd.ep.arity {
 				return fmt.Errorf("external predicate %s: expected tuples of arity %d, got %d", predName, pd.ep.arity, len(tuple))
 			}

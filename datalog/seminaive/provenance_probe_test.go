@@ -40,14 +40,15 @@ func TestProbeRuleIdentityInterleavedStrata(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	prov := seminaive.NewProvenance()
-	tr, err := seminaive.New(seminaive.WithProvenance(prov)).Compile(rs)
+	tr, err := seminaive.New(seminaive.WithProvenance()).Compile(rs)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := tr.Transform(context.Background(), input); err != nil {
+	out, err := tr.Transform(context.Background(), input)
+	if err != nil {
 		t.Fatal(err)
 	}
+	prov, _ := seminaive.ProvenanceOf(out)
 
 	// c(x) must be derived by the tag1 rule; c(y) by the tag2 rule.
 	dx, ok := prov.Explain(fact("c", str("x")))
@@ -97,14 +98,15 @@ func TestProbeAggRuleIdentityInterleaved(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	prov := seminaive.NewProvenance()
-	tr, err := seminaive.New(seminaive.WithProvenance(prov)).Compile(rs)
+	tr, err := seminaive.New(seminaive.WithProvenance()).Compile(rs)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := tr.Transform(context.Background(), input); err != nil {
+	out, err := tr.Transform(context.Background(), input)
+	if err != nil {
 		t.Fatal(err)
 	}
+	prov, _ := seminaive.ProvenanceOf(out)
 
 	dmax, ok := prov.Explain(fact("mx", str("h"), i(9)))
 	if !ok {

@@ -434,8 +434,7 @@ func (h *mcpHandlers) explainFact(ctx context.Context, in explainFactInput) (exp
 	if cachedDB == nil || cachedProv == nil {
 		// Cold path, mirroring explain's (mcp.go): no cached base fixpoint yet,
 		// so compute one and cache it back under the same gen guard.
-		fresh := seminaive.NewProvenance()
-		out, err := evaluateSnapshot(ctx, ruleset, engineOpts, db, fresh)
+		out, fresh, err := evaluateSnapshot(ctx, ruleset, engineOpts, db, true)
 		if err != nil {
 			return explainFactOutput{}, err
 		}

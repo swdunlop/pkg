@@ -67,8 +67,7 @@ func TestUint64ConstantsAndOperations(t *testing.T) {
 	for d := range db.Declarations() {
 		decls = append(decls, d)
 	}
-	prov := NewProvenance()
-	tr, err := New(WithDeclarations(decls), WithProvenance(prov)).Compile(rs)
+	tr, err := New(WithDeclarations(decls), WithProvenance()).Compile(rs)
 	if err != nil {
 		t.Fatalf("Compile: %v", err)
 	}
@@ -76,6 +75,7 @@ func TestUint64ConstantsAndOperations(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Transform: %v", err)
 	}
+	prov, _ := ProvenanceOf(out)
 
 	// small_match: Uint(42) joins with Integer literal 42.
 	var small []string

@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"swdunlop.dev/pkg/datalog"
 	"swdunlop.dev/pkg/datalog/jsonfacts"
 	"swdunlop.dev/pkg/datalog/seminaive"
 )
@@ -561,14 +562,16 @@ func TestQuery_DoesNotHoldLockDuringTransform(t *testing.T) {
 	release := make(chan struct{})
 	var once sync.Once
 	h.sess.engineOpts = []seminaive.Option{
-		seminaive.WithExternal("slow", 1, func(ctx context.Context, _ seminaive.Bindings) iter.Seq[[]any] {
-			return func(yield func([]any) bool) {
+		seminaive.WithExternal("slow", 1, func(ctx context.Context, _ seminaive.Bindings) iter.Seq2[[]datalog.Constant, error] {
+			return func(yield func([]datalog.Constant, error) bool) {
 				once.Do(func() { close(inTransform) })
 				select {
 				case <-release:
 				case <-ctx.Done():
+					yield(nil, ctx.Err())
+					return
 				}
-				yield([]any{"done"})
+				yield([]datalog.Constant{datalog.String("done")}, nil)
 			}
 		}),
 	}
@@ -815,13 +818,15 @@ func TestQuery_TimeoutReportsTimeoutNotCapWording(t *testing.T) {
 	release := make(chan struct{})
 	defer close(release) // let the blocked goroutine finish so the test doesn't leak it
 	h.sess.engineOpts = []seminaive.Option{
-		seminaive.WithExternal("slow", 1, func(ctx context.Context, _ seminaive.Bindings) iter.Seq[[]any] {
-			return func(yield func([]any) bool) {
+		seminaive.WithExternal("slow", 1, func(ctx context.Context, _ seminaive.Bindings) iter.Seq2[[]datalog.Constant, error] {
+			return func(yield func([]datalog.Constant, error) bool) {
 				select {
 				case <-release:
 				case <-ctx.Done():
+					yield(nil, ctx.Err())
+					return
 				}
-				yield([]any{"done"})
+				yield([]datalog.Constant{datalog.String("done")}, nil)
 			}
 		}),
 	}
@@ -995,14 +1000,16 @@ func TestQuery_StaleWriteBackDropped(t *testing.T) {
 	release := make(chan struct{})
 	var once sync.Once
 	h.sess.engineOpts = []seminaive.Option{
-		seminaive.WithExternal("slow", 1, func(ctx context.Context, _ seminaive.Bindings) iter.Seq[[]any] {
-			return func(yield func([]any) bool) {
+		seminaive.WithExternal("slow", 1, func(ctx context.Context, _ seminaive.Bindings) iter.Seq2[[]datalog.Constant, error] {
+			return func(yield func([]datalog.Constant, error) bool) {
 				once.Do(func() { close(inTransform) })
 				select {
 				case <-release:
 				case <-ctx.Done():
+					yield(nil, ctx.Err())
+					return
 				}
-				yield([]any{"done"})
+				yield([]datalog.Constant{datalog.String("done")}, nil)
 			}
 		}),
 	}

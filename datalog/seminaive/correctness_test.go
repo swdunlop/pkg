@@ -65,13 +65,13 @@ func TestContextCancelMidFixpoint(t *testing.T) {
 	// @bump increments its input and cancels the context on first use, so
 	// the recursion would run many more iterations if cancellation were
 	// only checked between strata.
-	bump := func(inputs []any) (any, bool) {
+	bump := func(inputs []datalog.Constant) (datalog.Constant, bool) {
 		cancel()
-		v, ok := inputs[0].(int64)
+		v, ok := inputs[0].(datalog.Integer)
 		if !ok {
 			return nil, false
 		}
-		return v + 1, true
+		return datalog.Integer(v + 1), true
 	}
 
 	tr, err := syntax.Parse(seminaive.New(seminaive.WithBuiltin("@bump", bump)), `
@@ -90,8 +90,8 @@ func TestContextCancelMidFixpoint(t *testing.T) {
 // TestExternalArityLimit verifies that external predicates wider than the
 // engine's maximum fact arity are rejected at compile time.
 func TestExternalArityLimit(t *testing.T) {
-	ext := func(ctx context.Context, b seminaive.Bindings) iter.Seq[[]any] {
-		return func(yield func([]any) bool) {}
+	ext := func(ctx context.Context, b seminaive.Bindings) iter.Seq2[[]datalog.Constant, error] {
+		return func(yield func([]datalog.Constant, error) bool) {}
 	}
 	engine := seminaive.New(seminaive.WithExternal("wide", 17, ext))
 	_, err := syntax.Parse(engine, `p("x").`)
@@ -106,9 +106,9 @@ func TestExternalArityLimit(t *testing.T) {
 // TestExternalTupleArityMismatch verifies that an external function yielding
 // tuples of the wrong width causes an error instead of corrupted facts.
 func TestExternalTupleArityMismatch(t *testing.T) {
-	ext := func(ctx context.Context, b seminaive.Bindings) iter.Seq[[]any] {
-		return func(yield func([]any) bool) {
-			yield([]any{"a", "b", "c"}) // declared arity is 2
+	ext := func(ctx context.Context, b seminaive.Bindings) iter.Seq2[[]datalog.Constant, error] {
+		return func(yield func([]datalog.Constant, error) bool) {
+			yield([]datalog.Constant{datalog.String("a"), datalog.String("b"), datalog.String("c")}, nil) // declared arity is 2
 		}
 	}
 	engine := seminaive.New(seminaive.WithExternal("ext", 2, ext))
@@ -596,7 +596,7 @@ func TestCancelAbortsMidIteration(t *testing.T) {
 	defer cancel()
 
 	calls := 0
-	boom := func(inputs []any) (any, bool) {
+	boom := func(inputs []datalog.Constant) (datalog.Constant, bool) {
 		calls++
 		if calls == 1 {
 			cancel()
@@ -709,12 +709,12 @@ func TestNegatedBuiltinFailsAtCompile(t *testing.T) {
 	})
 
 	t.Run("registered builtin", func(t *testing.T) {
-		double := func(inputs []any) (any, bool) {
-			n, ok := inputs[0].(int64)
+		double := func(inputs []datalog.Constant) (datalog.Constant, bool) {
+			n, ok := inputs[0].(datalog.Integer)
 			if !ok {
 				return nil, false
 			}
-			return n * 2, true
+			return datalog.Integer(n * 2), true
 		}
 		rs, err := syntax.ParseAll(`r(X, V) :- p(X), not @double(X, V).`)
 		if err != nil {
@@ -809,7 +809,9 @@ func TestAggregateResultVarBoundInBodyFailsAtCompile(t *testing.T) {
 // than len(a.Terms) when nOut is negative, since `len(a.Terms) < nOut` never
 // catches a negative nOut.
 func TestMultiBuiltinNegativeOutputsFailsAtCompile(t *testing.T) {
-	noop := func(inputs []any, yield func(outputs []any) bool) {}
+	noop := func(inputs []datalog.Constant) iter.Seq[[]datalog.Constant] {
+		return func(yield func([]datalog.Constant) bool) {}
+	}
 	rs, err := syntax.ParseAll(`r(X) :- p(X), @m(X).`)
 	if err != nil {
 		t.Fatalf("parse: %v", err)

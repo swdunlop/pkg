@@ -57,8 +57,7 @@ within_three(N, D) :- dist(N, D), D >= 2, D <= 3.
 	if err != nil {
 		t.Fatalf("ParseAll: %v", err)
 	}
-	prov := seminaive.NewProvenance()
-	tr, err := seminaive.New(seminaive.WithProvenance(prov)).Compile(rs)
+	tr, err := seminaive.New(seminaive.WithProvenance()).Compile(rs)
 	if err != nil {
 		t.Fatalf("Compile: %v", err)
 	}
@@ -66,6 +65,7 @@ within_three(N, D) :- dist(N, D), D >= 2, D <= 3.
 	if err != nil {
 		t.Fatalf("Transform: %v", err)
 	}
+	prov, _ := seminaive.ProvenanceOf(out)
 
 	// Verify exact single winning distance per node (no superseded dist("d", 10)!).
 	got := map[string]int64{}

@@ -30,14 +30,15 @@ func TestProvenanceAggregateSumUnderCap(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	prov := seminaive.NewProvenance()
-	tr, err := seminaive.New(seminaive.WithProvenance(prov)).Compile(rs)
+	tr, err := seminaive.New(seminaive.WithProvenance()).Compile(rs)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := tr.Transform(context.Background(), input); err != nil {
+	out, err := tr.Transform(context.Background(), input)
+	if err != nil {
 		t.Fatal(err)
 	}
+	prov, _ := seminaive.ProvenanceOf(out)
 
 	fact := datalog.Fact{Name: "concern", Terms: []datalog.Constant{datalog.String("ws01"), datalog.Integer(60)}}
 	d, ok := prov.Explain(fact)
@@ -115,14 +116,15 @@ func TestProvenanceAggregateCountOverCap(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	prov := seminaive.NewProvenance()
-	tr, err := seminaive.New(seminaive.WithProvenance(prov)).Compile(rs)
+	tr, err := seminaive.New(seminaive.WithProvenance()).Compile(rs)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := tr.Transform(context.Background(), input); err != nil {
+	out, err := tr.Transform(context.Background(), input)
+	if err != nil {
 		t.Fatal(err)
 	}
+	prov, _ := seminaive.ProvenanceOf(out)
 
 	fact := datalog.Fact{Name: "total", Terms: []datalog.Constant{datalog.String("ws01"), datalog.Integer(n)}}
 	d, ok := prov.Explain(fact)
@@ -165,14 +167,15 @@ func TestProvenanceAggregateExplainTreeRecursesIntoContributor(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	prov := seminaive.NewProvenance()
-	tr, err := seminaive.New(seminaive.WithProvenance(prov)).Compile(rs)
+	tr, err := seminaive.New(seminaive.WithProvenance()).Compile(rs)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := tr.Transform(context.Background(), input); err != nil {
+	out, err := tr.Transform(context.Background(), input)
+	if err != nil {
 		t.Fatal(err)
 	}
+	prov, _ := seminaive.ProvenanceOf(out)
 
 	fact := datalog.Fact{Name: "concern", Terms: []datalog.Constant{datalog.String("ws01"), datalog.Integer(40)}}
 	tree, ok := prov.ExplainTree(fact)
@@ -260,8 +263,7 @@ func TestProvenanceAggregateDeterministicAcrossTransforms(t *testing.T) {
 	}
 
 	runOnce := func() (int, []int64) {
-		prov := seminaive.NewProvenance()
-		tr, err := seminaive.New(seminaive.WithProvenance(prov)).Compile(rs)
+		tr, err := seminaive.New(seminaive.WithProvenance()).Compile(rs)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -269,6 +271,7 @@ func TestProvenanceAggregateDeterministicAcrossTransforms(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		prov, _ := seminaive.ProvenanceOf(output)
 		var head datalog.Fact
 		for row, _ := range output.Facts(context.Background(), "concern", 2) {
 			head = datalog.Fact{Name: "concern", Terms: row}

@@ -12,6 +12,7 @@ import (
 	"github.com/fsnotify/fsnotify"
 	"swdunlop.dev/pkg/datalog"
 	"swdunlop.dev/pkg/datalog/jsonfacts"
+	"swdunlop.dev/pkg/datalog/seminaive"
 )
 
 // This file implements phase 1d of workbench v2 (doc/features/workbench-v2.md
@@ -356,15 +357,16 @@ func (wb *workbench) autoReevaluate() error {
 
 	wb.h.mu.Lock()
 	ruleset, engineOpts, db, snapGen, buildErr := wb.h.sess.snapshotForEvaluate()
-	prov := wb.h.sess.newEvalProvenance()
+	withProv := wb.h.sess.provenanceEnabled
 	wb.h.mu.Unlock()
 
 	var evaluated datalog.Database
+	var prov *seminaive.Provenance
 	evalErr := buildErr
 	if buildErr == nil {
 		evalErr = <-runRecovered(func() error {
 			var err error
-			evaluated, err = evaluateSnapshot(ctx, ruleset, engineOpts, db, prov)
+			evaluated, prov, err = evaluateSnapshot(ctx, ruleset, engineOpts, db, withProv)
 			return err
 		})
 	}

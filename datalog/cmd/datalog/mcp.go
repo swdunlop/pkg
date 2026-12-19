@@ -1151,12 +1151,8 @@ func (h *mcpHandlers) explainDerivation(ctx context.Context, in explainInput) (s
 	prov := cachedProv
 	if cachedDB == nil || cachedProv == nil {
 		// Cold path, mirroring query's: no cached base fixpoint (or session
-		// provenance was only just enabled), so compute one — a fresh
-		// Provenance for THIS Transform only (session.newEvalProvenance's
-		// doc comment: a Provenance is most-recent-run-only, never shared
-		// across Transforms whose result might get cached).
-		fresh := seminaive.NewProvenance()
-		out, err := evaluateSnapshot(ctx, ruleset, engineOpts, db, fresh)
+		// provenance was only just enabled), so compute one.
+		out, fresh, err := evaluateSnapshot(ctx, ruleset, engineOpts, db, true)
 		if err != nil {
 			return seminaive.Derivation{}, err
 		}
@@ -1174,7 +1170,7 @@ func (h *mcpHandlers) explainDerivation(ctx context.Context, in explainInput) (s
 	depth := in.Depth
 	var opts []seminaive.TreeOption
 	if depth > 0 {
-		opts = append(opts, seminaive.MaxDepth(depth))
+		opts = append(opts, seminaive.WithMaxDepth(depth))
 	}
 	d, found := prov.ExplainTree(fact, opts...)
 	if !found {

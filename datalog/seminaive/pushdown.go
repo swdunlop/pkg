@@ -103,7 +103,7 @@ func (ps *pushdownState) hasAnyEDBName(name string) bool {
 //   - If a predicate is mixed EDB+IDB, disable projection.
 //   - Otherwise, project the union of all referenced positions across all rules.
 func (ps *pushdownState) computeSafeProjections(t *transformer) {
-	if t.provenance != nil {
+	if t.provenance {
 		return
 	}
 	noProj := make(map[datalog.PredArity]bool)
@@ -768,6 +768,7 @@ type layeredDatabase struct {
 	pureEDB    map[datalog.PredArity]bool
 	mixedPreds map[datalog.PredArity]bool
 	decls      []datalog.Declaration
+	prov       *Provenance
 }
 
 var (
@@ -775,7 +776,10 @@ var (
 	_ datalog.PushdownDatabase = (*layeredDatabase)(nil)
 	_ datalog.CountedDatabase  = (*layeredDatabase)(nil)
 	_ datalog.RowEstimator     = (*layeredDatabase)(nil)
+	_ ProvenanceDatabase       = (*layeredDatabase)(nil)
 )
+
+func (l *layeredDatabase) Provenance() *Provenance { return l.prov }
 
 func (l *layeredDatabase) Declarations() iter.Seq[datalog.Declaration] {
 	return func(yield func(datalog.Declaration) bool) {

@@ -474,8 +474,10 @@ func TestStringConstraintBuiltins(t *testing.T) {
 }
 
 func TestWithBuiltinCannotOverrideConstraintBuiltin(t *testing.T) {
-	always := func(inputs []any) (any, bool) { return true, true }
-	yieldNone := func(inputs []any, yield func([]any) bool) {}
+	always := func(inputs []datalog.Constant) (datalog.Constant, bool) { return datalog.Bool(true), true }
+	yieldNone := func(inputs []datalog.Constant) iter.Seq[[]datalog.Constant] {
+		return func(yield func([]datalog.Constant) bool) {}
+	}
 
 	names := []string{"@contains", "@starts_with", "@ends_with", "@regex_match"}
 	for _, name := range names {
@@ -896,13 +898,15 @@ func TestContextCancellationUnboundedMultiBuiltin(t *testing.T) {
 	// this test passes is if something inside the yield loop itself notices
 	// the cancellation -- a check before/after the whole body (e.g. once per
 	// fixpoint iteration) would never get a chance to run.
-	naturals := func(inputs []any, yield func(outputs []any) bool) {
-		for i := int64(0); ; i++ {
-			if i == 10 {
-				cancel()
-			}
-			if !yield([]any{i}) {
-				return
+	naturals := func(inputs []datalog.Constant) iter.Seq[[]datalog.Constant] {
+		return func(yield func([]datalog.Constant) bool) {
+			for i := int64(0); ; i++ {
+				if i == 10 {
+					cancel()
+				}
+				if !yield([]datalog.Constant{datalog.Integer(i)}) {
+					return
+				}
 			}
 		}
 	}
@@ -957,7 +961,7 @@ func TestContextCancellationNegationScan(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	mark := func(inputs []any) (any, bool) {
+	mark := func(inputs []datalog.Constant) (datalog.Constant, bool) {
 		cancel()
 		return inputs[0], true
 	}
@@ -1016,15 +1020,15 @@ func TestParseAndTransform(t *testing.T) {
 
 func TestBuiltin(t *testing.T) {
 	// Register a custom builtin that doubles a number.
-	double := func(inputs []any) (any, bool) {
+	double := func(inputs []datalog.Constant) (datalog.Constant, bool) {
 		if len(inputs) != 1 {
 			return nil, false
 		}
 		switch v := inputs[0].(type) {
-		case int64:
-			return v * 2, true
-		case float64:
-			return v * 2, true
+		case datalog.Integer:
+			return datalog.Integer(v * 2), true
+		case datalog.Float:
+			return datalog.Float(v * 2), true
 		}
 		return nil, false
 	}
@@ -1073,15 +1077,15 @@ func TestBuiltin(t *testing.T) {
 
 func TestBuiltinWithAggregates(t *testing.T) {
 	// Builtin in a rule, then aggregate over derived facts.
-	negate := func(inputs []any) (any, bool) {
+	negate := func(inputs []datalog.Constant) (datalog.Constant, bool) {
 		if len(inputs) != 1 {
 			return nil, false
 		}
 		switch v := inputs[0].(type) {
-		case int64:
-			return -v, true
-		case float64:
-			return -v, true
+		case datalog.Integer:
+			return datalog.Integer(-v), true
+		case datalog.Float:
+			return datalog.Float(-v), true
 		}
 		return nil, false
 	}
@@ -1379,23 +1383,23 @@ func TestDeclarationSetCheckFact(t *testing.T) {
 
 func TestExternalPredicate(t *testing.T) {
 	// Mock threat intel lookup: given IPs, return categories.
-	threatIntel := func(ctx context.Context, b seminaive.Bindings) iter.Seq[[]any] {
+	threatIntel := func(ctx context.Context, b seminaive.Bindings) iter.Seq2[[]datalog.Constant, error] {
 		data := map[string][]string{
 			"1.2.3.4":     {"malware", "c2"},
 			"10.0.0.1":    {"scanner"},
 			"192.168.1.1": {},
 		}
-		return func(yield func([]any) bool) {
+		return func(yield func([]datalog.Constant, error) bool) {
 			// If position 0 has pushed-down values, look up only those IPs.
 			for _, bt := range b.Bound {
 				if bt.Position == 0 {
 					for _, v := range bt.Values {
-						ip, ok := v.(string)
+						ip, ok := v.(datalog.String)
 						if !ok {
 							continue
 						}
-						for _, cat := range data[ip] {
-							if !yield([]any{ip, cat}) {
+						for _, cat := range data[string(ip)] {
+							if !yield([]datalog.Constant{ip, datalog.String(cat)}, nil) {
 								return
 							}
 						}
@@ -1406,7 +1410,7 @@ func TestExternalPredicate(t *testing.T) {
 			// No pushdown: return all.
 			for ip, cats := range data {
 				for _, cat := range cats {
-					if !yield([]any{ip, cat}) {
+					if !yield([]datalog.Constant{datalog.String(ip), datalog.String(cat)}, nil) {
 						return
 					}
 				}
@@ -1460,14 +1464,14 @@ func TestExternalPredicateSemiJoinReduction(t *testing.T) {
 	// Verify that all values are batched in a single call with semi-join reduction.
 	var capturedBindings []seminaive.Bindings
 
-	lookup := func(ctx context.Context, b seminaive.Bindings) iter.Seq[[]any] {
+	lookup := func(ctx context.Context, b seminaive.Bindings) iter.Seq2[[]datalog.Constant, error] {
 		capturedBindings = append(capturedBindings, b)
-		return func(yield func([]any) bool) {
+		return func(yield func([]datalog.Constant, error) bool) {
 			// Return a result for each pushed-down IP.
 			for _, bt := range b.Bound {
 				if bt.Position == 0 {
 					for _, v := range bt.Values {
-						if !yield([]any{v, "found"}) {
+						if !yield([]datalog.Constant{v, datalog.String("found")}, nil) {
 							return
 						}
 					}
@@ -1514,10 +1518,10 @@ func TestExternalPredicateSemiJoinReduction(t *testing.T) {
 
 func TestExternalPredicateCalledOnce(t *testing.T) {
 	callCount := 0
-	lookup := func(ctx context.Context, b seminaive.Bindings) iter.Seq[[]any] {
+	lookup := func(ctx context.Context, b seminaive.Bindings) iter.Seq2[[]datalog.Constant, error] {
 		callCount++
-		return func(yield func([]any) bool) {
-			yield([]any{"result"})
+		return func(yield func([]datalog.Constant, error) bool) {
+			yield([]datalog.Constant{datalog.String("result")}, nil)
 		}
 	}
 
@@ -1552,15 +1556,15 @@ func TestExternalPredicateCalledOnce(t *testing.T) {
 
 func TestExternalPredicateNegation(t *testing.T) {
 	// External predicate used in negation — materialized facts enable correct negation check.
-	blocklist := func(ctx context.Context, b seminaive.Bindings) iter.Seq[[]any] {
+	blocklist := func(ctx context.Context, b seminaive.Bindings) iter.Seq2[[]datalog.Constant, error] {
 		blocked := map[string]bool{"bad.com": true, "evil.org": true}
-		return func(yield func([]any) bool) {
+		return func(yield func([]datalog.Constant, error) bool) {
 			// Check pushed-down values.
 			for _, bt := range b.Bound {
 				if bt.Position == 0 {
 					for _, v := range bt.Values {
-						if domain, ok := v.(string); ok && blocked[domain] {
-							if !yield([]any{domain}) {
+						if domain, ok := v.(datalog.String); ok && blocked[string(domain)] {
+							if !yield([]datalog.Constant{domain}, nil) {
 								return
 							}
 						}
@@ -1569,7 +1573,7 @@ func TestExternalPredicateNegation(t *testing.T) {
 				}
 			}
 			for domain := range blocked {
-				if !yield([]any{domain}) {
+				if !yield([]datalog.Constant{datalog.String(domain)}, nil) {
 					return
 				}
 			}
@@ -1609,8 +1613,8 @@ func TestExternalPredicateNegation(t *testing.T) {
 }
 
 func TestExternalPredicateArityCheck(t *testing.T) {
-	lookup := func(ctx context.Context, b seminaive.Bindings) iter.Seq[[]any] {
-		return func(yield func([]any) bool) {}
+	lookup := func(ctx context.Context, b seminaive.Bindings) iter.Seq2[[]datalog.Constant, error] {
+		return func(yield func([]datalog.Constant, error) bool) {}
 	}
 	rs, err := syntax.ParseAll(`bad(X, Y, Z) :- ext(X, Y, Z).`)
 	if err != nil {
@@ -1626,12 +1630,12 @@ func TestExternalPredicateArityCheck(t *testing.T) {
 func TestExternalPredicateOnlyBody(t *testing.T) {
 	// Rule body has only an external predicate (no regular joins).
 	// External is materialized before evaluation, so it becomes a regular join.
-	source := func(ctx context.Context, b seminaive.Bindings) iter.Seq[[]any] {
-		return func(yield func([]any) bool) {
-			if !yield([]any{"alpha", int64(1)}) {
+	source := func(ctx context.Context, b seminaive.Bindings) iter.Seq2[[]datalog.Constant, error] {
+		return func(yield func([]datalog.Constant, error) bool) {
+			if !yield([]datalog.Constant{datalog.String("alpha"), datalog.Integer(1)}, nil) {
 				return
 			}
-			yield([]any{"beta", int64(2)})
+			yield([]datalog.Constant{datalog.String("beta"), datalog.Integer(2)}, nil)
 		}
 	}
 
@@ -1667,18 +1671,18 @@ func TestExternalPredicateOnlyBody(t *testing.T) {
 // anchor position should be left unbound so the external is still called
 // with useful results.
 func TestExternalPredicateDerivedAnchor(t *testing.T) {
-	lookup := func(ctx context.Context, b seminaive.Bindings) iter.Seq[[]any] {
-		return func(yield func([]any) bool) {
+	lookup := func(ctx context.Context, b seminaive.Bindings) iter.Seq2[[]datalog.Constant, error] {
+		return func(yield func([]datalog.Constant, error) bool) {
 			for _, bt := range b.Bound {
 				if bt.Position != 0 {
 					continue
 				}
 				for _, v := range bt.Values {
-					s, ok := v.(string)
+					s, ok := v.(datalog.String)
 					if !ok {
 						continue
 					}
-					if !yield([]any{s, strings.ToUpper(s)}) {
+					if !yield([]datalog.Constant{s, datalog.String(strings.ToUpper(string(s)))}, nil) {
 						return
 					}
 				}
@@ -1687,7 +1691,7 @@ func TestExternalPredicateDerivedAnchor(t *testing.T) {
 			// No pushdown: return results for the known universe of inputs
 			// used by this test.
 			for _, s := range []string{"a", "b"} {
-				if !yield([]any{s, strings.ToUpper(s)}) {
+				if !yield([]datalog.Constant{datalog.String(s), datalog.String(strings.ToUpper(s))}, nil) {
 					return
 				}
 			}
@@ -1733,25 +1737,25 @@ func TestExternalPredicateDerivedAnchor(t *testing.T) {
 // pure EDB (base fact) predicates: the external function should still
 // observe a non-nil bound candidate set for the shared variable position.
 func TestExternalPredicateEDBAnchorStillPushesDown(t *testing.T) {
-	var observedBound []any
+	var observedBound []datalog.Constant
 
-	lookup := func(ctx context.Context, b seminaive.Bindings) iter.Seq[[]any] {
+	lookup := func(ctx context.Context, b seminaive.Bindings) iter.Seq2[[]datalog.Constant, error] {
 		for _, bt := range b.Bound {
 			if bt.Position == 0 {
 				observedBound = bt.Values
 			}
 		}
-		return func(yield func([]any) bool) {
+		return func(yield func([]datalog.Constant, error) bool) {
 			for _, bt := range b.Bound {
 				if bt.Position != 0 {
 					continue
 				}
 				for _, v := range bt.Values {
-					s, ok := v.(string)
+					s, ok := v.(datalog.String)
 					if !ok {
 						continue
 					}
-					if !yield([]any{s, strings.ToUpper(s)}) {
+					if !yield([]datalog.Constant{s, datalog.String(strings.ToUpper(string(s)))}, nil) {
 						return
 					}
 				}
@@ -1802,18 +1806,18 @@ func TestExternalPredicateEDBAnchorStillPushesDown(t *testing.T) {
 // facts aren't known yet when fetchExternals runs, this anchor must also be
 // treated as unbound (not just the facts already loaded).
 func TestExternalPredicateMixedEDBAndIDBAnchor(t *testing.T) {
-	lookup := func(ctx context.Context, b seminaive.Bindings) iter.Seq[[]any] {
-		return func(yield func([]any) bool) {
+	lookup := func(ctx context.Context, b seminaive.Bindings) iter.Seq2[[]datalog.Constant, error] {
+		return func(yield func([]datalog.Constant, error) bool) {
 			for _, bt := range b.Bound {
 				if bt.Position != 0 {
 					continue
 				}
 				for _, v := range bt.Values {
-					s, ok := v.(string)
+					s, ok := v.(datalog.String)
 					if !ok {
 						continue
 					}
-					if !yield([]any{s, strings.ToUpper(s)}) {
+					if !yield([]datalog.Constant{s, datalog.String(strings.ToUpper(string(s)))}, nil) {
 						return
 					}
 				}
@@ -1822,7 +1826,7 @@ func TestExternalPredicateMixedEDBAndIDBAnchor(t *testing.T) {
 			// No pushdown: return results for the known universe of inputs
 			// used by this test, including the rule-derived one ("c").
 			for _, s := range []string{"a", "c"} {
-				if !yield([]any{s, strings.ToUpper(s)}) {
+				if !yield([]datalog.Constant{datalog.String(s), datalog.String(strings.ToUpper(s))}, nil) {
 					return
 				}
 			}
@@ -1878,9 +1882,9 @@ func TestExternalPredicateMixedEDBAndIDBAnchor(t *testing.T) {
 // other occurrence's anchor contributed.
 func TestExternalPredicateUnconstrainedOccurrenceVetoesPushdown(t *testing.T) {
 	users := map[string]string{"alice": "admin", "bob": "user"}
-	var observedPos1 []any
-	ext := func(ctx context.Context, b seminaive.Bindings) iter.Seq[[]any] {
-		return func(yield func([]any) bool) {
+	var observedPos1 []datalog.Constant
+	ext := func(ctx context.Context, b seminaive.Bindings) iter.Seq2[[]datalog.Constant, error] {
+		return func(yield func([]datalog.Constant, error) bool) {
 			// Honor pushdown as documented: only produce tuples matching
 			// bound positions. If the fix is missing, position 1 arrives
 			// bound to {"admin"} and this function -- correctly obeying its
@@ -1892,8 +1896,8 @@ func TestExternalPredicateUnconstrainedOccurrenceVetoesPushdown(t *testing.T) {
 					roleBound = true
 					observedPos1 = bt.Values
 					for _, v := range bt.Values {
-						if s, ok := v.(string); ok {
-							allowedRole[s] = true
+						if s, ok := v.(datalog.String); ok {
+							allowedRole[string(s)] = true
 						}
 					}
 				}
@@ -1902,7 +1906,7 @@ func TestExternalPredicateUnconstrainedOccurrenceVetoesPushdown(t *testing.T) {
 				if roleBound && !allowedRole[r] {
 					continue
 				}
-				if !yield([]any{n, r}) {
+				if !yield([]datalog.Constant{datalog.String(n), datalog.String(r)}, nil) {
 					return
 				}
 			}
@@ -1956,16 +1960,16 @@ func TestExternalPredicateUnconstrainedOccurrenceVetoesPushdown(t *testing.T) {
 // different, genuinely unconstrained occurrence needs left wide open.
 func TestExternalPredicateEmptyAnchorDoesNotVetoUnrelatedPosition(t *testing.T) {
 	users := map[string]string{"alice": "admin", "bob": "user"}
-	ext := func(ctx context.Context, b seminaive.Bindings) iter.Seq[[]any] {
-		return func(yield func([]any) bool) {
+	ext := func(ctx context.Context, b seminaive.Bindings) iter.Seq2[[]datalog.Constant, error] {
+		return func(yield func([]datalog.Constant, error) bool) {
 			allowedRole := map[string]bool{}
 			roleBound := false
 			for _, bt := range b.Bound {
 				if bt.Position == 1 {
 					roleBound = true
 					for _, v := range bt.Values {
-						if s, ok := v.(string); ok {
-							allowedRole[s] = true
+						if s, ok := v.(datalog.String); ok {
+							allowedRole[string(s)] = true
 						}
 					}
 				}
@@ -1974,7 +1978,7 @@ func TestExternalPredicateEmptyAnchorDoesNotVetoUnrelatedPosition(t *testing.T) 
 				if roleBound && !allowedRole[r] {
 					continue
 				}
-				if !yield([]any{n, r}) {
+				if !yield([]datalog.Constant{datalog.String(n), datalog.String(r)}, nil) {
 					return
 				}
 			}
@@ -2018,18 +2022,15 @@ func TestExternalPredicateEmptyAnchorDoesNotVetoUnrelatedPosition(t *testing.T) 
 	}
 }
 
-// TestExternalGoIntNormalizesAndJoins verifies that an ExternalFunc
-// returning bare Go int values (not int64) is normalized so the resulting
-// facts actually join against int64-typed data facts, rather than silently
-// interning as a type-distinct value that never matches.
+// TestExternalUintNormalizesAndJoins verifies that an ExternalFunc returning
+// datalog.Uint values <= MaxInt64 normalizes to int64 and joins with Integer.
 func TestExternalGoIntNormalizesAndJoins(t *testing.T) {
-	score := func(ctx context.Context, b seminaive.Bindings) iter.Seq[[]any] {
-		return func(yield func([]any) bool) {
-			// Returns a bare Go int, not int64.
-			if !yield([]any{"alice", int(42)}) {
+	score := func(ctx context.Context, b seminaive.Bindings) iter.Seq2[[]datalog.Constant, error] {
+		return func(yield func([]datalog.Constant, error) bool) {
+			if !yield([]datalog.Constant{datalog.String("alice"), datalog.Uint(42)}, nil) {
 				return
 			}
-			yield([]any{"bob", int(7)})
+			yield([]datalog.Constant{datalog.String("bob"), datalog.Uint(7)}, nil)
 		}
 	}
 
@@ -2073,15 +2074,10 @@ func TestExternalGoIntNormalizesAndJoins(t *testing.T) {
 	}
 }
 
-// unsupportedExternalValue is a type interned.Dict.InternUser cannot handle,
-// used to verify Transform reports an error naming the offending predicate
-// instead of interning the value raw and panicking later in Facts().
-type unsupportedExternalValue struct{ X int }
-
 func TestExternalUnsupportedTypeErrors(t *testing.T) {
-	bad := func(ctx context.Context, b seminaive.Bindings) iter.Seq[[]any] {
-		return func(yield func([]any) bool) {
-			yield([]any{"x", unsupportedExternalValue{X: 1}})
+	bad := func(ctx context.Context, b seminaive.Bindings) iter.Seq2[[]datalog.Constant, error] {
+		return func(yield func([]datalog.Constant, error) bool) {
+			yield([]datalog.Constant{datalog.String("x"), nil}, nil)
 		}
 	}
 
@@ -2104,11 +2100,47 @@ func TestExternalUnsupportedTypeErrors(t *testing.T) {
 	}
 }
 
+func TestExternalErrorPropagationAndMaxIterationsError(t *testing.T) {
+	wantErr := errors.New("upstream 503")
+	failing := func(ctx context.Context, b seminaive.Bindings) iter.Seq2[[]datalog.Constant, error] {
+		return func(yield func([]datalog.Constant, error) bool) {
+			yield(nil, wantErr)
+		}
+	}
+	rs, err := syntax.ParseAll(`out(X) :- ext_fail(X).`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr, err := seminaive.New(seminaive.WithExternal("ext_fail", 1, failing)).Compile(rs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tr.Transform(context.Background(), datalog.Empty{}); !errors.Is(err, wantErr) {
+		t.Fatalf("expected wrapped upstream error, got %v", err)
+	}
+
+	rsLoop, err := syntax.ParseAll(`
+		n(0).
+		n(Y) :- n(X), Y is X + 1.
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	trLoop, err := seminaive.New(seminaive.WithMaxIterations(3)).Compile(rsLoop)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = trLoop.Transform(context.Background(), datalog.Empty{})
+	if !errors.Is(err, seminaive.MaxIterationsError{}) || !errors.Is(err, seminaive.MaxIterationsError{Limit: 3}) {
+		t.Fatalf("expected MaxIterationsError{Limit: 3}, got %v", err)
+	}
+}
+
 func TestExternalUint64LargeValue(t *testing.T) {
 	const want uint64 = math.MaxInt64 + 1
-	huge := func(ctx context.Context, b seminaive.Bindings) iter.Seq[[]any] {
-		return func(yield func([]any) bool) {
-			yield([]any{"x", want})
+	huge := func(ctx context.Context, b seminaive.Bindings) iter.Seq2[[]datalog.Constant, error] {
+		return func(yield func([]datalog.Constant, error) bool) {
+			yield([]datalog.Constant{datalog.String("x"), datalog.Uint(want)}, nil)
 		}
 	}
 
@@ -2139,8 +2171,8 @@ func TestExternalUint64LargeValue(t *testing.T) {
 // a bare Go int is normalized so the derived fact joins against int64-typed
 // data facts.
 func TestBuiltinGoIntNormalizesAndJoins(t *testing.T) {
-	answer := func(inputs []any) (any, bool) {
-		return int(42), true // bare Go int, not int64
+	answer := func(inputs []datalog.Constant) (datalog.Constant, bool) {
+		return datalog.Uint(42), true
 	}
 
 	b := memory.NewBuilder()
@@ -2186,8 +2218,9 @@ func TestBuiltinGoIntNormalizesAndJoins(t *testing.T) {
 }
 
 func TestBuiltinUnsupportedTypeErrors(t *testing.T) {
-	bad := func(inputs []any) (any, bool) {
-		return unsupportedExternalValue{X: 1}, true
+	bad := func(inputs []datalog.Constant) (datalog.Constant, bool) {
+		var nilComp *datalog.Composite
+		return nilComp, true
 	}
 
 	b := memory.NewBuilder()
@@ -2215,8 +2248,8 @@ func TestBuiltinUnsupportedTypeErrors(t *testing.T) {
 
 func TestBuiltinUint64LargeValue(t *testing.T) {
 	const want uint64 = math.MaxInt64 + 1
-	huge := func(inputs []any) (any, bool) {
-		return want, true
+	huge := func(inputs []datalog.Constant) (datalog.Constant, bool) {
+		return datalog.Uint(want), true
 	}
 
 	b := memory.NewBuilder()
@@ -2250,8 +2283,10 @@ func TestBuiltinUint64LargeValue(t *testing.T) {
 // path (evalBindMulti), which has the same raw-intern hole as the single
 // builtin path.
 func TestMultiBuiltinUnsupportedTypeErrors(t *testing.T) {
-	bad := func(inputs []any, yield func(outputs []any) bool) {
-		yield([]any{unsupportedExternalValue{X: 1}})
+	bad := func(inputs []datalog.Constant) iter.Seq[[]datalog.Constant] {
+		return func(yield func([]datalog.Constant) bool) {
+			yield([]datalog.Constant{nil})
+		}
 	}
 
 	b := memory.NewBuilder()

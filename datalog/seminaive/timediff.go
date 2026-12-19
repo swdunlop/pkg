@@ -3,27 +3,16 @@ package seminaive
 import (
 	"time"
 
+	"swdunlop.dev/pkg/datalog"
 	"swdunlop.dev/pkg/datalog/internal/interned"
 )
 
 // TimeDiff is a BuiltinFunc that computes the difference between two timestamps
-// in seconds. Timestamps may be RFC3339 strings or numeric epoch values (int64
-// or float64 seconds since Unix epoch). The result is an int64 when both inputs
-// are whole seconds and the difference is within int64 range, otherwise float64.
-//
-// The whole-seconds/int64 conversion is delegated to
-// interned.NormalizeNumeric rather than a local `diff == float64(int64(diff))`
-// round-trip check: Go's float64->int64 conversion is implementation-defined
-// for out-of-range values (on arm64, FCVTZS saturates to MaxInt64, and
-// float64(MaxInt64) rounds back up to exactly 2^63, so a round-trip-only
-// guard would wrongly accept diff == 2^63 as MaxInt64 on arm64 while amd64's
-// conversion yields a different, equally wrong, result -- a
-// platform-dependent derived fact for the identical input).
-// NormalizeNumeric already guards the exact range TimeDiff needs and is the
-// single source of truth other callers (Dict interning, JSON number
-// canonicalization) already agree with, so reusing it here keeps all three
-// in lockstep instead of re-deriving the bound a third time.
-func TimeDiff(inputs []any) (any, bool) {
+// in seconds. Timestamps may be RFC3339 strings or numeric epoch values
+// ([datalog.Integer], [datalog.Uint], or [datalog.Float] seconds since Unix epoch).
+// The result is a [datalog.Integer] when both inputs are whole seconds and the
+// difference is within int64 range, otherwise [datalog.Float].
+func TimeDiff(inputs []datalog.Constant) (datalog.Constant, bool) {
 	if len(inputs) != 2 {
 		return nil, false
 	}
@@ -36,22 +25,28 @@ func TimeDiff(inputs []any) (any, bool) {
 		return nil, false
 	}
 	diff := a - b
-	return interned.NormalizeNumeric(diff), true
+	switch v := interned.NormalizeNumeric(diff).(type) {
+	case int64:
+		return datalog.Integer(v), true
+	case float64:
+		return datalog.Float(v), true
+	}
+	return datalog.Float(diff), true
 }
 
-// toEpoch converts a value to a float64 Unix epoch in seconds.
-func toEpoch(v any) (float64, bool) {
-	switch t := v.(type) {
-	case int64:
+// toEpoch converts a constant to a float64 Unix epoch in seconds.
+func toEpoch(c datalog.Constant) (float64, bool) {
+	switch t := c.(type) {
+	case datalog.Integer:
 		return float64(t), true
-	case uint64:
+	case datalog.Uint:
 		return float64(t), true
-	case float64:
-		return t, true
-	case string:
-		parsed, err := time.Parse(time.RFC3339, t)
+	case datalog.Float:
+		return float64(t), true
+	case datalog.String:
+		parsed, err := time.Parse(time.RFC3339, string(t))
 		if err != nil {
-			parsed, err = time.Parse(time.RFC3339Nano, t)
+			parsed, err = time.Parse(time.RFC3339Nano, string(t))
 			if err != nil {
 				return 0, false
 			}

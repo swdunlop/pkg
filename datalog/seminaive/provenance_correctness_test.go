@@ -171,8 +171,7 @@ func buildAndRunWith(t *testing.T, extraOpts []seminaive.Option, rules string, f
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
-	prov := seminaive.NewProvenance()
-	opts := append([]seminaive.Option{seminaive.WithProvenance(prov)}, extraOpts...)
+	opts := append([]seminaive.Option{seminaive.WithProvenance()}, extraOpts...)
 	tr, err := seminaive.New(opts...).Compile(rs)
 	if err != nil {
 		t.Fatalf("compile: %v", err)
@@ -181,6 +180,7 @@ func buildAndRunWith(t *testing.T, extraOpts []seminaive.Option, rules string, f
 	if err != nil {
 		t.Fatalf("transform: %v", err)
 	}
+	prov, _ := seminaive.ProvenanceOf(output)
 	return output, prov
 }
 
@@ -556,8 +556,7 @@ func TestDeterminismAcrossRepeatedTransforms(t *testing.T) {
 		detail []string
 	}
 	runOnce := func() map[string]snapshot {
-		prov := seminaive.NewProvenance()
-		tr, err := seminaive.New(seminaive.WithProvenance(prov)).Compile(rs)
+		tr, err := seminaive.New(seminaive.WithProvenance()).Compile(rs)
 		if err != nil {
 			t.Fatalf("compile: %v", err)
 		}
@@ -565,6 +564,7 @@ func TestDeterminismAcrossRepeatedTransforms(t *testing.T) {
 		if err != nil {
 			t.Fatalf("transform: %v", err)
 		}
+		prov, _ := seminaive.ProvenanceOf(output)
 		snap := map[string]snapshot{}
 		for _, f := range allFacts(output) {
 			d, ok := prov.Explain(f)
@@ -654,8 +654,7 @@ func TestDeterminismAggregateAcrossRepeatedTransforms(t *testing.T) {
 	}
 
 	runOnce := func() []int64 {
-		prov := seminaive.NewProvenance()
-		tr, err := seminaive.New(seminaive.WithProvenance(prov)).Compile(rs)
+		tr, err := seminaive.New(seminaive.WithProvenance()).Compile(rs)
 		if err != nil {
 			t.Fatalf("compile: %v", err)
 		}
@@ -663,6 +662,7 @@ func TestDeterminismAggregateAcrossRepeatedTransforms(t *testing.T) {
 		if err != nil {
 			t.Fatalf("transform: %v", err)
 		}
+		prov, _ := seminaive.ProvenanceOf(output)
 		var head datalog.Fact
 		for row, _ := range output.Facts(context.Background(), "lo", 2) {
 			head = datalog.Fact{Name: "lo", Terms: row}
@@ -763,16 +763,16 @@ func TestDiscardOnAbortPreservesPriorProvenance(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
-	prov := seminaive.NewProvenance()
-
 	// Populate prov with a successful run first.
-	priorTr, err := seminaive.New(seminaive.WithProvenance(prov)).Compile(priorRS)
+	priorTr, err := seminaive.New(seminaive.WithProvenance()).Compile(priorRS)
 	if err != nil {
 		t.Fatalf("compile: %v", err)
 	}
-	if _, err := priorTr.Transform(context.Background(), priorDB); err != nil {
+	priorOut, err := priorTr.Transform(context.Background(), priorDB)
+	if err != nil {
 		t.Fatalf("prior transform: %v", err)
 	}
+	prov, _ := seminaive.ProvenanceOf(priorOut)
 	priorFact := fact("grandparent", str("tom"), str("ann"))
 	priorDerivation, ok := prov.Explain(priorFact)
 	if !ok || priorDerivation.Base {
@@ -803,7 +803,7 @@ func TestDiscardOnAbortPreservesPriorProvenance(t *testing.T) {
 		if err != nil {
 			t.Fatalf("parse: %v", err)
 		}
-		tr, err := seminaive.New(seminaive.WithProvenance(prov), seminaive.WithFactLimit(5)).Compile(rs)
+		tr, err := seminaive.New(seminaive.WithProvenance(), seminaive.WithFactLimit(5)).Compile(rs)
 		if err != nil {
 			t.Fatalf("compile: %v", err)
 		}
@@ -828,7 +828,7 @@ func TestDiscardOnAbortPreservesPriorProvenance(t *testing.T) {
 		if err != nil {
 			t.Fatalf("parse: %v", err)
 		}
-		tr, err := seminaive.New(seminaive.WithProvenance(prov)).Compile(rs)
+		tr, err := seminaive.New(seminaive.WithProvenance()).Compile(rs)
 		if err != nil {
 			t.Fatalf("compile: %v", err)
 		}
@@ -849,7 +849,7 @@ func TestDiscardOnAbortPreservesPriorProvenance(t *testing.T) {
 		if err != nil {
 			t.Fatalf("parse: %v", err)
 		}
-		tr, err := seminaive.New(seminaive.WithProvenance(prov)).Compile(rs)
+		tr, err := seminaive.New(seminaive.WithProvenance()).Compile(rs)
 		if err != nil {
 			t.Fatalf("compile: %v", err)
 		}
@@ -951,36 +951,37 @@ func TestExplainTreeMaxDepthTruncates(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
-	prov := seminaive.NewProvenance()
-	tr, err := seminaive.New(seminaive.WithProvenance(prov)).Compile(rs)
+	tr, err := seminaive.New(seminaive.WithProvenance()).Compile(rs)
 	if err != nil {
 		t.Fatalf("compile: %v", err)
 	}
-	if _, err := tr.Transform(context.Background(), input); err != nil {
+	out, err := tr.Transform(context.Background(), input)
+	if err != nil {
 		t.Fatalf("transform: %v", err)
 	}
+	prov, _ := seminaive.ProvenanceOf(out)
 
 	// path(0, n) is derived via a chain n hops deep.
 	head := fact("path", integer(0), integer(int64(n)))
-	tree, ok := prov.ExplainTree(head, seminaive.MaxDepth(2))
+	tree, ok := prov.ExplainTree(head, seminaive.WithMaxDepth(2))
 	if !ok {
 		t.Fatalf("ExplainTree not found")
 	}
 	if !hasTruncated(tree) {
-		t.Errorf("expected MaxDepth(2) to truncate somewhere in a %d-hop chain, tree:\n%s", n, tree.String())
+		t.Errorf("expected WithMaxDepth(2) to truncate somewhere in a %d-hop chain, tree:\n%s", n, tree.String())
 	}
 
 	// A generous depth resolves the whole chain without truncation.
-	fullTree, ok := prov.ExplainTree(head, seminaive.MaxDepth(n+2))
+	fullTree, ok := prov.ExplainTree(head, seminaive.WithMaxDepth(n+2))
 	if !ok {
 		t.Fatalf("ExplainTree not found")
 	}
 	if hasTruncated(fullTree) {
-		t.Errorf("did not expect truncation with a generous MaxDepth, tree:\n%s", fullTree.String())
+		t.Errorf("did not expect truncation with a generous WithMaxDepth, tree:\n%s", fullTree.String())
 	}
 }
 
-// TestExplainTreeMaxNodesTruncates confirms MaxNodes actually truncates a
+// TestExplainTreeMaxNodesTruncates confirms WithMaxNodes actually truncates a
 // wide derivation tree and marks the truncated node.
 func TestExplainTreeMaxNodesTruncates(t *testing.T) {
 	b := memory.NewBuilder()
@@ -993,8 +994,7 @@ func TestExplainTreeMaxNodesTruncates(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
-	prov := seminaive.NewProvenance()
-	tr, err := seminaive.New(seminaive.WithProvenance(prov)).Compile(rs)
+	tr, err := seminaive.New(seminaive.WithProvenance()).Compile(rs)
 	if err != nil {
 		t.Fatalf("compile: %v", err)
 	}
@@ -1002,11 +1002,12 @@ func TestExplainTreeMaxNodesTruncates(t *testing.T) {
 	if err != nil {
 		t.Fatalf("transform: %v", err)
 	}
+	prov, _ := seminaive.ProvenanceOf(output)
 	var head datalog.Fact
 	for row, _ := range output.Facts(context.Background(), "concern", 2) {
 		head = datalog.Fact{Name: "concern", Terms: row}
 	}
-	tree, ok := prov.ExplainTree(head, seminaive.MaxNodes(3))
+	tree, ok := prov.ExplainTree(head, seminaive.WithMaxNodes(3))
 	if !ok {
 		t.Fatalf("ExplainTree not found")
 	}

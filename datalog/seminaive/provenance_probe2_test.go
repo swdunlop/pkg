@@ -28,14 +28,15 @@ func TestProbeDetailSubFidelity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	prov := seminaive.NewProvenance()
-	tr, err := seminaive.New(seminaive.WithProvenance(prov)).Compile(rs)
+	tr, err := seminaive.New(seminaive.WithProvenance()).Compile(rs)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := tr.Transform(context.Background(), input); err != nil {
+	out0, err := tr.Transform(context.Background(), input)
+	if err != nil {
 		t.Fatal(err)
 	}
+	prov, _ := seminaive.ProvenanceOf(out0)
 
 	cases := map[string]string{
 		"ws01": "21",
@@ -88,14 +89,15 @@ func TestExplainRejectsNonexistentFact(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	prov := seminaive.NewProvenance()
-	tr, err := seminaive.New(seminaive.WithProvenance(prov)).Compile(rs)
+	tr, err := seminaive.New(seminaive.WithProvenance()).Compile(rs)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := tr.Transform(context.Background(), input); err != nil {
+	out0, err := tr.Transform(context.Background(), input)
+	if err != nil {
 		t.Fatal(err)
 	}
+	prov, _ := seminaive.ProvenanceOf(out0)
 
 	// concern(34): predicate "concern" and constant 34 are both interned
 	// (concern is a head predicate; 34 appears in port_count) but the fact

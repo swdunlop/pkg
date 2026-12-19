@@ -3,6 +3,7 @@ package seminaive
 import (
 	"context"
 	"fmt"
+	"iter"
 	"strings"
 	"sync"
 
@@ -274,22 +275,12 @@ func (r *recorder) replace(oldFK, newFK uint64, w witness) {
 	r.witnesses[newFK] = w
 }
 
-// Provenance is a per-Transform witness recorder. Passing NewProvenance()'s
-// result to WithProvenance enables witness capture: after a successful
-// Transform, Explain and ExplainTree resolve a derived fact back to the rule
-// and body facts that produced it.
-//
-// A Provenance is bound to exactly one Engine (via WithProvenance) and is
-// re-populated by every successful Transform that Engine's Compile result
-// runs -- so if the caller runs Transform more than once (e.g. re-evaluating
-// after the input database changes), the Provenance reflects only the most
-// recent successful run. Callers that need to explain facts from an older
-// run must snapshot or re-derive before transforming again (see the
-// feature's session-cache-interaction note in doc/features/provenance.md for
-// how cmd/datalog handles this by caching a Provenance alongside the
-// database generation it explains).
-//
-// The zero value is not usable; create with NewProvenance.
+// Provenance records derivations for a single successful Transform run.
+// Enable capture by passing [WithProvenance] to [New], then extract the
+// immutable *Provenance from the returned output database via [ProvenanceOf]
+// (or the [ProvenanceDatabase] interface). Because each Transform attaches a
+// fresh *Provenance to its own output database, compiled Transformers remain
+// stateless and safe for concurrent Transform calls.
 type Provenance struct {
 	mu sync.RWMutex
 
@@ -341,22 +332,66 @@ type Provenance struct {
 	edbFallback datalog.Database
 }
 
-// NewProvenance creates a disabled-until-attached witness recorder. Pass it
-// to WithProvenance when building an Engine to enable witness capture for
-// every Transform that Engine's compiled Transformer runs.
-func NewProvenance() *Provenance {
-	return &Provenance{}
+// ProvenanceDatabase is an optional interface implemented by output databases
+// returned from Transform when [WithProvenance] is enabled.
+type ProvenanceDatabase interface {
+	datalog.Database
+	Provenance() *Provenance
 }
 
-// WithProvenance enables witness capture for every Transform produced by
-// this Engine's Compile, recording derivations into p. p can then be queried
-// with Explain/ExplainTree after a successful Transform.
+// ProvenanceOf extracts the [Provenance] attached to db, if db was produced by
+// a Transform with [WithProvenance] enabled.
+func ProvenanceOf(db datalog.Database) (*Provenance, bool) {
+	if pd, ok := db.(ProvenanceDatabase); ok {
+		if p := pd.Provenance(); p != nil {
+			return p, true
+		}
+	}
+	return nil, false
+}
+
+// provenanceDB wraps an in-memory output database to attach its per-run
+// Provenance while preserving CountedDatabase and fast-path Memory unwrapping.
+type provenanceDB struct {
+	datalog.Database
+	prov *Provenance
+}
+
+var (
+	_ ProvenanceDatabase      = (*provenanceDB)(nil)
+	_ datalog.CountedDatabase = (*provenanceDB)(nil)
+)
+
+func (p *provenanceDB) Provenance() *Provenance { return p.prov }
+
+func (p *provenanceDB) FactCount(pred string, arity int) int64 {
+	if cd, ok := p.Database.(datalog.CountedDatabase); ok {
+		return cd.FactCount(pred, arity)
+	}
+	return -1
+}
+
+func (p *provenanceDB) PredicateCounts() iter.Seq2[datalog.PredArity, int64] {
+	if cd, ok := p.Database.(datalog.CountedDatabase); ok {
+		return cd.PredicateCounts()
+	}
+	return func(yield func(datalog.PredArity, int64) bool) {}
+}
+
+// WithProvenance enables derivation witness capture on the Engine. Each
+// successful Transform attaches an immutable [*Provenance] to its returned
+// output database, retrievable via [ProvenanceOf].
 //
-// The disabled path (no WithProvenance option, or p == nil) costs exactly
-// one nil check at the emit seam in eval.go's evalRules -- no allocation, no
-// extra bookkeeping in join, reorder, or delta machinery.
-func WithProvenance(p *Provenance) Option {
-	return func(e *Engine) { e.provenance = p }
+// When WithProvenance is not enabled, the disabled path costs a single nil
+// check at the emit seam — no allocation, no extra bookkeeping.
+func WithProvenance() Option {
+	return func(e *Engine) { e.provenance = true }
+}
+
+func newProvenanceSnapshot(rules []syntax.Rule, aggRules []syntax.AggregateRule, dict *interned.Dict, witnesses map[uint64]witness, present map[uint64]struct{}, edbFallback datalog.Database) *Provenance {
+	p := &Provenance{}
+	p.install(rules, aggRules, dict, witnesses, present, edbFallback)
+	return p
 }
 
 // install replaces p's rule lists, dict, and witness map atomically, called
@@ -482,6 +517,9 @@ type Derivation struct {
 // Base set, not as a failed lookup, since "no witness" is itself a
 // meaningful answer.
 func (p *Provenance) Explain(fact datalog.Fact) (Derivation, bool) {
+	if p == nil {
+		return Derivation{}, false
+	}
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	if p.dict == nil {
@@ -637,16 +675,16 @@ type treeConfig struct {
 	maxNodes int
 }
 
-// MaxDepth caps how many levels ExplainTree recurses into a derivation's
+// WithMaxDepth caps how many levels ExplainTree recurses into a derivation's
 // body before marking further nodes Truncated. The root fact is depth 0.
-func MaxDepth(n int) TreeOption {
+func WithMaxDepth(n int) TreeOption {
 	return func(c *treeConfig) { c.maxDepth = n }
 }
 
-// MaxNodes caps the total number of Derivation nodes ExplainTree will
+// WithMaxNodes caps the total number of Derivation nodes ExplainTree will
 // materialize (including repeated-reference nodes) across the whole tree,
 // regardless of depth.
-func MaxNodes(n int) TreeOption {
+func WithMaxNodes(n int) TreeOption {
 	return func(c *treeConfig) { c.maxNodes = n }
 }
 
@@ -656,11 +694,14 @@ func MaxNodes(n int) TreeOption {
 // (Fact set, Body empty) at every later occurrence, so the walk is always
 // linear in the number of distinct facts touched, never exponential in the
 // number of derivation paths. Cycles cannot occur (a fact's witness only
-// cites facts that existed before it was derived), so MaxDepth and MaxNodes
+// cites facts that existed before it was derived), so WithMaxDepth and WithMaxNodes
 // are output-size caps, not safety limits: once either is reached, the
 // offending node is returned with Truncated set and an empty Body instead of
 // continuing to recurse.
 func (p *Provenance) ExplainTree(fact datalog.Fact, opts ...TreeOption) (Derivation, bool) {
+	if p == nil {
+		return Derivation{}, false
+	}
 	cfg := treeConfig{maxDepth: defaultMaxDepth, maxNodes: defaultMaxNodes}
 	for _, o := range opts {
 		o(&cfg)

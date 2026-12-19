@@ -289,13 +289,13 @@ func evalBindBuiltinV(item bodyItem, sub *interned.VarSub, dict *interned.Dict, 
 	if nIn < 0 {
 		return 0, false
 	}
-	inputs := make([]any, nIn)
+	inputs := make([]datalog.Constant, nIn)
 	for i := range nIn {
-		v, ok := resolveCompiledTermValue(item.ca.Terms[i], sub, dict)
+		id, ok := resolveCompiledTermID(item.ca.Terms[i], sub)
 		if !ok {
 			return 0, false
 		}
-		inputs[i] = v
+		inputs[i] = dict.ResolveConstant(id)
 	}
 	result, ok := fn(inputs)
 	if !ok {
@@ -1287,9 +1287,7 @@ func (ev *evaluator) evalRules(ctx context.Context, rules []syntax.Rule, ruleIdx
 	// The loop only leaves emitted or latStore dirty when it ran out of
 	// iterations, which means the results are incomplete, not converged.
 	if len(emitted.Index) != 0 || latStore.hasDirty() {
-		return factCount, iterations + 1, fmt.Errorf(
-			"fixpoint not reached after %d iterations; results would be incomplete (raise the limit with seminaive.WithMaxIterations)",
-			maxIter)
+		return factCount, iterations + 1, MaxIterationsError{Limit: maxIter}
 	}
 
 	existing.Merge(emitted)
@@ -1353,24 +1351,25 @@ func (ev *evaluator) evalBindMulti(item bodyItem, sub *interned.VarSub, next fun
 	if nIn < 0 {
 		return
 	}
-	inputs := make([]any, nIn)
+	inputs := make([]datalog.Constant, nIn)
 	for i := range nIn {
-		v, ok := resolveCompiledTermValue(item.ca.Terms[i], sub, ev.dict)
+		id, ok := resolveCompiledTermID(item.ca.Terms[i], sub)
 		if !ok {
 			return
 		}
-		inputs[i] = v
+		inputs[i] = ev.dict.ResolveConstant(id)
 	}
 	outTerms := item.ca.Terms[nIn:]
 	savedMask := sub.Mask
-	mb.fn(inputs, func(outputs []any) bool {
+	for outputs := range mb.fn(inputs) {
 		// A MultiBuiltinFunc can stream an unbounded number of tuples with no
 		// join scan of its own to sample ctx from (see countStep's doc); this
 		// is the only place that yield loop's cancellation is checked.
 		ev.countStep()
 		if len(outputs) != nOut {
-			return true
+			continue
 		}
+		matched := true
 		for j, t := range outTerms {
 			valID, err := ev.dict.InternUser(outputs[j])
 			if err != nil {
@@ -1379,25 +1378,26 @@ func (ev *evaluator) evalBindMulti(item bodyItem, sub *interned.VarSub, next fun
 			if t.VarIdx < 0 {
 				// Constant output position acts as a filter.
 				if t.ConstID != valID {
-					sub.Mask = savedMask
-					return true
+					matched = false
+					break
 				}
 				continue
 			}
 			if sub.Mask>>uint(t.VarIdx)&1 != 0 {
 				// Already-bound output gets equality semantics.
 				if sub.Vals[t.VarIdx] != valID {
-					sub.Mask = savedMask
-					return true
+					matched = false
+					break
 				}
 			} else {
 				sub.Set(int(t.VarIdx), valID)
 			}
 		}
-		next()
+		if matched {
+			next()
+		}
 		sub.Mask = savedMask
-		return true
-	})
+	}
 	sub.Mask = savedMask
 }
 

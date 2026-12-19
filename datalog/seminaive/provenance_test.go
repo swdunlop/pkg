@@ -3,7 +3,9 @@ package seminaive_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
+	"sync"
 	"testing"
 
 	"swdunlop.dev/pkg/datalog"
@@ -30,8 +32,7 @@ func TestProvenanceTwoRuleChain(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	prov := seminaive.NewProvenance()
-	tr, err := seminaive.New(seminaive.WithProvenance(prov)).Compile(rs)
+	tr, err := seminaive.New(seminaive.WithProvenance()).Compile(rs)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -40,7 +41,10 @@ func TestProvenanceTwoRuleChain(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = output
+	prov, ok := seminaive.ProvenanceOf(output)
+	if !ok {
+		t.Fatal("expected Provenance on output")
+	}
 
 	ancestor := datalog.Fact{Name: "ancestor", Terms: []datalog.Constant{datalog.String("tom"), datalog.String("ann")}}
 	d, ok := prov.Explain(ancestor)
@@ -107,14 +111,15 @@ func TestProvenanceAggregateRuleDocThreading(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	prov := seminaive.NewProvenance()
-	tr, err := seminaive.New(seminaive.WithProvenance(prov)).Compile(rs)
+	tr, err := seminaive.New(seminaive.WithProvenance()).Compile(rs)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := tr.Transform(context.Background(), input); err != nil {
+	out, err := tr.Transform(context.Background(), input)
+	if err != nil {
 		t.Fatal(err)
 	}
+	prov, _ := seminaive.ProvenanceOf(out)
 
 	fact := datalog.Fact{Name: "total", Terms: []datalog.Constant{datalog.String("x"), datalog.Integer(3)}}
 	d, ok := prov.Explain(fact)
@@ -190,14 +195,15 @@ func TestProvenanceBaseFact(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	prov := seminaive.NewProvenance()
-	tr, err := seminaive.New(seminaive.WithProvenance(prov)).Compile(rs)
+	tr, err := seminaive.New(seminaive.WithProvenance()).Compile(rs)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := tr.Transform(context.Background(), input); err != nil {
+	out, err := tr.Transform(context.Background(), input)
+	if err != nil {
 		t.Fatal(err)
 	}
+	prov, _ := seminaive.ProvenanceOf(out)
 
 	parent := datalog.Fact{Name: "parent", Terms: []datalog.Constant{datalog.String("tom"), datalog.String("bob")}}
 	d, ok := prov.Explain(parent)
@@ -219,14 +225,15 @@ func TestProvenanceAssertedFact(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	prov := seminaive.NewProvenance()
-	tr, err := seminaive.New(seminaive.WithProvenance(prov)).Compile(rs)
+	tr, err := seminaive.New(seminaive.WithProvenance()).Compile(rs)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := tr.Transform(context.Background(), input); err != nil {
+	out, err := tr.Transform(context.Background(), input)
+	if err != nil {
 		t.Fatal(err)
 	}
+	prov, _ := seminaive.ProvenanceOf(out)
 
 	fact := datalog.Fact{Name: "likes", Terms: []datalog.Constant{datalog.String("ann"), datalog.String("pizza")}}
 	d, ok := prov.Explain(fact)
@@ -249,14 +256,15 @@ func TestProvenanceConstraintDetail(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	prov := seminaive.NewProvenance()
-	tr, err := seminaive.New(seminaive.WithProvenance(prov)).Compile(rs)
+	tr, err := seminaive.New(seminaive.WithProvenance()).Compile(rs)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := tr.Transform(context.Background(), input); err != nil {
+	out, err := tr.Transform(context.Background(), input)
+	if err != nil {
 		t.Fatal(err)
 	}
+	prov, _ := seminaive.ProvenanceOf(out)
 
 	fact := datalog.Fact{Name: "concern", Terms: []datalog.Constant{datalog.String("ws01")}}
 	d, ok := prov.Explain(fact)
@@ -282,14 +290,15 @@ func TestProvenanceNegationDetail(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	prov := seminaive.NewProvenance()
-	tr, err := seminaive.New(seminaive.WithProvenance(prov)).Compile(rs)
+	tr, err := seminaive.New(seminaive.WithProvenance()).Compile(rs)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := tr.Transform(context.Background(), input); err != nil {
+	out, err := tr.Transform(context.Background(), input)
+	if err != nil {
 		t.Fatal(err)
 	}
+	prov, _ := seminaive.ProvenanceOf(out)
 
 	fact := datalog.Fact{Name: "orphan", Terms: []datalog.Constant{datalog.String("ann")}}
 	d, ok := prov.Explain(fact)
@@ -319,26 +328,24 @@ func TestProvenanceDiscardedOnFactLimitAbort(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	prov := seminaive.NewProvenance()
-	tr, err := seminaive.New(seminaive.WithProvenance(prov), seminaive.WithFactLimit(5)).Compile(rs)
+	tr, err := seminaive.New(seminaive.WithProvenance(), seminaive.WithFactLimit(5)).Compile(rs)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	_, err = tr.Transform(context.Background(), input)
+	out, err := tr.Transform(context.Background(), input)
 	if err == nil {
 		t.Fatalf("expected a FactLimitError")
 	}
 	var fle seminaive.FactLimitError
-	if !errors.As(err, &fle) {
+	if !errors.As(err, &fle) || !errors.Is(err, seminaive.FactLimitError{}) {
 		t.Fatalf("expected FactLimitError, got %v", err)
 	}
-
-	// prov must still be in its pre-Transform (empty) state: Explain finds
-	// nothing for a pair fact, since install() never ran.
-	probe := datalog.Fact{Name: "pair", Terms: []datalog.Constant{datalog.Integer(0), datalog.Integer(0)}}
-	if _, ok := prov.Explain(probe); ok {
-		t.Fatalf("Explain found a witness after an aborted Transform; partial provenance leaked")
+	if out != nil {
+		t.Fatalf("expected nil output database on FactLimitError")
+	}
+	if _, ok := seminaive.ProvenanceOf(out); ok {
+		t.Fatalf("expected no provenance on nil output")
 	}
 }
 
@@ -356,14 +363,15 @@ func TestProvenanceRepeatedBodyAtomGroundsDistinctFacts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	prov := seminaive.NewProvenance()
-	tr, err := seminaive.New(seminaive.WithProvenance(prov)).Compile(rs)
+	tr, err := seminaive.New(seminaive.WithProvenance()).Compile(rs)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := tr.Transform(context.Background(), input); err != nil {
+	out, err := tr.Transform(context.Background(), input)
+	if err != nil {
 		t.Fatal(err)
 	}
+	prov, _ := seminaive.ProvenanceOf(out)
 
 	fact := datalog.Fact{Name: "path2", Terms: []datalog.Constant{datalog.String("a"), datalog.String("c")}}
 	d, ok := prov.Explain(fact)
@@ -397,14 +405,15 @@ func TestProvenanceRuleDocThreading(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	prov := seminaive.NewProvenance()
-	tr, err := seminaive.New(seminaive.WithProvenance(prov)).Compile(rs)
+	tr, err := seminaive.New(seminaive.WithProvenance()).Compile(rs)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := tr.Transform(context.Background(), input); err != nil {
+	out, err := tr.Transform(context.Background(), input)
+	if err != nil {
 		t.Fatal(err)
 	}
+	prov, _ := seminaive.ProvenanceOf(out)
 
 	seen := datalog.Fact{Name: "seen", Terms: []datalog.Constant{datalog.String("a")}}
 	d, ok := prov.Explain(seen)
@@ -431,5 +440,57 @@ func TestProvenanceRuleDocThreading(t *testing.T) {
 	ruleIdx := strings.Index(rendered, "rule: seen(H)")
 	if ruleIdx < 0 || docIdx < 0 || docIdx > ruleIdx {
 		t.Errorf("doc must render ahead of the rule line:\n%s", rendered)
+	}
+}
+
+func TestProvenanceConcurrentTransformsIndependent(t *testing.T) {
+	rs, err := syntax.ParseAll(`reach(X, Y) :- edge(X, Y). reach(X, Z) :- edge(X, Y), reach(Y, Z).`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr, err := seminaive.New(seminaive.WithProvenance()).Compile(rs)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 8)
+	for g := range 8 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			a := datalog.String(fmt.Sprintf("a%d", id))
+			b := datalog.String(fmt.Sprintf("b%d", id))
+			c := datalog.String(fmt.Sprintf("c%d", id))
+			mb := memory.NewBuilder()
+			mb.AddFact(datalog.Fact{Name: "edge", Terms: []datalog.Constant{a, b}})
+			mb.AddFact(datalog.Fact{Name: "edge", Terms: []datalog.Constant{b, c}})
+			out, err := tr.Transform(context.Background(), mb.Build())
+			if err != nil {
+				errs <- err
+				return
+			}
+			prov, ok := seminaive.ProvenanceOf(out)
+			if !ok {
+				errs <- fmt.Errorf("goroutine %d: missing provenance", id)
+				return
+			}
+			d, ok := prov.Explain(datalog.Fact{Name: "reach", Terms: []datalog.Constant{a, c}})
+			if !ok || d.Base {
+				errs <- fmt.Errorf("goroutine %d: missing witness for reach(%v, %v)", id, a, c)
+				return
+			}
+			// Must not see another goroutine's facts.
+			otherA := datalog.String(fmt.Sprintf("a%d", (id+1)%8))
+			otherC := datalog.String(fmt.Sprintf("c%d", (id+1)%8))
+			if _, ok := prov.Explain(datalog.Fact{Name: "reach", Terms: []datalog.Constant{otherA, otherC}}); ok {
+				errs <- fmt.Errorf("goroutine %d: leaked witness from another run", id)
+			}
+		}(g)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
 	}
 }

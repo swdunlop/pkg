@@ -704,24 +704,7 @@ func (s *session) evaluate(ctx context.Context) (db datalog.Database, prov *semi
 	if err != nil {
 		return nil, nil, err
 	}
-	prov = s.newEvalProvenance()
-	db, err = evaluateSnapshot(ctx, ruleset, engineOpts, edb, prov)
-	return db, prov, err
-}
-
-// newEvalProvenance returns a fresh *seminaive.Provenance for a Transform
-// whose result this session might cache, or nil when provenanceEnabled is
-// false. A Provenance is most-recent-run-only (seminaive.Provenance's doc
-// comment), so every Transform that could be cached into derivedDB must get
-// its OWN fresh recorder rather than sharing one across calls — sharing one
-// would leave an earlier cached derivedDB's explanations silently pointing
-// at a LATER run's witnesses (or a Provenance mid-repopulation from a
-// concurrent Transform) the moment a second Transform completed.
-func (s *session) newEvalProvenance() *seminaive.Provenance {
-	if !s.provenanceEnabled {
-		return nil
-	}
-	return seminaive.NewProvenance()
+	return evaluateSnapshot(ctx, ruleset, engineOpts, edb, s.provenanceEnabled)
 }
 
 // snapshotForEvaluate captures the state evaluate() needs — the ruleset,
@@ -764,20 +747,21 @@ func (s *session) snapshotForEvaluate() (ruleset syntax.Ruleset, engineOpts []se
 // cached Transform, see newEvalProvenance's doc comment). A caller passing
 // prov == nil gets exactly the pre-provenance behavior: no extra option, no
 // witness recording.
-func evaluateSnapshot(ctx context.Context, ruleset syntax.Ruleset, engineOpts []seminaive.Option, db datalog.Database, prov *seminaive.Provenance) (datalog.Database, error) {
+func evaluateSnapshot(ctx context.Context, ruleset syntax.Ruleset, engineOpts []seminaive.Option, db datalog.Database, withProv bool) (datalog.Database, *seminaive.Provenance, error) {
 	opts := engineOpts
-	if prov != nil {
-		opts = append(engineOpts[:len(engineOpts):len(engineOpts)], seminaive.WithProvenance(prov))
+	if withProv {
+		opts = append(engineOpts[:len(engineOpts):len(engineOpts)], seminaive.WithProvenance())
 	}
 	t, err := seminaive.New(opts...).Compile(ruleset)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	out, err := t.Transform(ctx, db)
 	if err != nil {
-		return nil, translateFactLimit(err)
+		return nil, nil, translateFactLimit(err)
 	}
-	return out, nil
+	prov, _ := seminaive.ProvenanceOf(out)
+	return out, prov, nil
 }
 
 // evaluatedDB returns derivedDB if a successful evaluate() has populated it
@@ -934,11 +918,8 @@ func (qs *querySnapshot) runQuery(ctx context.Context, q *syntax.Query) (rows []
 		// all — better to pay one cheap pass-through Transform than to leave
 		// that case unexplainable.
 		var prov *seminaive.Provenance
-		if qs.provEnabled {
-			prov = seminaive.NewProvenance()
-		}
 		switch {
-		case len(qs.rules) == 0 && len(qs.aggRules) == 0 && len(qs.lattices) == 0 && prov == nil:
+		case len(qs.rules) == 0 && len(qs.aggRules) == 0 && len(qs.lattices) == 0 && !qs.provEnabled:
 			// Nothing to derive and no provenance to record: the EDB
 			// snapshot IS the whole fixpoint, so skip the Transform entirely
 			// (the pre-provenance fast path, preserved when provenance is
@@ -948,8 +929,8 @@ func (qs *querySnapshot) runQuery(ctx context.Context, q *syntax.Query) (rows []
 			baseRuleset := syntax.Ruleset{Rules: qs.rules, AggRules: qs.aggRules, Lattices: qs.lattices}
 			baseOpts := append(qs.engineOpts[:len(qs.engineOpts):len(qs.engineOpts)],
 				seminaive.WithProfile(func(ss []seminaive.StratumStats) { baseStats = ss }))
-			if prov != nil {
-				baseOpts = append(baseOpts, seminaive.WithProvenance(prov))
+			if qs.provEnabled {
+				baseOpts = append(baseOpts, seminaive.WithProvenance())
 			}
 			bt, cerr := seminaive.New(baseOpts...).Compile(baseRuleset)
 			if cerr != nil {
@@ -967,6 +948,7 @@ func (qs *querySnapshot) runQuery(ctx context.Context, q *syntax.Query) (rows []
 				// regression test, a 1500-fact base read with zero rules).
 				return nil, vars, nil, translateFactLimit(err)
 			}
+			prov, _ = seminaive.ProvenanceOf(base)
 		}
 		// Leave the freshly-derived fixpoint (and its recorder, beside it)
 		// where the caller (if it holds the session's lock, e.g. mcp.go's
@@ -1033,8 +1015,7 @@ func (s *session) explainProvenance(ctx context.Context) (*seminaive.Provenance,
 	if err != nil {
 		return nil, false, err
 	}
-	prov := seminaive.NewProvenance()
-	out, err := evaluateSnapshot(ctx, ruleset, engineOpts, db, prov)
+	out, prov, err := evaluateSnapshot(ctx, ruleset, engineOpts, db, true)
 	if err != nil {
 		return nil, false, err
 	}

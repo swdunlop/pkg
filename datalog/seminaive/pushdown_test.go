@@ -351,8 +351,7 @@ func TestPushdownAggregateCountAndProvenanceSafety(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	prov := seminaive.NewProvenance()
-	tr, err := seminaive.New(seminaive.WithProvenance(prov)).Compile(rs)
+	tr, err := seminaive.New(seminaive.WithProvenance()).Compile(rs)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -360,6 +359,7 @@ func TestPushdownAggregateCountAndProvenanceSafety(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	prov, _ := seminaive.ProvenanceOf(out)
 
 	got := map[string]int64{}
 	for row, _ := range out.Facts(context.Background(), "dir_count", 2) {
