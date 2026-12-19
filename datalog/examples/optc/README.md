@@ -106,7 +106,7 @@ examples/optc/
 The loader decompresses `.gz` sources transparently, so the files stay
 as downloaded. One caveat: the schema references sources by exact
 filename, not glob, so if you pull additional host buckets or days, each
-new file needs its own `file:` entry in the (forthcoming) `optc.yaml`.
+new file needs its own `file:` entry in `optc.yaml`.
 
 Also download `OpTCRedTeamGroundTruth.pdf` from the top of the Drive
 folder and keep it beside the data; it is the answer key for validating

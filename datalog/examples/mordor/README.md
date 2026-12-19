@@ -21,12 +21,12 @@ The dataset was published by the [Open Threat Research Forge](https://github.com
 Build the CLI and point it at the zip directly:
 
 ```
-go build -o datalog ./datalog/cmd/datalog
+go -C cmd/datalog build -o ../../datalog .
 
-datalog \
-  -c datalog/examples/mordor/mordor.yaml \
-  -d datalog/examples/mordor/covenant_copy_smb.zip \
-  datalog/examples/mordor/rules.dl
+./datalog \
+  -c examples/mordor/mordor.yaml \
+  -d examples/mordor/covenant_copy_smb.zip \
+  examples/mordor/rules.dl
 ```
 
 The `-d` flag accepts a `.zip` file as well as a directory.
@@ -183,7 +183,7 @@ The current rules detect the completed lateral movement. Try extending them to a
 ## Running the Tests
 
 ```
-go test -v ./datalog/examples/mordor/
+go -C examples test -v ./mordor/
 ```
 
 The tests verify both fact loading (correct counts and matcher output) and rule evaluation (full kill chain materialization).

@@ -208,10 +208,14 @@ comment breaks attachment, and a `%%` block with nothing following it is a
 parse warning (`syntax.Ruleset.Warnings`), not an error:
 
 ```prolog
+%% Number of distinct destination ports observed from Src to Dst.
+src_dst_port(Src, Dst, Port) :- conn(Src, ?, Dst, Port, ?).
+port_count(Src, Dst, PortCount) :- PortCount = count : src_dst_port(Src, Dst, ?).
+
 %% A source address probed many distinct ports on one target within
 %% the window. PortCount is the number of distinct destination ports.
 port_scan(Src, Dst, PortCount) :-
-    PortCount = count(Port) : conn(Src, ?, Dst, Port, ?),
+    port_count(Src, Dst, PortCount),
     PortCount > 20.
 ```
 
@@ -232,10 +236,11 @@ documented rules concatenate into the predicate's assembled description.
 | Comparison | `X != Y`, `Amt > 1000`, `X <= Y` |
 | Arithmetic | `Y is X * 2 + 1` |
 | Aggregate | `N = count : pred(X).` / `T = sum(V) : pred(X, V).` |
+| Scalar lattice | `.lattice dist(node, min(hops)).` (recursive `min`/`max` over cycles) |
 | Builtin (constraint) | `@contains(Str, "needle")` |
 | Builtin (binding) | `@time_diff(T2, T1, D)` |
-| Constant literals | `true`, `false`, `null` (reserved words; not usable as variable names) |
-| Doc comment | `%% explains the following fact/rule/aggregate rule/query` |
+| Constant literals | `true`, `false`, `null`, signed `int64`, unsigned `uint64` (`> 2^63-1`) |
+| Doc comment | `%% explains the following fact/rule/aggregate rule/lattice/query` |
 
 ### Custom Builtins
 
@@ -611,48 +616,53 @@ Pipe mode (non-interactive) reads statements from stdin:
 echo 'ancestor("tom", X)?' | datalog -c schema.yaml -d ./data rules.dl
 ```
 
+## Parquet EDB & S3 Pushdown (`parquetedb`)
+
+For large or remote forensic tables that do not fit comfortably in JSONL, the
+separate `swdunlop.dev/pkg/datalog/parquetedb` submodule implements
+`datalog.PushdownDatabase`, `datalog.CountedDatabase`, and
+`datalog.RowEstimator` over local Parquet files, `.zip` archives, or S3
+(`swdunlop.dev/pkg/datalog/parquetedb/s3source`):
+
+- **4-tier pruning:** partition-key pruning (before opening footers), row-group
+  min/max statistics (and optional `Manifest`), Bloom / dictionary / Page Index
+  pruning, and column projection.
+- **Range coalescing:** `parquetedb/rangereader` coalesces nearby byte ranges
+  into parallel waves with a shared LRU byte budget across partitions.
+- **CLI/MCP/Workbench:** Pass a Parquet YAML/JSON config (`tables:`) to `-c` in
+  the REPL, `datalog mcp`, or `datalog serve`.
+
 ## MCP Server
 
-`datalog mcp` exposes the same session the REPL uses, over the [Model
-Context Protocol](https://modelcontextprotocol.io), so a model can author
-a jsonfacts schema and Datalog rules the way a human does in the REPL:
-look at raw data, propose mappings, check what matched, write rules,
-inspect results, refine.
+`datalog mcp` exposes the Datalog session over stdio as an MCP server so an LLM
+can inspect data, iterate on schemas and rules, run queries, and explain
+derivations.
 
 ```
-datalog mcp -d ./data [-c schema.yaml] [rules.dl ...]
+datalog mcp -d ./data [-c schema.yaml] [--rules ./rules] [--timeout 60s] [--max-facts 10000000] [--provenance=true] [rules.dl ...]
 ```
 
 | Flag | Description |
 |------|-------------|
-| `-d` | Data directory or `.zip` file (**required**) — the security boundary. Every file reference the model submits (schema `sources[].file`, `*_from` pattern files, `sample_input`'s `file` argument) is confined to this root; escapes (absolute paths, `..`, symlinks out) are rejected. |
-| `-c` | Optionally preload an operator-provided schema; the model may replace it with `set_schema`. |
-| positional `.dl` files | Preload rules, becoming the initial rules document, same as the REPL. |
-| `--timeout` | Per-query evaluation timeout (default 60s). |
-| `--proxy <url>` | Instead of serving a local session, bridge stdio to a remote `datalog serve`'s `/mcp` — see "`datalog mcp --proxy`: the stdio shim" under Web Workbench below. All other flags above are ignored when `--proxy` is given. |
+| `-d` | Data directory or `.zip` archive (**required** unless `--proxy` is set) — the security boundary enforced via `os.Root`. |
+| `-c` | Preload a JSON/YAML `jsonfacts` or `parquetedb` config file (also the disk target for schema CRUD tools). |
+| `--rules` | Directory store of one `<head>_<arity>.dl` file per rule group (mutually exclusive with positional `.dl` files). |
+| `--timeout` | Per-query evaluation deadline (default `60s`; `0` disables). |
+| `--max-facts` | Cap on total facts per evaluation (default `10,000,000`; `0` disables). |
+| `--provenance` | Record derivation provenance for `explain` / `explain_fact` (default `true`). |
+| `--proxy <url>` | Bridge stdio JSON-RPC to a running `datalog serve`'s `/mcp` endpoint (token read from `DATALOG_MCP_TOKEN`). |
 
-The server exposes eight tools, meant to be driven in a loop:
+The server exposes **19 tools** organized across read/query, rule-group CRUD,
+and schema CRUD workflows (with optimistic per-item revisions and disk-canonical
+persistence):
 
-| Tool | Purpose |
-|------|---------|
-| `sample_input` | Peek at raw JSONL lines from the data directory (or list available files) to learn field names. |
-| `set_schema` | Replace the session's jsonfacts config; returns per-predicate fact counts as feedback on whether the mapping matched anything. |
-| `set_rules` | Replace the session's Datalog program (whole document, no append); returns the defined head predicates or a parse/compile error with line:col. |
-| `query` | Evaluate one query and return rows, variable names, and per-stratum profile stats. |
-| `explain` | Given one ground fact from a query result, render its full derivation tree (rule, body facts, recursively down to base facts). |
-| `list_predicates` | Names, arities, fact counts, and declaration docs for every loaded and rule-defined predicate — the cheap index. |
-| `describe` | The deep dive on one predicate: per-arity fact count, declaration (docs/terms/types, possibly assembled from rule-head variable names and `%%` rule docs), and every rule that derives or consumes it. |
-| `sample_facts` | Up to N sample facts for one predicate/arity. |
-
-The intended loop: `sample_input` → `set_schema` (iterate on counts) →
-`set_rules` (iterate on errors) → `query` (iterate on results/stats).
-Each of `set_schema` and `set_rules` is whole-document replacement, not
-incremental editing — the model submits the complete schema or ruleset
-text every time, the same way a human saves a file.
-
-The session is entirely in-memory: nothing is written back to disk.
-Persisting the final schema/rules is the client's job — ask the model
-for the document text and save it yourself.
+- **Query & Inspection:** `query`, `list_predicates`, `describe`,
+  `sample_facts`, `sample_input`, `explain`, `explain_fact`, `predicate_deps`,
+  `get_config`, `list_rule_groups`, `get_rule_group`.
+- **Rule-Group CRUD (disk-canonical `--rules` store):** `put_rule_group`,
+  `delete_rule_group`.
+- **Schema CRUD (disk-canonical `-c` schema):** `put_source`, `delete_source`,
+  `put_matcher`, `delete_matcher`, `put_declaration`, `delete_declaration`.
 
 Example MCP client configuration:
 
@@ -661,7 +671,7 @@ Example MCP client configuration:
   "mcpServers": {
     "datalog": {
       "command": "datalog",
-      "args": ["mcp", "-d", "./data"]
+      "args": ["mcp", "-d", "./data", "-c", "./schema.yaml", "--rules", "./rules"]
     }
   }
 }
@@ -669,141 +679,42 @@ Example MCP client configuration:
 
 ## Web Workbench
 
-`datalog serve` is a local hypermedia IDE over the same session `datalog
-mcp` and the REPL share: browse raw JSONL, edit the jsonfacts schema
-against live extraction, author rules with live error feedback, run
-queries, and inspect the fact database, all as one page kept in sync over
-SSE.
+`datalog serve` is a local, offline-capable hypermedia workbench (self-hosted
+`oat.css` and `datastar.js` — no external CDN dependency) built over the same
+session and MCP pipeline:
 
 ```
-datalog serve -d ./data [-c schema.yaml] [--listen 127.0.0.1:8080] [--mcp-token TOKEN] \
-    [--model anthropic/claude-sonnet-5] [--agent 'npx @agentclientprotocol/claude-agent-acp'] \
-    [rules.dl ...]
+datalog serve -d ./data [-c schema.yaml] [--rules ./rules] [--listen 127.0.0.1:8080] \
+    [--eval-timeout 5m] [--max-facts 10000000] [--provenance=true] \
+    [--mcp-token TOKEN] [--model anthropic/claude-sonnet-5] [--agent '...'] [rules.dl ...]
 ```
 
-Flags must come **before** the positional rules file(s) — stdlib's
-`flag` package stops parsing at the first non-flag argument, so
-`datalog serve rules.dl -d ./data` will try to parse `-d` as a second
-rules file. Put every flag first.
+Flags must come **before** positional `.dl` files.
 
-| Flag | Description |
-|------|-------------|
-| `-d` | Data directory or `.zip` file (**required**), same security boundary as `mcp`. |
-| `-c` | Optionally preload a schema; also the Save target for the jsonfacts Editor pane (see below). |
-| positional `.dl` files | Preload rules; the *first* one is also the Save target for the Datalog Editor pane. |
-| `--listen` | Address to listen on (default `127.0.0.1:8080` — loopback only). |
-| `--mcp-token` | Bearer token required on `/mcp`. Omit it and the server generates one and prints `datalog serve: /mcp bearer token: <token>` to stderr at startup. |
-| `--model` | Embedded agent model, kit-style (e.g. `anthropic/claude-sonnet-5`, `openai/<alias>`); empty defers to `KIT_MODEL` / `~/.kit.yml`. Ignored when `--agent` is given. |
-| `--provider-url` / `--provider-api-key` | Override the embedded agent's model provider base URL / API key; empty defers to the provider's usual environment variable (e.g. `ANTHROPIC_API_KEY`). Ignored when `--agent` is given. |
-| `--agent` | Replace the embedded agent with an external ACP agent command, split shell-style — see "Agent" below. |
+- **Two-half layout:** Conversations on the left (scoped to **Query**, **Rules**,
+  or **Facts** mode — backed by the embedded `kit` agent or an external ACP
+  agent via `--agent`), and a read-only **Data | Schema | Rules | Facts**
+  browser on the right kept live over SSE (`/events`), including inline `why?`
+  derivation trees (addressing scalars, `datalog.ID`, and `*Composite` rows).
+- **Disk-canonical:** Schema and rule edits write directly to disk and an
+  `fsnotify` watcher reloads external editor saves automatically.
+- **Scale & cancellation:** Datasets load asynchronously after the listener
+  comes up; evaluations default to a `5m` `--eval-timeout` and `10M`
+  `--max-facts`, with Global Cancel (`/cancel`) to interrupt long runs.
+- **`/mcp` mount & `--proxy`:** Streamable HTTP MCP is mounted at `/mcp` with
+  constant-time bearer token auth (`Authorization: Bearer <token>`), and
+  `DATALOG_MCP_TOKEN=<token> datalog mcp --proxy http://127.0.0.1:8080/mcp`
+  bridges stdio-only MCP clients.
+- **Rules CLI:** `datalog rules import` / `datalog rules export` convert between
+  monolithic `.dl` files and `--rules` directory stores.
+- **Loopback posture:** Single-user, default bind `127.0.0.1`. Reach remotely
+  over a private mesh (such as Tailscale) rather than exposing publicly.
 
-The four panes, one sentence each:
+## Examples
 
-- **Data Browser** — paginated raw JSONL records per source file, with a
-  "Test" button that sends a row to the jsonfacts Editor for live
-  extraction.
-- **jsonfacts Editor** — the schema as a raw YAML textarea, live single-row
-  extraction as you type, and an **Apply** button that runs the full
-  Transform against the whole dataset.
-- **Datalog Editor** — one textarea using the REPL's `.`/`?` convention (a
-  `.dl` file pastes directly), live parse/compile error feedback, and a
-  **Run** button that applies the ruleset and executes its queries under a
-  5s timeout.
-- **Fact Browser** — every predicate (base or rule-derived) with fact
-  counts, paginated facts, and one long-lived SSE subscription that
-  repaints it whenever *anything* changes the session — a human's Apply/Run
-  or an agent's `set_schema`/`set_rules` over `/mcp`.
-
-**Agent.** The console drawer's Agent tab holds a chat pane wired to the
-same session the other panes edit: it converses with an agent that manipulates
-schema, rules, and queries through the same six MCP tools a human or an
-external client would use, and every mutation lands live in the panes above.
-
-By default the agent is `mark3labs/kit`, embedded in-process: no
-subprocess, no socket, no token — kit registers the session's MCP tools
-directly and its own built-in coding tools (file edit, shell) are disabled,
-so its only lever on the workspace is the same tool surface `/mcp` exposes.
-Pick a model with `--model`, `KIT_MODEL`, or `~/.kit.yml`; provider API keys
-come from the provider's usual environment variable (`ANTHROPIC_API_KEY`,
-...). With no resolvable model, serve still runs — the chat pane just
-explains how to configure one.
-
-`--agent` swaps the embedded agent for an external one speaking the
-[Agent Client Protocol](https://agentclientprotocol.com): datalog spawns it
-as a subprocess and drives it exactly the way an ACP-hosting editor would.
-Claude Code's ACP adapter and Gemini CLI (which speaks ACP natively) both
-work:
-
-```
-datalog serve -d ./data --agent 'npx @agentclientprotocol/claude-agent-acp'
-datalog serve -d ./data --agent 'gemini --experimental-acp'
-```
-
-At `initialize`, datalog declines the client-side `fs` and `terminal`
-capabilities, so the agent has no direct file or shell access through the
-ACP connection — its only path to the workspace is the session's MCP tools,
-handed to it at `session/new` either over the `/mcp` HTTP mount (agents that
-advertise `mcpCapabilities.http`) or, for stdio-only agents, via the
-`datalog mcp --proxy` shim below, spawned automatically with the bearer
-token in its environment.
-
-**Capability refusal is not a sandbox.** Declining `fs`/`terminal` at
-`initialize` constrains what the *workbench* offers the agent over ACP — it
-does nothing to the *process*. An external agent subprocess (Claude Code,
-Gemini CLI, anything else you point `--agent` at) runs with your own user
-privileges and carries whatever built-in tools it ships with — file access,
-shell execution — unless *you* configure it otherwise, entirely outside
-datalog's control. If you would not run that agent unsupervised on this
-machine, `--agent` does not change that calculus; it only adds a chat pane
-in front of it. The embedded kit default does not have this gap: with its
-built-in tools disabled, its tool surface is exactly the session's MCP
-tools, nothing more.
-
-**Save/git.** Nothing touches disk until you click **Save** on the
-jsonfacts or Datalog Editor pane. Save writes the session's *canonical*
-document — whatever was last Applied/Run, not an unapplied draft still
-sitting in the textarea — to the startup path given via `-c` (schema) or
-the first positional `.dl` file (rules). If no such path was given at
-startup, Save refuses with a clear toast rather than guessing a default
-path; restart with `-c` and/or a rules file argument to enable it. When the
-target's directory is a git work tree, Save also runs `git add` +
-`git commit -m "ui: save <filename>"` for that one file (via `os/exec`,
-never a shell); outside a repo it skips git silently. One click, one
-commit — squashing and rewording stay in the terminal.
-
-**`/mcp` mount.** The same six-tool MCP surface `datalog mcp` exposes over
-stdio is also mounted at `/mcp` (mcp-go's streamable HTTP server, stateless
-mode), sharing the exact same session and mutex the panes use — an agent's
-`set_rules` call and a human's Run click are the same operation, and a
-successful agent-side `set_schema`/`set_rules` repaints every open browser
-tab over its `/events` subscription. Requests need
-`Authorization: Bearer <token>`, checked with a constant-time comparison;
-anything else gets a 401. This mount is not just for the embedded/`--agent`
-chat pane — **any** MCP client that speaks streamable HTTP can point at it
-(the token is printed at startup, or fixed with `--mcp-token`) and reach the
-live workbench session the same way.
-
-**`datalog mcp --proxy`: the stdio shim.** ACP only requires an agent to
-support stdio MCP servers; HTTP is an optional capability datalog's
-`--agent` handshake checks for and falls back from automatically (see
-"Agent" above). The same shim is useful standalone for any stdio-only MCP
-client that wants the live session:
-
-```
-DATALOG_MCP_TOKEN=<token> datalog mcp --proxy http://127.0.0.1:8080/mcp
-```
-
-It bridges stdio JSON-RPC to `/mcp`'s streamable HTTP one tool call at a
-time — `tools/list` and `tools/call` only; resources and prompts have no
-analog on `/mcp` today, so there is nothing else to proxy. The token is read
-from `DATALOG_MCP_TOKEN`, never a flag: flag values show up in `ps` and
-other process listings on the same host, which a bearer token should not.
-
-**Loopback/Tailscale posture.** `datalog serve` is single-user,
-single-tenant, and meant to stay that way: no auth beyond the `/mcp`
-bearer token, no per-tab isolation, default bind to `127.0.0.1`. For
-remote access, reach it over Tailscale rather than binding a public
-address or exposing it through a reverse proxy.
+- [`examples/mordor`](examples/mordor/) — Lateral movement detection over OTRF Windows Security/Sysmon logs (`.zip` input).
+- [`examples/optc`](examples/optc/) — Enterprise-scale DARPA OpTC APT detection over gzipped NDJSON (`*.json.gz`).
+- [`examples/finbench`](examples/finbench/) — LDBC FinBench financial fraud and cycle detection benchmarks.
 
 ## How It Works
 

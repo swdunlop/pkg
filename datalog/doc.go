@@ -19,11 +19,12 @@
 // Datalog operates on terms, which are either constants or variables:
 //
 //   - [String] -- a string literal (e.g., "alice", "/bin/sh")
-//   - [Integer] -- a 64-bit integer (e.g., 42, 1024)
-//   - [Float] -- a 64-bit float (e.g., 3.14)
+//   - [Integer] -- a 64-bit signed integer (e.g., 42, -1)
+//   - [Uint] -- a 64-bit unsigned integer for values > math.MaxInt64 (e.g., forensic hashes/handles)
+//   - [Float] -- a 64-bit IEEE 754 float (e.g., 3.14)
 //   - [ID] -- a synthetic unique identifier generated during JSONL loading,
 //     used as a join key between facts derived from the same input record
-//   - [Bool], [Null] -- JSON true/false/null extracted from composites
+//   - [Bool], [Null] -- boolean (`true`/`false`) and null (`null`) constants
 //   - [Composite] -- a JSON object or array treated as one atomic constant
 //   - [Variable] -- a logic variable used in rules and queries (e.g., X, Owner)
 //
@@ -82,7 +83,7 @@
 //
 //     var cfg jsonfacts.Config
 //     cfg.LoadSchemaDir("schemas")
-//     db, err := cfg.LoadDir("data")
+//     db, err := cfg.LoadDir(ctx, "data")
 //
 //  2. Parse and compile Datalog rules:
 //

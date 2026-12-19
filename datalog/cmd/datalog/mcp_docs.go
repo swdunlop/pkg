@@ -93,20 +93,24 @@ back; never fetch two predicates and correlate their rows yourself, and
 never count rows by eye when an aggregate rule can count exactly.
 
 This dialect, beyond textbook Datalog:
-  - Constants: "strings", integers, floats, and composite JSON values
-    (a mapped object/array is one atomic term - it joins as a whole).
-  - Variables are capitalized (Host, X). _Name is a named don't-care,
+  - Constants: "strings", integers (signed int64 and unsigned uint64),
+    floats, booleans (true/false), null, and composite JSON values (a
+    mapped object/array is one atomic term - it joins as a whole).
+  - Variables are bare identifiers (Host, X). _Name is a named don't-care,
     excluded from query result columns. '?' and a bare '_' are anonymous:
     each occurrence is a fresh variable, as in Prolog.
   - Negation must be stratified (no recursion through 'not'), and
     variables in a negated atom must be positively bound or anonymous.
   - Arithmetic binds through 'is': Total is P * (1 + Rate).
-  - Aggregates (count, sum, min, max) are rule bodies, not query
-    expressions: alert_count(Sev, N) :- N = count : alert(?, Sev, ?).
-  - @-sigil builtins (@contains, @starts_with, @ends_with, @time_diff,
-    ...) are evaluated by the engine. The same names WITHOUT the sigil
-    are ordinary fact predicates emitted by schema matchers, holding
-    only the patterns the schema declared - do not confuse them.
+  - Aggregates (count, sum, min, max) define rules (not inline query
+    atoms): alert_count(Sev, N) :- N = count : alert(?, Sev, ?).
+    For recursive min/max over cycles, declare a scalar lattice:
+    .lattice dist(node, min(hops)).
+  - @-sigil builtins (@contains, @starts_with, @ends_with, @regex_match,
+    @time_diff, @json_*) are evaluated by the engine. The same names
+    WITHOUT the sigil are ordinary fact predicates emitted by schema
+    matchers, holding only the patterns the schema declared - do not
+    confuse them.
   - A query against an undefined predicate returns 0 rows, not an
     error; verify names and arities with list_predicates.
   - Statements end with "." (facts, rules) or "?" (queries); comments

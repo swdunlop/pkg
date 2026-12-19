@@ -88,6 +88,16 @@ func (r *refCountedCloser) Close() error {
 	return r.release()
 }
 
+// defaultEngineOpts returns the baseline seminaive.Option set for every engine
+// compiled by cmd/datalog (including @time_diff as advertised in mcp_docs.go),
+// followed by any caller-supplied options (such as WithFactLimit or WithProvenance).
+func defaultEngineOpts(extra ...seminaive.Option) []seminaive.Option {
+	out := make([]seminaive.Option, 0, 1+len(extra))
+	out = append(out, seminaive.WithBuiltin("@time_diff", seminaive.TimeDiff))
+	out = append(out, extra...)
+	return out
+}
+
 // session holds one evaluation context: a data source, loaded base facts,
 // and accumulated rules. It is the engine-facing core shared by the REPL
 // and the MCP server; it never touches a terminal. Methods return errors
@@ -606,7 +616,7 @@ func (s *session) setRules(source string) ([]string, error) {
 			"remove them and use the query tool to run queries", len(ruleset.Queries))
 	}
 
-	if _, err := seminaive.New(s.engineOpts...).Compile(ruleset); err != nil {
+	if _, err := seminaive.New(defaultEngineOpts(s.engineOpts...)...).Compile(ruleset); err != nil {
 		return nil, err
 	}
 
@@ -642,7 +652,7 @@ func (s *session) setRulesWithQueries(source string) ([]syntax.Query, []string, 
 		return nil, nil, err
 	}
 
-	if _, err := seminaive.New(s.engineOpts...).Compile(ruleset); err != nil {
+	if _, err := seminaive.New(defaultEngineOpts(s.engineOpts...)...).Compile(ruleset); err != nil {
 		return nil, nil, err
 	}
 
@@ -835,9 +845,9 @@ func (s *session) snapshotForEvaluate() (ruleset syntax.Ruleset, engineOpts []se
 // prov == nil gets exactly the pre-provenance behavior: no extra option, no
 // witness recording.
 func evaluateSnapshot(ctx context.Context, ruleset syntax.Ruleset, engineOpts []seminaive.Option, db datalog.Database, withProv bool) (datalog.Database, *seminaive.Provenance, error) {
-	opts := engineOpts
+	opts := defaultEngineOpts(engineOpts...)
 	if withProv {
-		opts = append(engineOpts[:len(engineOpts):len(engineOpts)], seminaive.WithProvenance())
+		opts = append(opts, seminaive.WithProvenance())
 	}
 	t, err := seminaive.New(opts...).Compile(ruleset)
 	if err != nil {
@@ -1024,7 +1034,7 @@ func (qs *querySnapshot) runQuery(ctx context.Context, q *syntax.Query) (rows []
 			base = qs.db
 		default:
 			baseRuleset := syntax.Ruleset{Rules: qs.rules, AggRules: qs.aggRules, Lattices: qs.lattices}
-			baseOpts := append(qs.engineOpts[:len(qs.engineOpts):len(qs.engineOpts)],
+			baseOpts := append(defaultEngineOpts(qs.engineOpts...),
 				seminaive.WithProfile(func(ss []seminaive.StratumStats) { baseStats = ss }))
 			if qs.provEnabled {
 				baseOpts = append(baseOpts, seminaive.WithProvenance())
@@ -1056,7 +1066,7 @@ func (qs *querySnapshot) runQuery(ctx context.Context, q *syntax.Query) (rows []
 		qs.derivedProv = prov
 	}
 
-	opts := append(qs.engineOpts[:len(qs.engineOpts):len(qs.engineOpts)],
+	opts := append(defaultEngineOpts(qs.engineOpts...),
 		seminaive.WithProfile(func(ss []seminaive.StratumStats) { stats = ss }))
 	t, err := seminaive.New(opts...).Compile(syntax.Ruleset{Rules: []syntax.Rule{synth}})
 	if err != nil {

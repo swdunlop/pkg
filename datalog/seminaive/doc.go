@@ -55,10 +55,10 @@
 // input arguments. In rule bodies, all arguments except the last are inputs;
 // the last is the output variable that receives the result:
 //
-//	double := func(inputs []any) (any, bool) {
-//	    v, ok := inputs[0].(int64)
+//	double := func(inputs []datalog.Constant) (datalog.Constant, bool) {
+//	    v, ok := inputs[0].(datalog.Integer)
 //	    if !ok { return nil, false }
-//	    return v * 2, true
+//	    return datalog.Integer(int64(v) * 2), true
 //	}
 //	engine := seminaive.New(seminaive.WithBuiltin("@double", double))
 //
@@ -67,8 +67,8 @@
 //	doubled(X, D) :- val(X, V), @double(V, D).
 //
 // Builtin predicate names should start with "@" by convention to distinguish them
-// from regular predicates. Inputs are resolved Go values (int64, float64, string,
-// or [datalog.ID]); the result is interned into the dictionary automatically.
+// from regular predicates. Inputs and outputs are typed [datalog.Constant] values;
+// results are interned into the dictionary automatically.
 //
 // The package provides [TimeDiff] as a ready-to-use builtin for computing the
 // difference between two timestamps (RFC3339 strings or numeric epoch values)

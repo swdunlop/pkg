@@ -154,10 +154,11 @@ Functions available (these, and only these, beyond expr-lang's builtins):
 The `match_*` functions are plain string tests — the `case_insensitive` and
 `windash` modifiers belong to declarative matchers (§3) only.
 
-Unlike simple mappings, a runtime error in an imperative program (e.g. an
-out-of-range index) **aborts the entire load** with the file, line, and
-mapping identified. Imperative and simple mappings may be mixed within
-one source.
+Like simple mappings, a runtime evaluation error in an imperative program (e.g.
+an out-of-range index on one malformed record) skips that record's mapping and
+reports through the error hook (§2.4), while compile-time expression errors
+abort the load before any records are read. Imperative and simple mappings may
+be mixed within one source.
 
 ### 2.3 Value conversion
 
@@ -352,13 +353,13 @@ Declarations document predicates and name their terms:
 | `terms` | One entry per term; arity is the length of this list. `p` declared with 3 terms declares `p/3` only. |
 | `terms[].name` | Field name for encoder output; empty means positional. |
 | `terms[].use` | Per-term documentation. |
-| `terms[].type` | Optional: `string`, `integer`, `float`, `id`, or `json`; empty accepts any type. |
+| `terms[].type` | Optional: `string`, `integer`, `uint`, `float`, `bool`, `null`, `id`, or `json`; empty accepts any type. |
 
 Declarations flow into the loaded database (`Database.Declarations()`)
 and from there to the encoder and to the engine's optional compile-time
 type checking of rules.
 
-### 4.2 Type checking
+### 4.1 Type checking
 
 When the Go caller sets `OnTypeError`, every loaded fact matching a
 declaration (by name and arity) is checked against the declared term
@@ -367,14 +368,14 @@ load. Without the hook, no checking occurs.
 
 ## 5. Loading
 
-`Config.LoadDir(dir)` (or `LoadFS`) reads every source and produces an
-in-memory database:
+`Config.LoadDir(ctx, dir)` (or `LoadFS(ctx, fsys)`) reads every source (transparently
+decompressing `.gz` files) and produces an in-memory database:
 
 1. The config is validated (§1.3).
-2. Each source file is read line by line, applying every mapping to every
-   line.
+2. Each source file is read line by line (`.gz` files are gunzipped on the fly),
+   applying every mapping to every line.
 3. Matchers scan the loaded facts and append their match facts.
-4. If enabled, type checking runs (§4.2).
+4. If enabled, type checking runs (§4.1).
 5. The database is built, carrying facts and declarations.
 
 Line handling:
@@ -428,7 +429,8 @@ Term encoding:
 | Term | JSON |
 |------|------|
 | String | string |
-| Integer | number |
+| Integer | number (`int64`) |
+| Uint | number (`uint64`; note: JSON parsers in JavaScript lose precision above 2^53−1) |
 | Float | number |
 | Bool | `true` / `false` |
 | Null | `null` |
