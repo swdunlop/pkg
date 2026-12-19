@@ -255,3 +255,82 @@ func TestNonBatchSourceFanOutChunkSplitLRUEvictionAndReadAtEdges(t *testing.T) {
 		t.Fatalf("expected %v, got %v", wantErr, err)
 	}
 }
+
+type shortBatchSource struct {
+	size   int64
+	chunks [][]byte
+}
+
+func (s *shortBatchSource) Size() int64 { return s.size }
+func (s *shortBatchSource) ReadAt(p []byte, off int64) (int, error) {
+	// Always returns fewer bytes than requested (simulates truncated backing source).
+	if len(p) > 2 {
+		return 2, io.EOF
+	}
+	return len(p), nil
+}
+func (s *shortBatchSource) ReadRanges(ctx context.Context, ranges []rangereader.ByteRange) ([][]byte, error) {
+	return s.chunks, nil
+}
+
+func TestShortReadValidationContextReaderAndSharedBudget(t *testing.T) {
+	// BatchReader returning wrong chunk count or wrong length must fail with io.ErrUnexpectedEOF.
+	badCount := &shortBatchSource{size: 1024, chunks: nil}
+	c1 := rangereader.NewCache(badCount, rangereader.Options{})
+	if err := c1.Prefetch(context.Background(), []rangereader.ByteRange{{Offset: 0, Length: 16}}); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("bad chunk count: got %v, want io.ErrUnexpectedEOF", err)
+	}
+
+	badLen := &shortBatchSource{size: 1024, chunks: [][]byte{make([]byte, 8)}}
+	c2 := rangereader.NewCache(badLen, rangereader.Options{})
+	if err := c2.Prefetch(context.Background(), []rangereader.ByteRange{{Offset: 0, Length: 16}}); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("bad chunk length: got %v, want io.ErrUnexpectedEOF", err)
+	}
+
+	// Non-batch short read must fail with io.ErrUnexpectedEOF.
+	shortPlain := &plainRangeSource{data: make([]byte, 10)}
+	// Pretend Size is 100 by wrapping in a short-read source.
+	shortReader := struct {
+		rangereader.Source
+	}{Source: &shortReadOnlySource{size: 100, data: shortPlain.data}}
+	c3 := rangereader.NewCache(shortReader, rangereader.Options{})
+	if err := c3.Prefetch(context.Background(), []rangereader.ByteRange{{Offset: 0, Length: 32}}); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("short plain read: got %v, want io.ErrUnexpectedEOF", err)
+	}
+
+	// ContextReader honors context cancellation on cache miss.
+	raw := make([]byte, 4096)
+	c4 := rangereader.NewCache(&plainRangeSource{data: raw}, rangereader.Options{})
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := c4.ContextReader(ctx).ReadAt(make([]byte, 16), 0); !errors.Is(err, context.Canceled) {
+		t.Fatalf("ContextReader cancelled: got %v, want context.Canceled", err)
+	}
+
+	// Shared Budget caps total cached bytes across multiple Cache instances.
+	budget := rangereader.NewBudget(16 << 10)
+	ca := rangereader.NewCache(&plainRangeSource{data: make([]byte, 64<<10)}, rangereader.Options{Budget: budget, MaxGap: -1})
+	cb := rangereader.NewCache(&plainRangeSource{data: make([]byte, 64<<10)}, rangereader.Options{Budget: budget, MaxGap: -1})
+	_ = ca.Prefetch(context.Background(), []rangereader.ByteRange{{Offset: 0, Length: 8 << 10}, {Offset: 16 << 10, Length: 8 << 10}})
+	_ = cb.Prefetch(context.Background(), []rangereader.ByteRange{{Offset: 0, Length: 8 << 10}, {Offset: 16 << 10, Length: 8 << 10}})
+	if got := budget.Bytes(); got > budget.Limit() {
+		t.Fatalf("shared budget exceeded: bytes=%d limit=%d", got, budget.Limit())
+	}
+}
+
+type shortReadOnlySource struct {
+	size int64
+	data []byte
+}
+
+func (s *shortReadOnlySource) Size() int64 { return s.size }
+func (s *shortReadOnlySource) ReadAt(p []byte, off int64) (int, error) {
+	if off >= int64(len(s.data)) {
+		return 0, io.EOF
+	}
+	n := copy(p, s.data[off:])
+	if n < len(p) {
+		return n, io.EOF
+	}
+	return n, nil
+}

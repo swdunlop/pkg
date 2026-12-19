@@ -93,7 +93,7 @@ func TestS3SourceReadRangesReadAtOpenerAndErrors(t *testing.T) {
 		t.Fatalf("IfMatch = %q, want %q", fake.lastETag, `"abc"`)
 	}
 	st := obj.Stats()
-	if st.Gets != 5 || st.Waves != 3 || st.BytesRead != 24576 {
+	if st.Gets != 5 || st.Waves != 1 || st.BytesRead != 24576 {
 		t.Fatalf("unexpected stats: %+v", st)
 	}
 
@@ -174,5 +174,71 @@ func TestS3SourceReadRangesReadAtOpenerAndErrors(t *testing.T) {
 	cancel()
 	if _, err := obj.ReadRanges(ctx, ranges); !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+}
+
+type httpStatusErr int
+
+func (e httpStatusErr) Error() string       { return fmt.Sprintf("HTTP %d", int(e)) }
+func (e httpStatusErr) HTTPStatusCode() int { return int(e) }
+
+type apiCodeErr string
+
+func (e apiCodeErr) Error() string     { return string(e) }
+func (e apiCodeErr) ErrorCode() string { return string(e) }
+
+type cancelCheckingS3 struct {
+	fakeS3
+	failFirst  error
+	sawCancel  chan struct{}
+	firstFired chan struct{}
+}
+
+func (c *cancelCheckingS3) GetObject(ctx context.Context, params *s3.GetObjectInput, optFns ...func(*s3.Options)) (*s3.GetObjectOutput, error) {
+	if aws.ToString(params.Range) == "bytes=0-15" {
+		close(c.firstFired)
+		return nil, c.failFirst
+	}
+	<-c.firstFired
+	<-ctx.Done()
+	select {
+	case c.sawCancel <- struct{}{}:
+	default:
+	}
+	return nil, ctx.Err()
+}
+
+func TestS3SourcePreconditionFailedAndSiblingCancel(t *testing.T) {
+	// HTTP 412 wraps ErrObjectModified.
+	o412 := NewWithSize(&fakeS3{data: make([]byte, 64), getErr: httpStatusErr(412)}, "b", "k", 64, `"e1"`, Options{})
+	if _, err := o412.ReadAt(make([]byte, 16), 0); !errors.Is(err, ErrObjectModified) {
+		t.Fatalf("HTTP 412: got %v, want ErrObjectModified", err)
+	}
+
+	// API code PreconditionFailed wraps ErrObjectModified.
+	oAPI := NewWithSize(&fakeS3{data: make([]byte, 64), getErr: apiCodeErr("PreconditionFailed")}, "b", "k", 64, `"e1"`, Options{})
+	if _, err := oAPI.ReadAt(make([]byte, 16), 0); !errors.Is(err, ErrObjectModified) {
+		t.Fatalf("PreconditionFailed: got %v, want ErrObjectModified", err)
+	}
+
+	// Sibling cancellation on first error in ReadRanges.
+	wantErr := errors.New("boom")
+	cs3 := &cancelCheckingS3{
+		failFirst:  wantErr,
+		sawCancel:  make(chan struct{}, 1),
+		firstFired: make(chan struct{}),
+	}
+	oCancel := NewWithSize(cs3, "b", "k", 1024, "", Options{MaxConcurrency: 2})
+	_, err := oCancel.ReadRanges(context.Background(), []rangereader.ByteRange{
+		{Offset: 0, Length: 16},
+		{Offset: 64, Length: 16},
+	})
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("ReadRanges err = %v, want %v", err, wantErr)
+	}
+	select {
+	case <-cs3.sawCancel:
+	default:
+		t.Fatal("expected sibling GetObject context to be cancelled on first error")
 	}
 }

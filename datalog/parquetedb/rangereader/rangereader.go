@@ -47,8 +47,11 @@ type Options struct {
 	// MaxChunk caps the byte size of any single coalesced GET. Default: 4 MiB.
 	MaxChunk int64
 	// MaxCacheBytes bounds the total cached bytes retained in RAM (LRU evicted
-	// when exceeded). <= 0 defaults to 64 MiB.
+	// when exceeded). <= 0 defaults to 64 MiB. Ignored when Budget is set.
 	MaxCacheBytes int64
+	// Budget optionally shares a single LRU byte limit across multiple Caches
+	// (for example, all partition files in one parquetedb.Database).
+	Budget *Budget
 	// MaxConcurrency caps concurrent ReadAt calls when the underlying source
 	// does not implement BatchReader. Default: 16.
 	MaxConcurrency int
@@ -88,6 +91,68 @@ type cachedExtent struct {
 
 func (e cachedExtent) end() int64 { return e.offset + int64(len(e.data)) }
 
+// Budget enforces a shared LRU byte limit across multiple [Cache] instances.
+// Lock order is strictly Budget.mu -> Cache.mu so eviction cannot deadlock.
+type Budget struct {
+	mu     sync.Mutex
+	limit  int64
+	total  int64
+	caches map[*Cache]struct{}
+}
+
+// NewBudget creates a shared byte budget. Values <= 0 default to 64 MiB.
+func NewBudget(limit int64) *Budget {
+	if limit <= 0 {
+		limit = 64 << 20
+	}
+	return &Budget{
+		limit:  limit,
+		caches: make(map[*Cache]struct{}),
+	}
+}
+
+// Limit returns the maximum cached bytes permitted across all participating caches.
+func (b *Budget) Limit() int64 { return b.limit }
+
+// Bytes returns the current total bytes cached across all participating caches.
+func (b *Budget) Bytes() int64 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.total
+}
+
+func (b *Budget) account(c *Cache, added int64) {
+	if added == 0 {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.caches[c] = struct{}{}
+	b.total += added
+	for b.total > b.limit {
+		var victim *Cache
+		var oldestUse uint64
+		for cand := range b.caches {
+			use, ok := cand.peekOldest()
+			if !ok {
+				continue
+			}
+			if victim == nil || use < oldestUse {
+				victim = cand
+				oldestUse = use
+			}
+		}
+		if victim == nil {
+			break
+		}
+		freed := victim.evictOldest()
+		if freed == 0 {
+			break
+		}
+		b.total -= freed
+	}
+}
+
 // Cache wraps a Source with extent caching, interval subtraction (so no
 // byte range is fetched twice while cached), range coalescing, and parallel
 // wave prefetching.
@@ -116,8 +181,29 @@ func NewCache(src Source, opts Options) *Cache {
 // Size implements Source.
 func (c *Cache) Size() int64 { return c.size }
 
-// MaxCacheBytes returns the configured LRU byte budget of this cache.
-func (c *Cache) MaxCacheBytes() int64 { return c.opts.MaxCacheBytes }
+// MaxCacheBytes returns the configured LRU byte budget of this cache (or its
+// shared Budget limit when configured).
+func (c *Cache) MaxCacheBytes() int64 {
+	if c.opts.Budget != nil {
+		return c.opts.Budget.Limit()
+	}
+	return c.opts.MaxCacheBytes
+}
+
+// ContextReader returns an [io.ReaderAt] bound to ctx so libraries expecting
+// io.ReaderAt (such as parquet-go) propagate cancellation into cache misses.
+func (c *Cache) ContextReader(ctx context.Context) io.ReaderAt {
+	return ctxReaderAt{cache: c, ctx: ctx}
+}
+
+type ctxReaderAt struct {
+	cache *Cache
+	ctx   context.Context
+}
+
+func (r ctxReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	return r.cache.ReadAtContext(r.ctx, p, off)
+}
 
 // PrefetchTail fetches either the entire file (when Size() <= SmallFileThreshold)
 // or the final TailBytes in a single GET, caching it so footer/metadata reads
@@ -148,17 +234,14 @@ func (c *Cache) Prefetch(ctx context.Context, ranges []ByteRange) error {
 		return nil
 	}
 
+	// Subtract already-cached ranges and coalesce missing gaps under one lock
+	// so concurrent Prefetch/ReadAt callers cannot observe a TOCTOU mismatch.
 	c.mu.Lock()
 	missing := c.subtractCachedLocked(normalized)
-	c.mu.Unlock()
-	if len(missing) == 0 {
-		return nil
+	var coalesced []ByteRange
+	if len(missing) > 0 {
+		coalesced = c.coalesceWithoutOverlapLocked(missing)
 	}
-
-	// Coalesce missing intervals while avoiding merging across already-cached
-	// intervals that would cause overlapping re-fetches!
-	c.mu.Lock()
-	coalesced := c.coalesceWithoutOverlapLocked(missing)
 	c.mu.Unlock()
 	if len(coalesced) == 0 {
 		return nil
@@ -170,17 +253,32 @@ func (c *Cache) Prefetch(ctx context.Context, ranges []ByteRange) error {
 	}
 
 	c.mu.Lock()
+	var added int64
 	for i, r := range coalesced {
-		c.insertExtentLocked(r.Offset, chunks[i])
+		added += c.insertExtentLocked(r.Offset, chunks[i])
 	}
-	c.evictLocked()
+	if c.opts.Budget == nil {
+		c.evictLocked()
+	}
 	c.mu.Unlock()
+	if c.opts.Budget != nil {
+		c.opts.Budget.account(c, added)
+	}
 	return nil
 }
 
 // ReadAt implements io.ReaderAt, serving cached bytes from RAM and fetching
 // only uncached sub-ranges from the backing source.
 func (c *Cache) ReadAt(p []byte, off int64) (int, error) {
+	return c.ReadAtContext(context.Background(), p, off)
+}
+
+// ReadAtContext is like [Cache.ReadAt] but honors ctx cancellation when a cache
+// miss must fetch from the backing source.
+func (c *Cache) ReadAtContext(ctx context.Context, p []byte, off int64) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	if off < 0 {
 		return 0, fmt.Errorf("rangereader: negative offset %d", off)
 	}
@@ -202,22 +300,29 @@ func (c *Cache) ReadAt(p []byte, off int64) (int, error) {
 
 	c.mu.Lock()
 	missing := c.subtractCachedLocked([]ByteRange{req})
+	var coalesced []ByteRange
+	if len(missing) > 0 {
+		coalesced = c.coalesceWithoutOverlapLocked(missing)
+	}
 	c.mu.Unlock()
 
-	if len(missing) > 0 {
-		c.mu.Lock()
-		coalesced := c.coalesceWithoutOverlapLocked(missing)
-		c.mu.Unlock()
-		chunks, err := c.fetchBatch(context.Background(), coalesced)
+	if len(coalesced) > 0 {
+		chunks, err := c.fetchBatch(ctx, coalesced)
 		if err != nil {
 			return 0, err
 		}
 		c.mu.Lock()
+		var added int64
 		for i, r := range coalesced {
-			c.insertExtentLocked(r.Offset, chunks[i])
+			added += c.insertExtentLocked(r.Offset, chunks[i])
 		}
-		c.evictLocked()
+		if c.opts.Budget == nil {
+			c.evictLocked()
+		}
 		c.mu.Unlock()
+		if c.opts.Budget != nil {
+			c.opts.Budget.account(c, added)
+		}
 	}
 
 	c.mu.Lock()
@@ -226,9 +331,15 @@ func (c *Cache) ReadAt(p []byte, off int64) (int, error) {
 
 	if int64(copied) < want {
 		// Rare case: an extent was evicted immediately because MaxCacheBytes < want.
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
 		n, err := c.src.ReadAt(p[:want], off)
 		if err != nil && err != io.EOF {
 			return n, err
+		}
+		if int64(n) < want {
+			return n, io.ErrUnexpectedEOF
 		}
 		if eof {
 			return n, io.EOF
@@ -244,51 +355,82 @@ func (c *Cache) ReadAt(p []byte, off int64) (int, error) {
 
 func (c *Cache) fetchBatch(ctx context.Context, ranges []ByteRange) ([][]byte, error) {
 	if br, ok := c.src.(BatchReader); ok {
-		return br.ReadRanges(ctx, ranges)
+		chunks, err := br.ReadRanges(ctx, ranges)
+		if err != nil {
+			return nil, err
+		}
+		if len(chunks) != len(ranges) {
+			return nil, fmt.Errorf("rangereader: batch reader returned %d chunks, want %d: %w", len(chunks), len(ranges), io.ErrUnexpectedEOF)
+		}
+		for i, r := range ranges {
+			if int64(len(chunks[i])) != r.Length {
+				return nil, fmt.Errorf("rangereader: range %d (offset %d) returned %d bytes, want %d: %w", i, r.Offset, len(chunks[i]), r.Length, io.ErrUnexpectedEOF)
+			}
+		}
+		return chunks, nil
 	}
 	out := make([][]byte, len(ranges))
 	if len(ranges) == 1 {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		buf := make([]byte, ranges[0].Length)
 		n, err := c.src.ReadAt(buf, ranges[0].Offset)
 		if err != nil && err != io.EOF {
 			return nil, err
 		}
-		out[0] = buf[:n]
+		if int64(n) != ranges[0].Length {
+			return nil, fmt.Errorf("rangereader: short read at offset %d: got %d bytes, want %d: %w", ranges[0].Offset, n, ranges[0].Length, io.ErrUnexpectedEOF)
+		}
+		out[0] = buf
 		return out, nil
 	}
+
+	fetchCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
 
 	sem := make(chan struct{}, c.opts.MaxConcurrency)
 	var wg sync.WaitGroup
 	var errMu sync.Mutex
 	var firstErr error
+	recordErr := func(err error) {
+		errMu.Lock()
+		if firstErr == nil {
+			firstErr = err
+			cancel()
+		}
+		errMu.Unlock()
+	}
 
 	for i, r := range ranges {
-		if err := ctx.Err(); err != nil {
-			errMu.Lock()
-			if firstErr == nil {
-				firstErr = err
-			}
-			errMu.Unlock()
-			break
+		select {
+		case sem <- struct{}{}:
+		case <-fetchCtx.Done():
+			recordErr(fetchCtx.Err())
+			goto wait
 		}
-		sem <- struct{}{}
 		wg.Add(1)
 		go func(idx int, br ByteRange) {
 			defer wg.Done()
 			defer func() { <-sem }()
+			if err := fetchCtx.Err(); err != nil {
+				recordErr(err)
+				return
+			}
 			buf := make([]byte, br.Length)
 			n, err := c.src.ReadAt(buf, br.Offset)
 			if err != nil && err != io.EOF {
-				errMu.Lock()
-				if firstErr == nil {
-					firstErr = err
-				}
-				errMu.Unlock()
+				recordErr(err)
 				return
 			}
-			out[idx] = buf[:n]
+			if int64(n) != br.Length {
+				recordErr(fmt.Errorf("rangereader: short read at offset %d: got %d bytes, want %d: %w", br.Offset, n, br.Length, io.ErrUnexpectedEOF))
+				return
+			}
+			out[idx] = buf
 		}(i, r)
 	}
+wait:
 	wg.Wait()
 	if firstErr != nil {
 		return nil, firstErr
@@ -419,19 +561,26 @@ func (c *Cache) hasCachedInGapLocked(start, end int64) bool {
 }
 
 // insertExtentLocked inserts [offset, offset+len(data)) into c.extents,
-// preserving sortedness and disjointness.
-func (c *Cache) insertExtentLocked(offset int64, data []byte) {
+// preserving sortedness and disjointness. Returns the net bytes added.
+func (c *Cache) insertExtentLocked(offset int64, data []byte) int64 {
 	if len(data) == 0 {
-		return
+		return 0
 	}
 	c.clock++
 	// Trim any overlap against existing extents (defensive against concurrent
 	// Prefetch/ReadAt races).
 	segs := c.subtractCachedLocked([]ByteRange{{Offset: offset, Length: int64(len(data))}})
+	var added int64
 	for _, seg := range segs {
-		sliceStart := seg.Offset - offset
-		segBytes := make([]byte, seg.Length)
-		copy(segBytes, data[sliceStart:sliceStart+seg.Length])
+		var segBytes []byte
+		if len(segs) == 1 && seg.Offset == offset && seg.Length == int64(len(data)) {
+			// Zero overlap: take ownership of freshly-fetched slice without extra copy.
+			segBytes = data
+		} else {
+			sliceStart := seg.Offset - offset
+			segBytes = make([]byte, seg.Length)
+			copy(segBytes, data[sliceStart:sliceStart+seg.Length])
+		}
 		ext := cachedExtent{offset: seg.Offset, data: segBytes, lastUse: c.clock}
 		idx := sort.Search(len(c.extents), func(i int) bool {
 			return c.extents[i].offset >= ext.offset
@@ -440,7 +589,42 @@ func (c *Cache) insertExtentLocked(offset int64, data []byte) {
 		copy(c.extents[idx+1:], c.extents[idx:])
 		c.extents[idx] = ext
 		c.cachedBytes += int64(len(segBytes))
+		added += int64(len(segBytes))
 	}
+	return added
+}
+
+func (c *Cache) peekOldest() (uint64, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.extents) <= 1 {
+		return 0, false
+	}
+	oldest := c.extents[0].lastUse
+	for i := 1; i < len(c.extents); i++ {
+		if c.extents[i].lastUse < oldest {
+			oldest = c.extents[i].lastUse
+		}
+	}
+	return oldest, true
+}
+
+func (c *Cache) evictOldest() int64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.extents) <= 1 {
+		return 0
+	}
+	victim := 0
+	for i := 1; i < len(c.extents); i++ {
+		if c.extents[i].lastUse < c.extents[victim].lastUse {
+			victim = i
+		}
+	}
+	freed := int64(len(c.extents[victim].data))
+	c.cachedBytes -= freed
+	c.extents = append(c.extents[:victim], c.extents[victim+1:]...)
+	return freed
 }
 
 func (c *Cache) evictLocked() {

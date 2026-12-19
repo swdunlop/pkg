@@ -5,6 +5,7 @@ package s3source
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -16,6 +17,11 @@ import (
 	"swdunlop.dev/pkg/datalog/parquetedb"
 	"swdunlop.dev/pkg/datalog/parquetedb/rangereader"
 )
+
+// ErrObjectModified is wrapped into errors returned by [Object] when S3 rejects
+// a conditional If-Match byte-range read with HTTP 412 Precondition Failed
+// because the object changed on S3 since it was opened.
+var ErrObjectModified = errors.New("s3source: object modified (ETag mismatch)")
 
 // Client is the minimal subset of *s3.Client used by s3source.
 type Client interface {
@@ -222,8 +228,9 @@ func (o *Object) ReadAt(p []byte, off int64) (int, error) {
 	return n, nil
 }
 
-// ReadRanges implements rangereader.BatchReader by dispatching all ranges in
-// parallel waves bounded by Options.MaxConcurrency.
+// ReadRanges implements rangereader.BatchReader by dispatching ranges through
+// a semaphore-bounded worker pool (Options.MaxConcurrency), cancelling sibling
+// requests immediately on the first error.
 func (o *Object) ReadRanges(ctx context.Context, ranges []rangereader.ByteRange) ([][]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -232,43 +239,68 @@ func (o *Object) ReadRanges(ctx context.Context, ranges []rangereader.ByteRange)
 		return nil, nil
 	}
 
-	out := make([][]byte, len(ranges))
-	for start := 0; start < len(ranges); start += o.opts.MaxConcurrency {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		end := min(start+o.opts.MaxConcurrency, len(ranges))
-		batch := ranges[start:end]
+	waveCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
 
-		var wg sync.WaitGroup
-		var errMu sync.Mutex
-		var firstErr error
-		for i, br := range batch {
-			wg.Add(1)
-			go func(idx int, r rangereader.ByteRange) {
-				defer wg.Done()
-				data, err := o.getRange(ctx, r)
-				if err != nil {
-					errMu.Lock()
-					if firstErr == nil {
-						firstErr = err
-					}
-					errMu.Unlock()
-					return
-				}
-				out[idx] = data
-			}(start+i, br)
+	out := make([][]byte, len(ranges))
+	sem := make(chan struct{}, o.opts.MaxConcurrency)
+	var wg sync.WaitGroup
+	var errMu sync.Mutex
+	var firstErr error
+	recordErr := func(err error) {
+		errMu.Lock()
+		if firstErr == nil {
+			firstErr = err
+			cancel()
 		}
-		wg.Wait()
-		o.waves.Add(1)
+		errMu.Unlock()
+	}
+
+	for i, br := range ranges {
+		select {
+		case sem <- struct{}{}:
+		case <-waveCtx.Done():
+			recordErr(waveCtx.Err())
+			goto wait
+		}
+		wg.Add(1)
+		go func(idx int, r rangereader.ByteRange) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			if err := waveCtx.Err(); err != nil {
+				recordErr(err)
+				return
+			}
+			data, err := o.getRange(waveCtx, r)
+			if err != nil {
+				recordErr(err)
+				return
+			}
+			out[idx] = data
+		}(i, br)
+	}
+wait:
+	wg.Wait()
+	o.waves.Add(1)
 	if o.parent != nil {
 		o.parent.waves.Add(1)
 	}
-		if firstErr != nil {
-			return nil, firstErr
-		}
+	if firstErr != nil {
+		return nil, firstErr
 	}
 	return out, nil
+}
+
+func isPreconditionFailed(err error) bool {
+	var httpErr interface{ HTTPStatusCode() int }
+	if errors.As(err, &httpErr) && httpErr.HTTPStatusCode() == 412 {
+		return true
+	}
+	var apiErr interface{ ErrorCode() string }
+	if errors.As(err, &apiErr) && apiErr.ErrorCode() == "PreconditionFailed" {
+		return true
+	}
+	return false
 }
 
 func (o *Object) getRange(ctx context.Context, r rangereader.ByteRange) ([]byte, error) {
@@ -286,6 +318,9 @@ func (o *Object) getRange(ctx context.Context, r rangereader.ByteRange) ([]byte,
 	}
 	resp, err := o.client.GetObject(ctx, in)
 	if err != nil {
+		if isPreconditionFailed(err) {
+			return nil, fmt.Errorf("s3source: get s3://%s/%s (%s): %w: %w", o.bucket, o.key, rangeHdr, ErrObjectModified, err)
+		}
 		return nil, fmt.Errorf("s3source: get s3://%s/%s (%s): %w", o.bucket, o.key, rangeHdr, err)
 	}
 	defer resp.Body.Close()
