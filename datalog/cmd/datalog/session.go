@@ -620,8 +620,11 @@ func (s *session) setRules(source string) ([]string, error) {
 		return nil, fmt.Errorf("set_rules: source contains %d embedded query statement(s) ('?'); "+
 			"remove them and use the query tool to run queries", len(ruleset.Queries))
 	}
-
-	if _, err := seminaive.New(defaultEngineOpts(s.engineOpts...)...).Compile(ruleset); err != nil {
+	trial, err := resolveNamedArgsForDB(ruleset, s.dataDB)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := seminaive.New(defaultEngineOpts(s.engineOpts...)...).Compile(trial); err != nil {
 		return nil, err
 	}
 
@@ -656,8 +659,11 @@ func (s *session) setRulesWithQueries(source string) ([]syntax.Query, []string, 
 	if err != nil {
 		return nil, nil, err
 	}
-
-	if _, err := seminaive.New(defaultEngineOpts(s.engineOpts...)...).Compile(ruleset); err != nil {
+	trial, err := resolveNamedArgsForDB(ruleset, s.dataDB)
+	if err != nil {
+		return nil, nil, err
+	}
+	if _, err := seminaive.New(defaultEngineOpts(s.engineOpts...)...).Compile(trial); err != nil {
 		return nil, nil, err
 	}
 
@@ -731,6 +737,30 @@ func (s *session) loadProgram(src string) ([]syntax.Query, []string, error) {
 	if err != nil {
 		return nil, nil, err
 	}
+	return s.loadRuleset(ruleset)
+}
+
+// loadFile reads and parses a Datalog file from disk, resolving any `.include`
+// directives relative to the including file, and adds its statements to the session.
+func (s *session) loadFile(path string) ([]syntax.Query, []string, error) {
+	ruleset, err := syntax.LoadFile(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, r := range ruleset.Rules {
+		if r.Head.Pred == "_q_" {
+			return nil, nil, fmt.Errorf("predicate name _q_ is reserved for query evaluation")
+		}
+	}
+	for _, ar := range ruleset.AggRules {
+		if ar.Head.Pred == "_q_" {
+			return nil, nil, fmt.Errorf("predicate name _q_ is reserved for query evaluation")
+		}
+	}
+	return s.loadRuleset(ruleset)
+}
+
+func (s *session) loadRuleset(ruleset syntax.Ruleset) ([]syntax.Query, []string, error) {
 	for _, rule := range ruleset.Rules {
 		if fact, ok := rule.ToFact(); ok {
 			s.facts = append(s.facts, fact)
@@ -744,6 +774,13 @@ func (s *session) loadProgram(src string) ([]syntax.Query, []string, error) {
 	s.derivedProv = nil
 	s.gen++
 	return ruleset.Queries, ruleset.Warnings, nil
+}
+
+func resolveNamedArgsForDB(rs syntax.Ruleset, db datalog.Database) (syntax.Ruleset, error) {
+	if db == nil || !syntax.HasNamedArgs(rs) {
+		return rs, nil
+	}
+	return syntax.ResolveNamedArgs(rs, datalog.NewDeclarationSet(db.Declarations()))
 }
 
 // buildDB returns the database to evaluate against: the loaded data source
@@ -850,11 +887,15 @@ func (s *session) snapshotForEvaluate() (ruleset syntax.Ruleset, engineOpts []se
 // prov == nil gets exactly the pre-provenance behavior: no extra option, no
 // witness recording.
 func evaluateSnapshot(ctx context.Context, ruleset syntax.Ruleset, engineOpts []seminaive.Option, db datalog.Database, withProv bool) (datalog.Database, *seminaive.Provenance, error) {
+	resolved, err := resolveNamedArgsForDB(ruleset, db)
+	if err != nil {
+		return nil, nil, err
+	}
 	opts := defaultEngineOpts(engineOpts...)
 	if withProv {
 		opts = append(opts, seminaive.WithProvenance())
 	}
-	t, err := seminaive.New(opts...).Compile(ruleset)
+	t, err := seminaive.New(opts...).Compile(resolved)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1005,6 +1046,13 @@ func (s *session) runQuery(ctx context.Context, q *syntax.Query) (rows [][]datal
 // (stage one skipped, base = qs.db verbatim) left the query's own cross
 // product completely uncapped.
 func (qs *querySnapshot) runQuery(ctx context.Context, q *syntax.Query) (rows [][]datalog.Constant, vars []string, stats []seminaive.StratumStats, err error) {
+	if qs.db != nil {
+		rq, rerr := syntax.ResolveQueryNamedArgs(*q, datalog.NewDeclarationSet(qs.db.Declarations()))
+		if rerr != nil {
+			return nil, nil, nil, rerr
+		}
+		q = &rq
+	}
 	vars = extractNamedVars(q.Body)
 
 	// Build synthetic rule: _q_(Var1, ..., VarN) :- body.
@@ -1039,6 +1087,10 @@ func (qs *querySnapshot) runQuery(ctx context.Context, q *syntax.Query) (rows []
 			base = qs.db
 		default:
 			baseRuleset := syntax.Ruleset{Rules: qs.rules, AggRules: qs.aggRules, Lattices: qs.lattices}
+			baseRuleset, rerr := resolveNamedArgsForDB(baseRuleset, qs.db)
+			if rerr != nil {
+				return nil, vars, nil, rerr
+			}
 			baseOpts := append(defaultEngineOpts(qs.engineOpts...),
 				seminaive.WithProfile(func(ss []seminaive.StratumStats) { baseStats = ss }))
 			if qs.provEnabled {

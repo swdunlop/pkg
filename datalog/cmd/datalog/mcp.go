@@ -393,7 +393,7 @@ func newMCPHandlers(dataDir, configPath string, ruleFiles []string, rulesDir str
 				closeFn()
 				return nil, nil, fmt.Errorf("reading rules %s: %w", rf, err)
 			}
-			queries, warnings, err := sess.loadProgram(string(data))
+			queries, warnings, err := sess.loadFile(rf)
 			if err != nil {
 				closeFn()
 				return nil, nil, fmt.Errorf("loading rules %s: %w", rf, err)
@@ -1148,9 +1148,10 @@ func constantToJSON(c datalog.Constant) any {
 // -- explain ------------------------------------------------------------
 
 type explainInput struct {
-	Fact    string `json:"fact,omitempty" jsonschema:"one ground fact to explain, e.g. concern(\"ws01\", 87) — the exact predicate and constant terms of a fact the current evaluation produced"`
-	FactKey string `json:"fact_key,omitempty" jsonschema:"optional opaque hex fact key (from explain_fact premises) for addressing facts that contain non-literal terms such as datalog.ID or composite JSON values"`
-	Depth   int    `json:"depth,omitempty" jsonschema:"max derivation-tree depth to render (default 8); does not affect correctness, only how much of a deep tree prints"`
+	Fact      string `json:"fact,omitempty" jsonschema:"one ground fact to explain, e.g. concern(\"ws01\", 87) — the exact predicate and constant terms of a fact the current evaluation produced"`
+	FactKey   string `json:"fact_key,omitempty" jsonschema:"optional opaque hex fact key (from explain_fact premises) for addressing facts that contain non-literal terms such as datalog.ID or composite JSON values"`
+	Depth     int    `json:"depth,omitempty" jsonschema:"max derivation-tree depth to render (default 8); does not affect correctness, only how much of a deep tree prints"`
+	Narrative bool   `json:"narrative,omitempty" jsonschema:"when true, render a compact narrative tree showing %% doc comments and ground evidence while omitting mechanical rule syntax for documented rules"`
 }
 
 type explainOutput struct {
@@ -1167,6 +1168,9 @@ func (h *mcpHandlers) explain(ctx context.Context, in explainInput) (explainOutp
 	d, err := h.explainDerivation(ctx, in)
 	if err != nil {
 		return explainOutput{}, err
+	}
+	if in.Narrative {
+		return explainOutput{Tree: d.Narrative()}, nil
 	}
 	return explainOutput{Tree: d.String()}, nil
 }

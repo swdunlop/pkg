@@ -107,9 +107,13 @@ This dialect, beyond textbook Datalog:
     For recursive min/max over cycles, declare a scalar lattice:
     .lattice dist(node, min(hops)).
   - @-sigil builtins (@contains, @starts_with, @ends_with, @regex_match,
-    @lower, @time_diff, @json_*) are evaluated by the engine. The same names
-    WITHOUT the sigil are ordinary fact predicates emitted by schema
-    matchers, holding only the patterns the schema declared - do not
+    @ci_contains, @ci_starts_with, @ci_ends_with, @lower, @strip_prefix,
+    @strip_suffix, @concat, @time_diff, @json_*) are evaluated by the engine.
+    Pure string constraints may be negated with not @...(...), and body atoms
+    for declared predicates may use named-column syntax:
+    sec_event(kind: "service_installed", event_id: 7045, object_key: K).
+    The same names WITHOUT the @ sigil are ordinary fact predicates emitted by
+    schema matchers, holding only the patterns the schema declared - do not
     confuse them.
   - A query against an undefined predicate returns 0 rows, not an
     error; verify names and arities with list_predicates.
@@ -379,9 +383,13 @@ const mcpDatalogSyntaxSummary = `Datalog syntax summary:
                total_bytes(Host, T) :- T = sum(Bytes) : traffic(Host, Bytes).
                (also: min, max; aggregates are RULES - to answer "how
                 many", put_rule_group an aggregate, then query its head)
-  Builtins:    @contains(Str, "needle")   - constraint form (in the body, must hold)
-               @lower(Str, Lower)         - binding form (lowercase normalization)
-               @time_diff(T2, T1, D)      - binding form (D is the output)
+  Builtins:    @contains(Str, "needle")         - constraint form (negatable: not @starts_with(...))
+               @ci_contains(Str, "needle")      - case-insensitive constraint (also @ci_starts_with, @ci_ends_with)
+               @lower(Str, Lower)               - binding form (lowercase normalization)
+               @strip_prefix(Str, "file:", Out) - binding form (also @strip_suffix; recursion-safe)
+               @concat("file:", Path, Key)      - binding form (non-recursive rules only)
+               @time_diff(T2, T1, D)            - binding form (D is the output)
+               Named columns: pred(col: Val, ...) desugars against declared schemas.
                The @ sigil is required: contains(X, P) WITHOUT it names a
                matcher-emitted fact predicate that holds only the patterns
                declared in the schema - silently 0 rows for anything else.
@@ -549,8 +557,11 @@ inventing a justification.
 
 "fact" is one ground fact, exactly as it would appear in a rules document
 or a query result row - predicate name plus constant terms, e.g.
-concern("ws01", 87). It must name a fact the CURRENT schema+rules+data
-evaluation actually produced (a query row you just got back, or a fact
+concern("ws01", 87). Pass "narrative": true for a compact human/LLM tree
+that cites %% doc comments and ground evidence while omitting mechanical
+"rule:" syntax on documented rules. It must name a fact the CURRENT
+schema+rules+data evaluation actually produced (a query row you just got
+back, or a fact
 sample_facts returned) - a predicate/arity/term combination that was never
 derived returns an error, not an empty tree.
 

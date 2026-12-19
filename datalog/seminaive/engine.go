@@ -228,6 +228,15 @@ func (e *Engine) Compile(ruleset syntax.Ruleset) (datalog.Transformer, error) {
 	if e.maxIter <= 0 {
 		return nil, fmt.Errorf("seminaive: WithMaxIterations(%d): must be positive", e.maxIter)
 	}
+	if len(ruleset.Includes) > 0 {
+		return nil, fmt.Errorf("unresolved .include directive %q: load multi-file rulesets with syntax.LoadFile or syntax.LoadFS before Compile", ruleset.Includes[0].Path)
+	}
+
+	var err error
+	ruleset, err = syntax.ResolveNamedArgs(ruleset, e.decls)
+	if err != nil {
+		return nil, err
+	}
 
 	for name, ep := range e.externals {
 		if ep.arity < 1 || ep.arity > interned.MaxFactArity {
@@ -430,21 +439,13 @@ func checkBodySafety(body []syntax.Atom, builtins map[string]BuiltinFunc, multiB
 	bound := map[string]bool{}
 	for _, a := range body {
 		switch {
-		case a.Negated && isConstraint(a):
-			// A negated constraint (not @contains(...), not X = Y, ...) is not
-			// evaluated as "the constraint is false": compileBody's a.Negated
-			// case is checked before isConstraint, so it compiles the atom as
-			// a negated *fact* join against a.Pred/arity instead -- a
-			// predicate ("=", "@contains", ...) that never has facts, so
-			// matchesAnyV always returns false and the negation always
-			// succeeds. The atom is silently always-true regardless of its
-			// real truth value (see TestNegatedConstraintFailsAtCompile's doc
-			// comment for a worked example). Reject at compile time rather
-			// than implement negated-constraint semantics piecemeal across
-			// four different builtins plus the comparison operators; the rule
-			// author can use the inverse comparison directly (!= for "not =",
-			// etc.) or restructure the string check.
-			return nil, fmt.Errorf("unsafe rule: cannot negate constraint %s; negated constraint atoms are not supported (use the inverse comparison operator, e.g. != for \"not =\", instead of negating)", a.Pred)
+		case a.Negated && isConstraint(a) && !constraintBuiltinNames[a.Pred]:
+			// Comparison operators (=, !=, <, >, <=, >=) cannot be negated;
+			// use the inverse operator directly (!=, >=, etc.). Pure string
+			// constraint builtins (@contains, @starts_with, @ends_with,
+			// @regex_match, @ci_*) ARE allowed under negation and evaluated
+			// inline by bodyItemCompare.
+			return nil, fmt.Errorf("unsafe rule: cannot negate constraint %s; negated comparison atoms are not supported (use the inverse comparison operator, e.g. != for \"not =\", instead of negating)", a.Pred)
 		case a.Negated && (isBindBuiltin(a, builtins) || isMultiBindBuiltin(a, multiBuiltins)):
 			// Same compileBody mismatch as above, for binding builtins: a
 			// negated builtin atom is routed to the negativeBody fact-join
@@ -536,13 +537,17 @@ func checkBodySafety(body []syntax.Atom, builtins map[string]BuiltinFunc, multiB
 		for _, t := range a.Terms {
 			if v, ok := t.(datalog.Variable); ok {
 				name := string(v)
-				if a.Negated && isAnonymousVar(name) {
+				if a.Negated && !isConstraint(a) && isAnonymousVar(name) {
 					continue
 				}
 				if !bound[name] {
 					label := "negated atom " + a.Pred
 					if isConstraint(a) {
-						label = "comparison " + a.Pred
+						if a.Negated {
+							label = "negated constraint " + a.Pred
+						} else {
+							label = "comparison " + a.Pred
+						}
 					}
 					return nil, fmt.Errorf("unsafe rule: variable %s in %s not bound", name, label)
 				}

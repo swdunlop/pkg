@@ -214,6 +214,24 @@ func (r *repl) loadProgram(src string) error {
 	return nil
 }
 
+// loadFile loads a Datalog file (resolving any .include directives) into the
+// session and executes any queries it contains.
+func (r *repl) loadFile(path string) error {
+	queries, warnings, err := r.session.loadFile(path)
+	if err != nil {
+		return err
+	}
+	for _, w := range warnings {
+		fmt.Fprintf(os.Stderr, "warning: %s\n", w)
+	}
+	for _, q := range queries {
+		if err := r.execQuery(&q); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (r *repl) execStatement(text string) error {
 	result, err := syntax.ParseStatement(text)
 	if err != nil {

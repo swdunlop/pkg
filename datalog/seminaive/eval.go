@@ -58,24 +58,30 @@ var (
 // semantics. Compile rejects any attempt to override these names via
 // WithBuiltin/WithMultiBuiltin with a clear error instead.
 var constraintBuiltinNames = map[string]bool{
-	"@contains":    true,
-	"@starts_with": true,
-	"@ends_with":   true,
-	"@regex_match": true,
+	"@contains":       true,
+	"@starts_with":    true,
+	"@ends_with":      true,
+	"@regex_match":    true,
+	"@ci_contains":    true,
+	"@ci_starts_with": true,
+	"@ci_ends_with":   true,
 }
 
 // constraintBuiltinArity is the authoritative expected total-arity table for
-// the four string constraint predicates, all of which take exactly two
+// the string constraint predicates, all of which take exactly two
 // already-bound arguments (see constraintBuiltinNames's doc comment). Driven
 // by checkBodyBuiltins (engine.go) so a wrong-arity call like
 // @contains(X) -- which checkConstraintV's `len(terms) < 2` guard would
 // otherwise just silently evaluate to false, forever -- fails at Compile
 // instead of compiling clean and never firing.
 var constraintBuiltinArity = map[string]int{
-	"@contains":    2,
-	"@starts_with": 2,
-	"@ends_with":   2,
-	"@regex_match": 2,
+	"@contains":       2,
+	"@starts_with":    2,
+	"@ends_with":      2,
+	"@regex_match":    2,
+	"@ci_contains":    2,
+	"@ci_starts_with": 2,
+	"@ci_ends_with":   2,
 }
 
 // isConstraint reports whether an atom is an inline constraint (comparison or string builtin).
@@ -230,6 +236,33 @@ func checkConstraintV(pred string, terms []interned.CompiledTerm, sub *interned.
 		ls, lOk := lhs.(string)
 		rs, rOk := rhs.(string)
 		return lOk && rOk && strings.HasSuffix(ls, rs)
+	case "@ci_contains":
+		lhs, lok := resolveCompiledTermValue(ct0, sub, dict)
+		rhs, rok := resolveCompiledTermValue(ct1, sub, dict)
+		if !lok || !rok {
+			return false
+		}
+		ls, lOk := lhs.(string)
+		rs, rOk := rhs.(string)
+		return lOk && rOk && strings.Contains(strings.ToLower(ls), strings.ToLower(rs))
+	case "@ci_starts_with":
+		lhs, lok := resolveCompiledTermValue(ct0, sub, dict)
+		rhs, rok := resolveCompiledTermValue(ct1, sub, dict)
+		if !lok || !rok {
+			return false
+		}
+		ls, lOk := lhs.(string)
+		rs, rOk := rhs.(string)
+		return lOk && rOk && strings.HasPrefix(strings.ToLower(ls), strings.ToLower(rs))
+	case "@ci_ends_with":
+		lhs, lok := resolveCompiledTermValue(ct0, sub, dict)
+		rhs, rok := resolveCompiledTermValue(ct1, sub, dict)
+		if !lok || !rok {
+			return false
+		}
+		ls, lOk := lhs.(string)
+		rs, rOk := rhs.(string)
+		return lOk && rOk && strings.HasSuffix(strings.ToLower(ls), strings.ToLower(rs))
 	case "@regex_match":
 		lhs, lok := resolveCompiledTermValue(ct0, sub, dict)
 		rhs, rok := resolveCompiledTermValue(ct1, sub, dict)
@@ -921,6 +954,12 @@ func compileBodyWithWildcards(body []syntax.Atom, dict *interned.Dict, builtins 
 
 	for _, a := range body {
 		switch {
+		case isConstraint(a):
+			ca, err := interned.CompileAtomV(a.Pred, a.Terms, dict, varMap)
+			if err != nil {
+				return nil, nil, 0, nil, err
+			}
+			items = append(items, bodyItem{kind: bodyItemCompare, atom: a, ca: ca})
 		case a.Negated:
 			ca, err := interned.CompileAtomV(a.Pred, a.Terms, dict, varMap)
 			if err != nil {
@@ -941,12 +980,6 @@ func compileBodyWithWildcards(body []syntax.Atom, dict *interned.Dict, builtins 
 			}
 			ce := compileExpr(a.Expr, dict, varMap)
 			items = append(items, bodyItem{kind: bodyItemIs, atom: a, cExpr: ce, outVarIdx: outVarIdx})
-		case isConstraint(a):
-			ca, err := interned.CompileAtomV(a.Pred, a.Terms, dict, varMap)
-			if err != nil {
-				return nil, nil, 0, nil, err
-			}
-			items = append(items, bodyItem{kind: bodyItemCompare, atom: a, ca: ca})
 		case isBindBuiltin(a, builtins):
 			registerAtomVars(a, varMap)
 			outVarIdx := interned.ConstVarIdx
@@ -1490,7 +1523,11 @@ func (ev *evaluator) evalBodyRecursiveV(
 	item := body[bodyIdx]
 	switch item.kind {
 	case bodyItemCompare:
-		if checkConstraintV(item.atom.Pred, item.ca.Terms, sub, ev.dict) {
+		ok := checkConstraintV(item.atom.Pred, item.ca.Terms, sub, ev.dict)
+		if item.atom.Negated {
+			ok = !ok
+		}
+		if ok {
 			ev.evalBodyRecursiveV(body, negativeBody, varNames, deltaJoinIdx, delta, existing, emitted, sub, matched, bodyIdx+1, emit)
 		}
 

@@ -7,17 +7,33 @@ import (
 	"swdunlop.dev/pkg/datalog"
 )
 
+// NamedArg binds a single declared column name to a term in a named-argument atom:
+//
+//	sec_event(kind: "service_installed", event_id: 7045, object_key: SvcKey)
+type NamedArg struct {
+	Name string
+	Term datalog.Term
+}
+
 // Atom is a predicate applied to a list of terms, possibly negated.
 // When Pred is "is", Terms holds the single LHS variable and Expr holds the RHS arithmetic expression.
+// When NamedArgs is non-empty, the atom uses named-column syntax and must be desugared
+// against a [datalog.DeclarationSet] via [ResolveNamedArgs] before evaluation.
 type Atom struct {
-	Pred    string
-	Terms   []datalog.Term
-	Negated bool
-	Expr    Expr // non-nil only when Pred == "is"
+	Pred      string
+	Terms     []datalog.Term
+	NamedArgs []NamedArg
+	Negated   bool
+	Expr      Expr // non-nil only when Pred == "is"
 }
 
 // Arity returns the number of terms in the atom.
-func (a Atom) Arity() int { return len(a.Terms) }
+func (a Atom) Arity() int {
+	if len(a.NamedArgs) > 0 {
+		return len(a.NamedArgs)
+	}
+	return len(a.Terms)
+}
 
 func (a Atom) String() string {
 	if a.Pred == "is" && len(a.Terms) == 1 && a.Expr != nil {
@@ -32,11 +48,22 @@ func (a Atom) String() string {
 	}
 	buf.WriteString(a.Pred)
 	buf.WriteByte('(')
-	for i, t := range a.Terms {
-		if i > 0 {
-			buf.WriteString(", ")
+	if len(a.NamedArgs) > 0 {
+		for i, na := range a.NamedArgs {
+			if i > 0 {
+				buf.WriteString(", ")
+			}
+			buf.WriteString(na.Name)
+			buf.WriteString(": ")
+			buf.WriteString(na.Term.String())
 		}
-		buf.WriteString(t.String())
+	} else {
+		for i, t := range a.Terms {
+			if i > 0 {
+				buf.WriteString(", ")
+			}
+			buf.WriteString(t.String())
+		}
 	}
 	buf.WriteByte(')')
 	return buf.String()
@@ -311,11 +338,34 @@ func (l LatticeDecl) String() string {
 	return buf.String()
 }
 
+// IncludeDecl represents a multi-file ruleset inclusion directive:
+//
+//	.include "mitre_ref.dl".
+//
+// IncludeDecl statements are parsed into Ruleset.Includes by ParseAll (which
+// performs no filesystem I/O) and resolved by LoadFile or LoadFS before Compile.
+type IncludeDecl struct {
+	Path string
+	Doc  string
+}
+
+func (IncludeDecl) isStatement() {}
+
+func (inc IncludeDecl) String() string {
+	var buf strings.Builder
+	writeDoc(&buf, inc.Doc)
+	buf.WriteString(".include ")
+	buf.WriteString(datalog.String(inc.Path).String())
+	buf.WriteByte('.')
+	return buf.String()
+}
+
 // Ruleset collects the output of parsing a Datalog program.
 type Ruleset struct {
 	Rules    []Rule
 	AggRules []AggregateRule
 	Lattices []LatticeDecl
+	Includes []IncludeDecl
 	Queries  []Query
 
 	// Warnings holds non-fatal parse diagnostics -- currently just

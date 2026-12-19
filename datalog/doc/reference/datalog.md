@@ -240,13 +240,40 @@ its variables.
 `not p(T, ...)` succeeds when no fact matches the atom. Restrictions:
 
 - Every named variable in a negated atom must be bound by a positive atom
-  in the same body. Anonymous variables (`?`, `_`) are permitted and act
-  as wildcards: `not parent(?, X)` means "no fact `parent(_, X)` exists".
-- Constraints and builtins cannot be negated. Use the inverse operator
-  instead (`!=` rather than `not` around `=`).
+  in the same body. Anonymous variables (`?`, `_`) are permitted in negated
+  relation atoms and act as wildcards: `not parent(?, X)` means "no fact
+  `parent(_, X)` exists".
+- Pure string constraint builtins (`@contains`, `@starts_with`, `@ends_with`,
+  `@regex_match`, `@ci_contains`, `@ci_starts_with`, `@ci_ends_with`) **may**
+  be negated when all arguments are bound (`not @starts_with(Path, "c:\\windows\\")`).
+  Comparison operators (`=`, `<`, ...) and binding builtins (`@lower`,
+  `@json_get`, `is`, ...) cannot be negated; use the inverse operator (`!=`,
+  `>=`) for comparisons.
 - Destructuring patterns cannot appear under negation.
 - Programs must be stratifiable (§9.2): recursion through negation is a
   compile-time error.
+
+### 4.2.1 Named-column atoms & `.include` directives
+
+When predicate declarations with column names are registered (via
+`seminaive.WithDeclarations` or automatically in `cmd/datalog` for Parquet and
+JSONL schemas), body atoms and queries may reference columns by name instead of
+position:
+
+```prolog
+service_install(Svc) :-
+    sec_event(kind: "service_installed", event_id: 7045, object_key: Svc).
+```
+
+Unspecified columns are filled automatically with anonymous wildcards (`?`),
+and destructuring patterns may appear as named-argument values. Named arguments
+cannot be mixed with positional arguments in the same atom and are not allowed
+in rule heads or on `@` builtins.
+
+Multi-file rule packs may pull in shared reference or baseline files using
+`.include "relative/path.dl".`, resolved relative to the including file via
+`syntax.LoadFile`, `syntax.LoadFS`, or the `datalog` CLI (with cycle detection
+and diamond deduplication).
 
 ### 4.3 Arithmetic: `is`
 
@@ -396,21 +423,33 @@ Builtins are named `@name` and come in two behavioral kinds:
 A builtin that fails (wrong input type, missing key, no result) silently
 drops the candidate solution; it never raises an error.
 
-### 8.1 String constraints
+### 8.1 String constraints and string binding builtins
 
-Both arguments must be bound strings; any other type fails the atom.
+Both arguments of string constraints must be bound strings; any other type fails the atom. All seven constraint builtins may be negated with `not @...(...)` when both arguments are bound.
 
 | Builtin | Succeeds when |
 |---------|---------------|
-| `@contains(Str, Sub)` | `Str` contains substring `Sub` |
-| `@starts_with(Str, Prefix)` | `Str` begins with `Prefix` |
-| `@ends_with(Str, Suffix)` | `Str` ends with `Suffix` |
+| `@contains(Str, Sub)` | `Str` contains substring `Sub` (case-sensitive) |
+| `@starts_with(Str, Prefix)` | `Str` begins with `Prefix` (case-sensitive) |
+| `@ends_with(Str, Suffix)` | `Str` ends with `Suffix` (case-sensitive) |
+| `@ci_contains(Str, Sub)` | `Str` contains `Sub` (case-insensitive) |
+| `@ci_starts_with(Str, Prefix)` | `Str` begins with `Prefix` (case-insensitive) |
+| `@ci_ends_with(Str, Suffix)` | `Str` ends with `Suffix` (case-insensitive) |
 | `@regex_match(Str, Pattern)` | `Str` matches Go/RE2 regexp `Pattern` |
 
-Matching is case-sensitive. Use the always-registered `@lower(Str, Lower)` binding builtin to normalize strings (such as Windows paths or registry values) to lowercase before joining or matching; `@lower` fails on non-string inputs. `@regex_match` uses Go's RE2 syntax (no
-backreferences) and supports inline `(?i)` flags; an invalid pattern fails the atom rather than erroring.
-Compiled patterns are cached. These four names are reserved and cannot be
-overridden by custom builtins.
+`@regex_match` uses Go's RE2 syntax (no backreferences) and supports inline
+`(?i)` flags; an invalid pattern fails at compile time for constant patterns
+and fails the atom for dynamic patterns. Compiled patterns are cached. These
+seven names are reserved and cannot be overridden by custom builtins.
+
+Always-registered string binding builtins:
+
+| Builtin | Outputs | Behavior |
+|---------|---------|----------|
+| `@lower(Str, Lower)` | `Lower` | Lowercase normalization (`strings.ToLower`). |
+| `@strip_prefix(Str, Prefix, Rest)` | `Rest` | Succeeds when `Str` starts with `Prefix`, binding `Rest` to the remainder (non-growing; safe in recursion). |
+| `@strip_suffix(Str, Suffix, Rest)` | `Rest` | Succeeds when `Str` ends with `Suffix`, binding `Rest` to the remainder (non-growing; safe in recursion). |
+| `@concat(A, B, Out)` | `Out` | Concatenates two strings (`A + B`). Allowed in non-recursive rules only; rejected in recursive cycles to preserve termination. |
 
 Note that the JSONL loader's *matchers* provide a bulk, pre-computed
 alternative (`contains(Value, Pattern)` facts and friends) that is usually

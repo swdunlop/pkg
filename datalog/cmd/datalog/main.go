@@ -90,11 +90,7 @@ func main() {
 	}
 
 	for _, path := range flag.Args() {
-		data, err := os.ReadFile(path)
-		if err != nil {
-			log.Fatalf("reading %s: %v", path, err)
-		}
-		if err := r.loadProgram(string(data)); err != nil {
+		if err := r.loadFile(path); err != nil {
 			log.Fatalf("%s: %v", path, err)
 		}
 		fmt.Fprintf(os.Stderr, "Loaded %s\n", path)

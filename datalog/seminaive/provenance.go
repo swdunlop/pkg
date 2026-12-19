@@ -164,6 +164,9 @@ func groundDetail(item bodyItem, sub *interned.VarSub, dict *interned.Dict) (str
 		if !lok || !rok {
 			return "", false
 		}
+		if item.atom.Negated {
+			return fmt.Sprintf("not %s(%s, %s)", item.atom.Pred, detailValue(lv), detailValue(rv)), true
+		}
 		return fmt.Sprintf("%s %s %s", detailValue(lv), item.atom.Pred, detailValue(rv)), true
 	case bodyItemIs:
 		idx := item.outVarIdx
@@ -314,7 +317,8 @@ type Provenance struct {
 	// clone-before-publish discipline), so resolving a witness's fact keys
 	// through it is safe to do lazily, long after Transform returns, without
 	// copying at record time.
-	dict *interned.Dict
+	lattices map[latticeKey]syntax.LatticeDecl
+	dict     *interned.Dict
 
 	// witnesses is swapped in wholesale by install once a Transform
 	// completes successfully; readers (Explain/ExplainTree) only ever see a
@@ -402,7 +406,7 @@ func WithProvenance() Option {
 	return func(e *Engine) { e.provenance = true }
 }
 
-func newProvenanceSnapshot(rules []syntax.Rule, aggRules []syntax.AggregateRule, dict *interned.Dict, witnesses map[uint64]witness, existing interned.InternedFactSet, edbFallback datalog.Database) *Provenance {
+func newProvenanceSnapshot(rules []syntax.Rule, aggRules []syntax.AggregateRule, lattices map[latticeKey]syntax.LatticeDecl, dict *interned.Dict, witnesses map[uint64]witness, existing interned.InternedFactSet, edbFallback datalog.Database) *Provenance {
 	factsByKey := make(map[uint64]interned.InternedFact, len(existing.Index))
 	for pa := range existing.ByPred {
 		for _, f := range existing.Get(pa.Pred, pa.Arity) {
@@ -410,7 +414,7 @@ func newProvenanceSnapshot(rules []syntax.Rule, aggRules []syntax.AggregateRule,
 		}
 	}
 	p := &Provenance{}
-	p.install(rules, aggRules, dict, witnesses, existing.Index, factsByKey, edbFallback)
+	p.install(rules, aggRules, lattices, dict, witnesses, existing.Index, factsByKey, edbFallback)
 	return p
 }
 
@@ -419,16 +423,69 @@ func newProvenanceSnapshot(rules []syntax.Rule, aggRules []syntax.AggregateRule,
 // Nothing about a failed or in-progress Transform is ever visible through p:
 // the caller's *Provenance is only mutated here, at the very end of a
 // successful run.
-func (p *Provenance) install(rules []syntax.Rule, aggRules []syntax.AggregateRule, dict *interned.Dict, witnesses map[uint64]witness, present map[uint64]struct{}, factsByKey map[uint64]interned.InternedFact, edbFallback datalog.Database) {
+func (p *Provenance) install(rules []syntax.Rule, aggRules []syntax.AggregateRule, lattices map[latticeKey]syntax.LatticeDecl, dict *interned.Dict, witnesses map[uint64]witness, present map[uint64]struct{}, factsByKey map[uint64]interned.InternedFact, edbFallback datalog.Database) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.rules = rules
 	p.aggRules = aggRules
+	p.lattices = lattices
 	p.dict = dict
 	p.witnesses = witnesses
 	p.present = present
 	p.factsByKey = factsByKey
 	p.edbFallback = edbFallback
+}
+
+// denoiseAnonAtoms returns a shallow copy of body with single-occurrence
+// parser-generated anonymous variables (?0, ?1, ...) replaced by bare "?" so
+// rendered rule text in .why output stays readable. Multi-occurrence pattern
+// intermediates (?N appearing >= 2 times) are preserved verbatim.
+func denoiseAnonAtoms(head *syntax.Atom, aggTerm datalog.Term, body []syntax.Atom) []syntax.Atom {
+	counts := countVarOccurrences(head, aggTerm, body)
+	wildcards := wildcardVarSet(counts, false)
+	if len(wildcards) == 0 {
+		return body
+	}
+	out := make([]syntax.Atom, len(body))
+	for i, a := range body {
+		out[i] = a
+		if len(a.Terms) == 0 {
+			continue
+		}
+		var copied []datalog.Term
+		for j, t := range a.Terms {
+			if v, ok := t.(datalog.Variable); ok && wildcards[string(v)] {
+				if copied == nil {
+					copied = make([]datalog.Term, len(a.Terms))
+					copy(copied, a.Terms)
+				}
+				copied[j] = datalog.Variable("?")
+			}
+		}
+		if copied != nil {
+			out[i].Terms = copied
+		}
+	}
+	return out
+}
+
+// latticeMeta returns the lattice badge (e.g. "min(hops)") and %% doc text for
+// a declared lattice predicate, or ("", "") if (pred, arity) is not a lattice.
+func (p *Provenance) latticeMeta(pred string, arity int) (badge string, doc string) {
+	if len(p.lattices) == 0 {
+		return "", ""
+	}
+	decl, ok := p.lattices[latticeKey{pred: pred, arity: arity}]
+	if !ok {
+		return "", ""
+	}
+	var cols []string
+	for _, c := range decl.Columns {
+		if c.Op != syntax.LatticeKey {
+			cols = append(cols, c.String())
+		}
+	}
+	return strings.Join(cols, ", "), decl.Doc
 }
 
 // ruleText renders the plain rule at the given flat index, or "" if the
@@ -444,6 +501,7 @@ func (p *Provenance) ruleText(idx int) string {
 	// Doc carries the doc -- so strip the doc before rendering.
 	r := p.rules[idx]
 	r.Doc = ""
+	r.Body = denoiseAnonAtoms(&r.Head, nil, r.Body)
 	return r.String()
 }
 
@@ -464,6 +522,7 @@ func (p *Provenance) aggRuleText(idx int) string {
 	}
 	r := p.aggRules[idx]
 	r.Doc = ""
+	r.Body = denoiseAnonAtoms(&r.Head, r.AggTerm, r.Body)
 	return r.String()
 }
 
@@ -489,8 +548,9 @@ type Derivation struct {
 	// nothing further to explain.
 	Base bool
 
-	Rule string // the deriving rule's rendered text, doc block excluded (empty when Base)
-	Doc  string // the deriving rule's %% doc text (syntax.Rule.Doc / AggregateRule.Doc; empty when undocumented)
+	Rule    string // the deriving rule's rendered text, doc block excluded (empty when Base)
+	Doc     string // the deriving rule's %% doc text (or .lattice %% doc when the rule itself is undocumented)
+	Lattice string // non-empty when Fact belongs to a .lattice predicate (e.g. "min(hops)")
 
 	Detail []string // ground renderings of constraints, is-expressions, builtins, and negated atoms
 
@@ -702,12 +762,18 @@ func (p *Provenance) explainLocked(fk uint64, fact datalog.Fact) Derivation {
 		_, hasWitness := p.witnesses[bw.key]
 		body[i] = Derivation{Fact: bfact, Base: !hasWitness}
 	}
+	doc := p.ruleDoc(w.rule)
+	latBadge, latDoc := p.latticeMeta(fact.Name, len(fact.Terms))
+	if doc == "" && latDoc != "" {
+		doc = latDoc
+	}
 	return Derivation{
-		Fact:   fact,
-		Rule:   p.ruleText(w.rule),
-		Doc:    p.ruleDoc(w.rule),
-		Detail: w.detail,
-		Body:   body,
+		Fact:    fact,
+		Rule:    p.ruleText(w.rule),
+		Doc:     doc,
+		Lattice: latBadge,
+		Detail:  w.detail,
+		Body:    body,
 	}
 }
 
@@ -832,11 +898,17 @@ func (p *Provenance) explainTreeLocked(fk uint64, fact datalog.Fact, depth int, 
 		return p.explainTreeAggLocked(w, fact, depth, cfg, nodes, seen)
 	}
 
+	doc := p.ruleDoc(w.rule)
+	latBadge, latDoc := p.latticeMeta(fact.Name, len(fact.Terms))
+	if doc == "" && latDoc != "" {
+		doc = latDoc
+	}
 	d := Derivation{
-		Fact:   fact,
-		Rule:   p.ruleText(w.rule),
-		Doc:    p.ruleDoc(w.rule),
-		Detail: w.detail,
+		Fact:    fact,
+		Rule:    p.ruleText(w.rule),
+		Doc:     doc,
+		Lattice: latBadge,
+		Detail:  w.detail,
 	}
 
 	if depth >= cfg.maxDepth || *nodes >= cfg.maxNodes {
@@ -918,7 +990,16 @@ func (p *Provenance) explainTreeAggLocked(w witness, fact datalog.Fact, depth in
 // Repeated/Truncated nodes are marked inline instead of re-expanding.
 func (d Derivation) String() string {
 	var buf strings.Builder
-	d.render(&buf, "", true, true)
+	d.render(&buf, "", true, true, false)
+	return strings.TrimRight(buf.String(), "\n")
+}
+
+// Narrative renders d as a compact human- and LLM-oriented derivation tree:
+// when a node carries a %% doc comment, the doc is shown and the mechanical
+// "rule: ..." line is omitted (undocumented rules still show their rule text).
+func (d Derivation) Narrative() string {
+	var buf strings.Builder
+	d.render(&buf, "", true, true, true)
 	return strings.TrimRight(buf.String(), "\n")
 }
 
@@ -926,8 +1007,8 @@ func (d Derivation) String() string {
 // continuation lines; isRoot suppresses the branch glyph on the very first
 // line (the root fact has no parent connector); last controls whether this
 // node uses the "last child" corner (└─) or a "middle child" tee (├─) when
-// it is not the root.
-func (d Derivation) render(buf *strings.Builder, prefix string, isRoot bool, last bool) {
+// it is not the root; narrative suppresses raw rule text when Doc is present.
+func (d Derivation) render(buf *strings.Builder, prefix string, isRoot bool, last bool, narrative bool) {
 	line := d.Fact.Name + termsString(d.Fact.Terms)
 	switch {
 	case d.Base:
@@ -936,6 +1017,10 @@ func (d Derivation) render(buf *strings.Builder, prefix string, isRoot bool, las
 		line += "   [see above]"
 	case d.Truncated && len(d.Body) == 0 && d.Rule == "":
 		line += "   [truncated]"
+	default:
+		if d.Lattice != "" {
+			line += "   [lattice " + d.Lattice + "]"
+		}
 	}
 
 	if isRoot {
@@ -971,7 +1056,7 @@ func (d Derivation) render(buf *strings.Builder, prefix string, isRoot bool, las
 			buf.WriteByte('\n')
 		}
 	}
-	if d.Rule != "" {
+	if d.Rule != "" && (!narrative || d.Doc == "") {
 		buf.WriteString(prefix)
 		buf.WriteString("rule: ")
 		buf.WriteString(d.Rule)
@@ -1000,10 +1085,10 @@ func (d Derivation) render(buf *strings.Builder, prefix string, isRoot bool, las
 			// print; render its constituent body facts directly as this
 			// aggregate node's children instead of nesting an extra,
 			// fact-less level in the tree.
-			child.renderAggSample(buf, prefix, i == len(d.Body)-1)
+			child.renderAggSample(buf, prefix, i == len(d.Body)-1, narrative)
 			continue
 		}
-		child.render(buf, prefix, false, i == len(d.Body)-1)
+		child.render(buf, prefix, false, i == len(d.Body)-1, narrative)
 	}
 }
 
@@ -1041,7 +1126,7 @@ func aggregateSummaryLine(d Derivation) string {
 // (mirroring buildWitness's source-order convention for a plain rule's
 // body), then each sampled body fact, each of which may itself expand into
 // a full subtree via ExplainTree's recursion.
-func (d Derivation) renderAggSample(buf *strings.Builder, prefix string, last bool) {
+func (d Derivation) renderAggSample(buf *strings.Builder, prefix string, last bool, narrative bool) {
 	total := len(d.Detail) + len(d.Body)
 	pos := 0
 	for _, line := range d.Detail {
@@ -1050,7 +1135,7 @@ func (d Derivation) renderAggSample(buf *strings.Builder, prefix string, last bo
 	}
 	for _, child := range d.Body {
 		pos++
-		child.render(buf, prefix, false, last && pos == total)
+		child.render(buf, prefix, false, last && pos == total, narrative)
 	}
 }
 

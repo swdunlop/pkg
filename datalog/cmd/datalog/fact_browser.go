@@ -211,6 +211,7 @@ func (wb *workbench) whyNode(d seminaive.Derivation) view.WhyNode {
 		Sampled:    d.Sampled,
 		Rule:       d.Rule,
 		Doc:        d.Doc,
+		Lattice:    d.Lattice,
 		Detail:     d.Detail,
 	}
 	if wb.h.rules != nil {

@@ -127,6 +127,33 @@ func stratify(rules []syntax.Rule, aggRules []syntax.AggregateRule, builtins map
 		}
 	}
 
+	// Reject non-terminating builtins (e.g. @concat) in any rule that participates
+	// in a recursive cycle (i.e. whose body reads any predicate in the same SCC as
+	// its head). Base-case rules whose inputs come strictly from lower strata/EDB
+	// cannot iterate @concat unboundedly and remain allowed.
+	for _, r := range rules {
+		headSCC := predToSCC[r.Head.Pred]
+		readsSameSCC := false
+		for _, b := range r.Body {
+			if b.Negated || isConstraint(b) || b.Pred == "is" || isBindBuiltin(b, builtins) || isMultiBindBuiltin(b, multiBuiltins) {
+				continue
+			}
+			if predToSCC[b.Pred] == headSCC {
+				readsSameSCC = true
+				break
+			}
+		}
+		if !readsSameSCC {
+			continue
+		}
+		for _, b := range r.Body {
+			if nonRecursiveBuiltins[b.Pred] {
+				members := slices.Sorted(maps.Keys(sccs[headSCC]))
+				return nil, fmt.Errorf("builtin %s cannot be used in recursive stratum (%s): string construction may not terminate", b.Pred, strings.Join(members, ", "))
+			}
+		}
+	}
+
 	sccStratum := make([]int, len(sccs))
 	for i := range sccs {
 		sccStratum[i] = 0

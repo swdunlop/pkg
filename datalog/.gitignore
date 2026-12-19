@@ -13,3 +13,6 @@
 .claude/
 .datalog/
 TODO.md
+
+# Local example rules & schemas
+/examples/windows/

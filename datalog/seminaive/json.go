@@ -21,6 +21,9 @@ func registerDefaultBuiltins(e *Engine) {
 	WithMultiBuiltin("@json_each", 1, jsonEach)(e)
 	WithMultiBuiltin("@json_items", 2, jsonItems)(e)
 	WithBuiltin("@lower", stringLower)(e)
+	WithBuiltin("@strip_prefix", stringStripPrefix)(e)
+	WithBuiltin("@strip_suffix", stringStripSuffix)(e)
+	WithBuiltin("@concat", stringConcat)(e)
 }
 
 // builtinBuiltinArity is the authoritative expected total-arity table
@@ -44,13 +47,23 @@ func registerDefaultBuiltins(e *Engine) {
 // compile time by this table; checkBodyBuiltins only validates the names
 // this package itself defines.
 var builtinBuiltinArity = map[string]int{
-	"@json_get":   3, // Obj/Arr, Key/Idx, V
-	"@json_len":   2, // ArrOrObj, N
-	"@json_type":  2, // V, T
-	"@json_slice": 3, // Arr, From, T
-	"@json_each":  2, // Arr, Elem
-	"@json_items": 3, // Obj, K, V
-	"@lower":      2, // Str, Lower
+	"@json_get":     3, // Obj/Arr, Key/Idx, V
+	"@json_len":     2, // ArrOrObj, N
+	"@json_type":    2, // V, T
+	"@json_slice":   3, // Arr, From, T
+	"@json_each":    2, // Arr, Elem
+	"@json_items":   3, // Obj, K, V
+	"@lower":        2, // Str, Lower
+	"@strip_prefix": 3, // Str, Prefix, Rest
+	"@strip_suffix": 3, // Str, Suffix, Rest
+	"@concat":       3, // A, B, Out
+}
+
+// nonRecursiveBuiltins names always-registered binding builtins that can
+// construct strictly larger terms (e.g. @concat) and therefore cannot appear
+// inside a recursive stratum without risking non-termination.
+var nonRecursiveBuiltins = map[string]bool{
+	"@concat": true,
 }
 
 // stringLower implements @lower(Str, Lower), binding Lower to strings.ToLower(Str).
@@ -64,6 +77,58 @@ func stringLower(inputs []datalog.Constant) (datalog.Constant, bool) {
 		return nil, false
 	}
 	return datalog.String(strings.ToLower(string(s))), true
+}
+
+// stringStripPrefix implements @strip_prefix(Str, Prefix, Rest).
+// Succeeds when Str begins with Prefix, binding Rest to the remainder.
+// Strictly non-growing, preserving finite-universe termination even in recursion.
+func stringStripPrefix(inputs []datalog.Constant) (datalog.Constant, bool) {
+	if len(inputs) != 2 {
+		return nil, false
+	}
+	s, sOk := inputs[0].(datalog.String)
+	p, pOk := inputs[1].(datalog.String)
+	if !sOk || !pOk {
+		return nil, false
+	}
+	rest, found := strings.CutPrefix(string(s), string(p))
+	if !found {
+		return nil, false
+	}
+	return datalog.String(rest), true
+}
+
+// stringStripSuffix implements @strip_suffix(Str, Suffix, Rest).
+// Succeeds when Str ends with Suffix, binding Rest to the remainder.
+// Strictly non-growing, preserving finite-universe termination even in recursion.
+func stringStripSuffix(inputs []datalog.Constant) (datalog.Constant, bool) {
+	if len(inputs) != 2 {
+		return nil, false
+	}
+	s, sOk := inputs[0].(datalog.String)
+	suf, sufOk := inputs[1].(datalog.String)
+	if !sOk || !sufOk {
+		return nil, false
+	}
+	rest, found := strings.CutSuffix(string(s), string(suf))
+	if !found {
+		return nil, false
+	}
+	return datalog.String(rest), true
+}
+
+// stringConcat implements @concat(A, B, Out), binding Out to A + B.
+// Restricted to non-recursive strata at compile time to preserve termination.
+func stringConcat(inputs []datalog.Constant) (datalog.Constant, bool) {
+	if len(inputs) != 2 {
+		return nil, false
+	}
+	a, aOk := inputs[0].(datalog.String)
+	b, bOk := inputs[1].(datalog.String)
+	if !aOk || !bOk {
+		return nil, false
+	}
+	return datalog.String(string(a) + string(b)), true
 }
 
 // jsonGet implements @json_get(Obj, Key, V) / @json_get(Arr, Idx, V).

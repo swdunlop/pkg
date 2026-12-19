@@ -828,6 +828,8 @@ func ParseAll(input string) (Ruleset, error) {
 			rs.AggRules = append(rs.AggRules, *v)
 		case *LatticeDecl:
 			rs.Lattices = append(rs.Lattices, *v)
+		case *IncludeDecl:
+			rs.Includes = append(rs.Includes, *v)
 		case *Query:
 			rs.Queries = append(rs.Queries, *v)
 		}
@@ -998,6 +1000,9 @@ func (p *parser) validateHeadAtom(head Atom, pos int) error {
 	if isComparisonPred(head.Pred) {
 		return p.errorf(pos, "comparisons are not allowed as a rule or fact head")
 	}
+	if len(head.NamedArgs) > 0 {
+		return p.errorf(pos, "named arguments are not allowed in rule or fact heads")
+	}
 	if strings.HasPrefix(head.Pred, "@") {
 		return p.errorf(pos, "builtin predicate %q is not allowed as a rule or fact head", head.Pred)
 	}
@@ -1105,8 +1110,23 @@ func (p *parser) parseDirective(doc string) (Statement, error) {
 	if err != nil {
 		return nil, err
 	}
-	if dirTok.val != "lattice" {
-		return nil, p.errorf(dotPos, "unknown directive .%s (supported: .lattice)", dirTok.val)
+	switch dirTok.val {
+	case "include":
+		pathTok, err := p.expect(tokString)
+		if err != nil {
+			return nil, err
+		}
+		if pathTok.val == "" {
+			return nil, p.errorf(pathTok.pos, ".include path cannot be empty")
+		}
+		if _, err := p.expectStatementEnd(tokDot); err != nil {
+			return nil, err
+		}
+		return &IncludeDecl{Path: pathTok.val, Doc: doc}, nil
+	case "lattice":
+		// handled below
+	default:
+		return nil, p.errorf(dotPos, "unknown directive .%s (supported: .lattice, .include)", dirTok.val)
 	}
 
 	predTok, err := p.expect(tokIdent)
@@ -1221,25 +1241,79 @@ func (p *parser) parseAtom() (Atom, error) {
 	return p.parseAtomTerms(pred, negated)
 }
 
+func (p *parser) isNamedArgAhead() bool {
+	if p.current.kind != tokIdent {
+		return false
+	}
+	savedLex := *p.lex
+	savedCurrent := p.current
+	savedPrev := p.prev
+	p.advance()
+	ok := p.current.kind == tokColon
+	*p.lex = savedLex
+	p.current = savedCurrent
+	p.prev = savedPrev
+	return ok
+}
+
 func (p *parser) parseAtomTerms(pred string, negated bool) (Atom, error) {
 	if _, err := p.expect(tokLParen); err != nil {
 		return Atom{}, err
 	}
+	if p.current.kind == tokRParen {
+		p.advance()
+		return Atom{Pred: pred, Negated: negated}, nil
+	}
+
+	if p.isNamedArgAhead() {
+		if strings.HasPrefix(pred, "@") {
+			return Atom{}, p.errorf(p.current.pos, "named arguments are not allowed on builtin %s", pred)
+		}
+		var named []NamedArg
+		seen := make(map[string]bool)
+		for {
+			if !p.isNamedArgAhead() {
+				return Atom{}, p.errorf(p.current.pos, "cannot mix named and positional arguments in atom %s", pred)
+			}
+			colTok := p.advance()
+			if seen[colTok.val] {
+				return Atom{}, p.errorf(colTok.pos, "duplicate named argument %q in atom %s", colTok.val, pred)
+			}
+			seen[colTok.val] = true
+			p.advance() // consume ':'
+			t, err := p.parseArgTerm(negated)
+			if err != nil {
+				return Atom{}, err
+			}
+			named = append(named, NamedArg{Name: colTok.val, Term: t})
+			if p.current.kind == tokComma {
+				p.advance()
+				continue
+			}
+			break
+		}
+		if _, err := p.expect(tokRParen); err != nil {
+			return Atom{}, err
+		}
+		return Atom{Pred: pred, NamedArgs: named, Negated: negated}, nil
+	}
+
 	var terms []datalog.Term
-	if p.current.kind != tokRParen {
+	t, err := p.parseArgTerm(negated)
+	if err != nil {
+		return Atom{}, err
+	}
+	terms = append(terms, t)
+	for p.current.kind == tokComma {
+		p.advance()
+		if p.isNamedArgAhead() {
+			return Atom{}, p.errorf(p.current.pos, "cannot mix positional and named arguments in atom %s", pred)
+		}
 		t, err := p.parseArgTerm(negated)
 		if err != nil {
 			return Atom{}, err
 		}
 		terms = append(terms, t)
-		for p.current.kind == tokComma {
-			p.advance()
-			t, err := p.parseArgTerm(negated)
-			if err != nil {
-				return Atom{}, err
-			}
-			terms = append(terms, t)
-		}
 	}
 	if _, err := p.expect(tokRParen); err != nil {
 		return Atom{}, err

@@ -625,36 +625,102 @@ func TestCancelAbortsMidIteration(t *testing.T) {
 	}
 }
 
-// TestNegatedConstraintFailsAtCompile verifies that negating a string
-// constraint builtin (@contains, @starts_with, @ends_with, @regex_match) is
-// rejected at compile time instead of silently compiling as an always-true
-// negated fact-join. compileBody's a.Negated case is checked before
-// isConstraint, so `not @contains(X, "admin")` used to compile as a negated
-// join against a fact predicate named "@contains" that never has any facts
-// -- matchesAnyV always returned false, so the negation always succeeded and
-// the constraint was effectively ignored, deriving safe("admin-root") even
-// though "admin-root" contains "admin".
-func TestNegatedConstraintFailsAtCompile(t *testing.T) {
-	cases := []string{
-		`safe(X) :- name(X), not @contains(X, "admin").`,
-		`safe(X) :- name(X), not @starts_with(X, "admin").`,
-		`safe(X) :- name(X), not @ends_with(X, "admin").`,
-		`safe(X) :- name(X), not @regex_match(X, "admin").`,
+// TestNegatedConstraintBuiltinsEvaluate verifies that negating pure string
+// constraint builtins (@contains, @starts_with, @ends_with, @regex_match, and
+// @ci_*) evaluates inline as the logical negation of the constraint rather than
+// compiling as an always-true fact join, and rejects unbound arguments.
+func TestNegatedConstraintBuiltinsEvaluate(t *testing.T) {
+	cases := []struct {
+		name string
+		src  string
+		want []string
+	}{
+		{
+			name: "not_contains",
+			src:  `safe(X) :- name(X), not @contains(X, "admin").`,
+			want: []string{"guest", "Admin-Root"},
+		},
+		{
+			name: "not_starts_with",
+			src:  `safe(X) :- name(X), not @starts_with(X, "admin").`,
+			want: []string{"guest", "Admin-Root"},
+		},
+		{
+			name: "not_ends_with",
+			src:  `safe(X) :- name(X), not @ends_with(X, "root").`,
+			want: []string{"guest", "Admin-Root"},
+		},
+		{
+			name: "not_regex_match",
+			src:  `safe(X) :- name(X), not @regex_match(X, "(?i)admin").`,
+			want: []string{"guest"},
+		},
+		{
+			name: "not_ci_contains",
+			src:  `safe(X) :- name(X), not @ci_contains(X, "admin").`,
+			want: []string{"guest"},
+		},
+		{
+			name: "not_ci_starts_with",
+			src:  `safe(X) :- name(X), not @ci_starts_with(X, "ADMIN").`,
+			want: []string{"guest"},
+		},
+		{
+			name: "not_ci_ends_with",
+			src:  `safe(X) :- name(X), not @ci_ends_with(X, "ROOT").`,
+			want: []string{"guest"},
+		},
 	}
-	for _, src := range cases {
-		t.Run(src, func(t *testing.T) {
-			rs, err := syntax.ParseAll(src)
+
+	b := memory.NewBuilder()
+	for _, s := range []string{"admin-root", "Admin-Root", "guest"} {
+		_ = b.AddFact(datalog.Fact{Name: "name", Terms: []datalog.Constant{datalog.String(s)}})
+	}
+	in := b.Build()
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rs, err := syntax.ParseAll(tc.src)
 			if err != nil {
 				t.Fatalf("parse: %v", err)
 			}
-			_, err = seminaive.New().Compile(rs)
-			if err == nil {
-				t.Fatal("expected a compile error for a negated constraint, got nil")
+			tr, err := seminaive.New(seminaive.WithProvenance()).Compile(rs)
+			if err != nil {
+				t.Fatalf("compile: %v", err)
 			}
-			if !strings.Contains(err.Error(), "cannot negate constraint") {
-				t.Fatalf("expected a 'cannot negate constraint' error, got: %v", err)
+			out, err := tr.Transform(context.Background(), in)
+			if err != nil {
+				t.Fatalf("transform: %v", err)
+			}
+			var got []string
+			for row, _ := range out.Facts(context.Background(), "safe", 1) {
+				got = append(got, string(row[0].(datalog.String)))
+			}
+			sort.Strings(got)
+			sort.Strings(tc.want)
+			if strings.Join(got, ",") != strings.Join(tc.want, ",") {
+				t.Fatalf("got %v, want %v", got, tc.want)
+			}
+			prov, _ := seminaive.ProvenanceOf(out)
+			tree, ok := prov.ExplainTree(datalog.Fact{Name: "safe", Terms: []datalog.Constant{datalog.String("guest")}})
+			if !ok || tree.Base || len(tree.Detail) == 0 || !strings.HasPrefix(tree.Detail[0], "not @") {
+				t.Fatalf("expected negated builtin detail in provenance, got %+v", tree)
 			}
 		})
+	}
+
+	// Unbound variables (including anonymous ?) in negated constraint builtins must fail safety.
+	for _, bad := range []string{
+		`safe(X) :- name(X), not @contains(X, Y).`,
+		`safe(X) :- name(X), not @starts_with(X, ?).`,
+	} {
+		rs, err := syntax.ParseAll(bad)
+		if err != nil {
+			t.Fatalf("parse %q: %v", bad, err)
+		}
+		if _, err := seminaive.New().Compile(rs); err == nil {
+			t.Fatalf("expected safety error for %q", bad)
+		}
 	}
 }
 

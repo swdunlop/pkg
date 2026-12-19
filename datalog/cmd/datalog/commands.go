@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"os"
 	"sort"
 	"strings"
 
@@ -66,11 +65,7 @@ func cmdLoad(r *repl, args string) error {
 	if args == "" {
 		return fmt.Errorf("usage: .load <file.dl>")
 	}
-	data, err := os.ReadFile(args)
-	if err != nil {
-		return err
-	}
-	if err := r.loadProgram(string(data)); err != nil {
+	if err := r.loadFile(args); err != nil {
 		return err
 	}
 	fmt.Fprintf(r.out, "Loaded %s\n", args)
@@ -314,8 +309,16 @@ func cmdClear(r *repl, args string) error {
 // derivation tree via seminaive.Derivation.String().
 func cmdWhy(r *repl, args string) error {
 	args = strings.TrimSpace(args)
+	narrative := false
+	for _, flag := range []string{"--brief ", "--narrative ", "-n "} {
+		if rest, ok := strings.CutPrefix(args, flag); ok {
+			narrative = true
+			args = strings.TrimSpace(rest)
+			break
+		}
+	}
 	if args == "" {
-		return fmt.Errorf(`usage: .why <fact>  (e.g., .why concern("ws01", 87))`)
+		return fmt.Errorf(`usage: .why [--brief] <fact>  (e.g., .why concern("ws01", 87))`)
 	}
 	fact, err := parseFactStatement(args)
 	if err != nil {
@@ -332,7 +335,11 @@ func cmdWhy(r *repl, args string) error {
 		return fmt.Errorf("%s: no such derived fact in the current evaluation "+
 			"(check the predicate/arity and terms, or run a query first)", args)
 	}
-	fmt.Fprintln(r.out, d.String())
+	if narrative {
+		fmt.Fprintln(r.out, d.Narrative())
+	} else {
+		fmt.Fprintln(r.out, d.String())
+	}
 	return nil
 }
 

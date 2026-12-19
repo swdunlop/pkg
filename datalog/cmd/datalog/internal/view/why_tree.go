@@ -34,6 +34,7 @@ type WhyNode struct {
 
 	Rule        string // the deriving rule's text, doc excluded (empty for base/repeated)
 	Doc         string // the deriving rule's %% doc
+	Lattice     string // non-empty when Fact belongs to a .lattice predicate (e.g. "min(hops)")
 	RuleIsGroup bool   // a rule group defines Pred/Arity — link to its Rules-tab detail
 
 	Detail []string // ground constraint/builtin/negation lines
@@ -127,6 +128,8 @@ func whyBadge(n WhyNode) html.Content {
 			text += ", sampled"
 		}
 		return tag.New("span.badge", html.Text(text))
+	case n.Lattice != "":
+		return tag.New("span.badge", html.Text("lattice "+n.Lattice))
 	}
 	return html.Group{}
 }
