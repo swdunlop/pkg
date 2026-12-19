@@ -4,7 +4,7 @@ go 1.26.0
 
 require (
 	github.com/parquet-go/parquet-go v0.34.0
-	swdunlop.dev/pkg/datalog v0.1.0
+	swdunlop.dev/pkg/datalog v0.1.1
 )
 
 require (
