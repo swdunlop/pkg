@@ -275,8 +275,8 @@ func (e *Engine) Compile(ruleset syntax.Ruleset) (datalog.Transformer, error) {
 		if err := checkRuleArity(r.Head, r.Body); err != nil {
 			return nil, err
 		}
-		if r.IsFact() {
-			facts = append(facts, r.ToFact())
+		if fact, ok := r.ToFact(); ok {
+			facts = append(facts, fact)
 		} else {
 			if err := checkRuleSafety(r, e.builtins, e.multiBuiltins, e.externals); err != nil {
 				return nil, err
@@ -398,13 +398,13 @@ func checkAggRuleSafety(ar syntax.AggregateRule, builtins map[string]BuiltinFunc
 	// instead of the aggregate result (total(10) instead of total(3) in that
 	// example). Reject this shape at compile time instead of letting the
 	// aggregate result be silently shadowed.
-	if bound[ar.ResultVar] {
+	if bound[string(ar.ResultVar)] {
 		return fmt.Errorf("unsafe aggregate rule: result variable %s is also bound by the body; the aggregate result would be shadowed by the body's binding", ar.ResultVar)
 	}
 
 	for _, t := range ar.Head.Terms {
 		v, ok := t.(datalog.Variable)
-		if !ok || string(v) == ar.ResultVar {
+		if !ok || v == ar.ResultVar {
 			continue
 		}
 		if !bound[string(v)] {

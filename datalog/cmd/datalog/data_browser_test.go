@@ -12,7 +12,7 @@ import (
 	"testing"
 
 	html "github.com/swdunlop/html-go"
-	"swdunlop.dev/pkg/datalog/cmd/datalog/view"
+	"swdunlop.dev/pkg/datalog/cmd/datalog/internal/view"
 )
 
 // -- item 5: Load More must not nest a duplicate <ul> or leave a stale ------

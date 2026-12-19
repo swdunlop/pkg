@@ -796,11 +796,18 @@ func kindName(k tokenKind) string {
 	}
 }
 
-// ParseStatement parses a single datalog statement.
-// Returns one of: *Rule (fact or rule), *Query, *AggregateRule, *LatticeDecl.
-func ParseStatement(input string) (any, error) {
+// ParseStatement parses a single datalog statement and rejects trailing tokens.
+// Returns one of: [*Rule] (fact or rule), [*Query], [*AggregateRule], [*LatticeDecl].
+func ParseStatement(input string) (Statement, error) {
 	p := newParser(input)
-	return p.parseStatement()
+	stmt, err := p.parseStatement()
+	if err != nil {
+		return nil, err
+	}
+	if p.current.kind != tokEOF {
+		return nil, p.errorf(p.current.pos, "unexpected trailing %s after statement", kindName(p.current.kind))
+	}
+	return stmt, nil
 }
 
 // ParseAll parses a Datalog program consisting of multiple statements and returns a Ruleset.
@@ -847,7 +854,7 @@ func (p *parser) takeDoc() string {
 	return strings.Join(p.current.doc, "\n")
 }
 
-func (p *parser) parseStatement() (any, error) {
+func (p *parser) parseStatement() (Statement, error) {
 	doc := p.takeDoc()
 
 	if p.current.kind == tokDot {
@@ -1027,7 +1034,7 @@ func (p *parser) parseAggregateBody(head Atom, resultVar string, kind AggregateK
 	}
 	return &AggregateRule{
 		Head:      head,
-		ResultVar: resultVar,
+		ResultVar: datalog.Variable(resultVar),
 		Kind:      kind,
 		AggTerm:   aggTerm,
 		Body:      body,
@@ -1094,7 +1101,7 @@ func (p *parser) parseComparisonAtom() (Atom, error) {
 	return Atom{Pred: op, Terms: []datalog.Term{lhs, rhs}}, nil
 }
 
-func (p *parser) parseDirective(doc string) (any, error) {
+func (p *parser) parseDirective(doc string) (Statement, error) {
 	dotPos := p.current.pos
 	p.advance() // consume '.'
 	dirTok, err := p.expect(tokIdent)

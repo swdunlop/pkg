@@ -222,7 +222,7 @@ func validateNoReservedPred(rs syntax.Ruleset) error {
 // ingest, whether via ParseAll or ParseStatement, enforces the reservation
 // through the same shared check and no ParseStatement caller can silently
 // reintroduce the _q_ leak.
-func validateStatementNoReservedPred(stmt any) error {
+func validateStatementNoReservedPred(stmt syntax.Statement) error {
 	switch v := stmt.(type) {
 	case *syntax.Rule:
 		return validateNoReservedPred(syntax.Ruleset{Rules: []syntax.Rule{*v}})
@@ -630,8 +630,8 @@ func (s *session) loadProgram(src string) ([]syntax.Query, error) {
 		return nil, err
 	}
 	for _, rule := range ruleset.Rules {
-		if rule.IsFact() {
-			s.facts = append(s.facts, rule.ToFact())
+		if fact, ok := rule.ToFact(); ok {
+			s.facts = append(s.facts, fact)
 		} else {
 			s.rules = append(s.rules, rule)
 		}
@@ -1058,10 +1058,11 @@ func parseFactStatement(text string) (datalog.Fact, error) {
 	if len(rule.Body) > 0 {
 		return datalog.Fact{}, fmt.Errorf("explain: expected a single ground fact with no body, got a rule: %s", rule.String())
 	}
-	if !rule.IsFact() {
+	fact, ok := rule.ToFact()
+	if !ok {
 		return datalog.Fact{}, fmt.Errorf("explain: %s is not fully ground (every term must be a constant, not a variable)", rule.String())
 	}
-	return rule.ToFact(), nil
+	return fact, nil
 }
 
 // explainTree resolves fact's full derivation tree against this session's

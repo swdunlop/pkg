@@ -915,3 +915,30 @@ func TestStringEscapeRejectsMalformed(t *testing.T) {
 		}
 	}
 }
+
+func TestParseStatementRejectsTrailingAndSafetyHelpers(t *testing.T) {
+	if _, err := syntax.ParseStatement(`p(1). garbage`); err == nil {
+		t.Fatal("expected error for trailing tokens after statement")
+	}
+	if _, err := syntax.ParseStatement(`p(1). q(2).`); err == nil {
+		t.Fatal("expected error for second statement in ParseStatement")
+	}
+	// Comments after a statement are fine.
+	stmt, err := syntax.ParseStatement("p(1). % trailing comment\n")
+	if err != nil {
+		t.Fatalf("unexpected error with trailing comment: %v", err)
+	}
+	if stmt.String() != "p(1)." {
+		t.Fatalf("stmt.String() = %q", stmt.String())
+	}
+
+	if syntax.IsGround([]datalog.Term{nil}) {
+		t.Fatal("IsGround must return false for nil Term")
+	}
+	nonFact := syntax.Rule{
+		Head: syntax.Atom{Pred: "p", Terms: []datalog.Term{datalog.Variable("X")}},
+	}
+	if _, ok := nonFact.ToFact(); ok {
+		t.Fatal("ToFact on non-ground rule should return ok=false")
+	}
+}

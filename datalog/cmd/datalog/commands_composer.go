@@ -9,7 +9,7 @@ import (
 	"github.com/mark3labs/kit/pkg/kit"
 	html "github.com/swdunlop/html-go"
 	"github.com/swdunlop/html-go/tag"
-	"swdunlop.dev/pkg/datalog/cmd/datalog/view"
+	"swdunlop.dev/pkg/datalog/cmd/datalog/internal/view"
 	"swdunlop.dev/pkg/datalog/jsonfacts"
 )
 

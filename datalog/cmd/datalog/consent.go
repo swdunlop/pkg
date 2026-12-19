@@ -8,7 +8,7 @@ import (
 	"sync"
 
 	"gopkg.in/yaml.v3"
-	"swdunlop.dev/pkg/datalog/cmd/datalog/view"
+	"swdunlop.dev/pkg/datalog/cmd/datalog/internal/view"
 	"swdunlop.dev/pkg/datalog/jsonfacts"
 )
 

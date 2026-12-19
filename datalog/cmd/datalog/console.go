@@ -9,7 +9,7 @@ import (
 	html "github.com/swdunlop/html-go"
 	"github.com/swdunlop/html-go/datastar"
 	"github.com/swdunlop/html-go/tag"
-	"swdunlop.dev/pkg/datalog/cmd/datalog/view"
+	"swdunlop.dev/pkg/datalog/cmd/datalog/internal/view"
 )
 
 // consoleLog is the server-owned transcript scrollback: entries live here,

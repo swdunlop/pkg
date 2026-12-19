@@ -84,7 +84,7 @@ func (ev *evaluator) evalAggregates(ctx context.Context, aggRules []syntax.Aggre
 		// Determine group-by variables: all variables in the head except ResultVar.
 		var groupByVars []string
 		for _, t := range ar.Head.Terms {
-			if v, ok := t.(datalog.Variable); ok && string(v) != ar.ResultVar {
+			if v, ok := t.(datalog.Variable); ok && v != ar.ResultVar {
 				groupByVars = append(groupByVars, string(v))
 			}
 		}
@@ -197,7 +197,7 @@ func (ev *evaluator) evalAggregates(ctx context.Context, aggRules []syntax.Aggre
 				for i, name := range groupByVars {
 					resultSub = append(resultSub, interned.InternedSubEntry{Name: name, Value: g.keyVals[i]})
 				}
-				resultSub = append(resultSub, interned.InternedSubEntry{Name: ar.ResultVar, Value: aggResultID})
+				resultSub = append(resultSub, interned.InternedSubEntry{Name: string(ar.ResultVar), Value: aggResultID})
 
 				if fact, ok := interned.GroundCompiled(head, resultSub); ok {
 					result.Add(fact)

@@ -20,7 +20,7 @@ import (
 	html "github.com/swdunlop/html-go"
 	"github.com/swdunlop/html-go/datastar"
 	"swdunlop.dev/pkg/datalog"
-	"swdunlop.dev/pkg/datalog/cmd/datalog/view"
+	"swdunlop.dev/pkg/datalog/cmd/datalog/internal/view"
 	"swdunlop.dev/pkg/datalog/seminaive"
 )
 

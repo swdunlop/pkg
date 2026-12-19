@@ -16,7 +16,7 @@ import (
 	"swdunlop.dev/pkg/datalog"
 	"swdunlop.dev/pkg/datalog/parquetedb"
 	"swdunlop.dev/pkg/datalog/parquetedb/rangereader"
-	"swdunlop.dev/pkg/datalog/parquetedb/s3sim"
+	"swdunlop.dev/pkg/datalog/parquetedb/internal/s3sim"
 	"swdunlop.dev/pkg/datalog/seminaive"
 	"swdunlop.dev/pkg/datalog/syntax"
 )

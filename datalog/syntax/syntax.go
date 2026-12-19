@@ -106,21 +106,31 @@ func (r Rule) String() string {
 	return buf.String()
 }
 
+// Statement is a single parsed Datalog statement: [*Rule], [*Query],
+// [*AggregateRule], or [*LatticeDecl]. This interface is sealed.
+type Statement interface {
+	isStatement()
+	String() string
+}
+
 // IsFact returns true if this rule has no body and all head terms are ground.
 func (r Rule) IsFact() bool {
 	return len(r.Body) == 0 && IsGround(r.Head.Terms)
 }
 
-// ToFact converts a fact rule into a datalog.Fact. Panics if not a fact.
-func (r Rule) ToFact() datalog.Fact {
+func (Rule) isStatement() {}
+
+// ToFact converts a ground fact rule into a [datalog.Fact].
+// Returns (Fact{}, false) if the rule has a body or non-constant head terms.
+func (r Rule) ToFact() (datalog.Fact, bool) {
 	if !r.IsFact() {
-		panic("ToFact called on non-fact rule")
+		return datalog.Fact{}, false
 	}
 	terms := make([]datalog.Constant, len(r.Head.Terms))
 	for i, t := range r.Head.Terms {
 		terms[i] = t.(datalog.Constant)
 	}
-	return datalog.Fact{Name: r.Head.Pred, Terms: terms}
+	return datalog.Fact{Name: r.Head.Pred, Terms: terms}, true
 }
 
 // Query is a datalog query: body?
@@ -130,6 +140,8 @@ type Query struct {
 	// Doc is an optional doc comment attached to this query. See Rule.Doc.
 	Doc string
 }
+
+func (Query) isStatement() {}
 
 func (q Query) String() string {
 	var buf strings.Builder
@@ -172,22 +184,24 @@ func (k AggregateKind) String() string {
 // AggregateRule represents: Head :- ResultVar = kind(AggTerm) : Body.
 type AggregateRule struct {
 	Head      Atom
-	ResultVar string        // variable in Head that receives the aggregate
-	Kind      AggregateKind // count, sum, min, max
-	AggTerm   datalog.Term  // term to aggregate over (ignored for count)
-	Body      []Atom        // body to evaluate
+	ResultVar datalog.Variable // variable in Head that receives the aggregate
+	Kind      AggregateKind    // count, sum, min, max
+	AggTerm   datalog.Term     // term to aggregate over (ignored for count)
+	Body      []Atom           // body to evaluate
 
 	// Doc is an optional doc comment attached to this aggregate rule. See
 	// Rule.Doc.
 	Doc string
 }
 
+func (AggregateRule) isStatement() {}
+
 func (ar AggregateRule) String() string {
 	var buf strings.Builder
 	writeDoc(&buf, ar.Doc)
 	buf.WriteString(ar.Head.String())
 	buf.WriteString(" :- ")
-	buf.WriteString(ar.ResultVar)
+	buf.WriteString(string(ar.ResultVar))
 	buf.WriteString(" = ")
 	buf.WriteString(ar.Kind.String())
 	if ar.Kind != AggCount {
@@ -276,6 +290,8 @@ type LatticeDecl struct {
 	Doc     string
 }
 
+func (LatticeDecl) isStatement() {}
+
 // Arity returns the number of term positions declared on this lattice predicate.
 func (l LatticeDecl) Arity() int { return len(l.Columns) }
 
@@ -312,10 +328,10 @@ type Ruleset struct {
 	Warnings []string
 }
 
-// IsGround returns true if all terms are constants.
+// IsGround returns true if all terms are non-nil constants.
 func IsGround(terms []datalog.Term) bool {
 	for _, t := range terms {
-		if _, ok := t.(datalog.Variable); ok {
+		if _, ok := t.(datalog.Constant); !ok {
 			return false
 		}
 	}

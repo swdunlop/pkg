@@ -9,7 +9,7 @@ import (
 	"github.com/swdunlop/html-go/datastar"
 	"github.com/swdunlop/html-go/tag"
 	"swdunlop.dev/pkg/datalog"
-	"swdunlop.dev/pkg/datalog/cmd/datalog/view"
+	"swdunlop.dev/pkg/datalog/cmd/datalog/internal/view"
 	"swdunlop.dev/pkg/datalog/jsonfacts"
 )
 

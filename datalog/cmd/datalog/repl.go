@@ -200,14 +200,16 @@ func (r *repl) execStatement(text string) error {
 
 	switch v := result.(type) {
 	case *syntax.Rule:
-		if v.IsFact() {
-			fact := v.ToFact()
+		if fact, ok := v.ToFact(); ok {
 			r.facts = append(r.facts, fact)
 			fmt.Fprintf(r.out, "  fact: %s\n", v.String())
 		} else {
 			r.rules = append(r.rules, *v)
 			fmt.Fprintf(r.out, "  rule: %s\n", v.String())
 		}
+		r.derivedDB = nil
+		r.derivedProv = nil
+		r.gen++
 
 	case *syntax.AggregateRule:
 		r.aggRules = append(r.aggRules, *v)
