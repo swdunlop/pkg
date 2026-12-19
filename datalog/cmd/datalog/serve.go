@@ -459,7 +459,10 @@ func (wb *workbench) runLoadJob(done chan<- struct{}) {
 		} else {
 			for name, arity := range db.Predicates() {
 				predicates++
-				for range db.Facts(name, arity) {
+				for _, err := range db.Facts(context.Background(), name, arity) {
+					if err != nil {
+						break
+					}
 					n++
 				}
 			}

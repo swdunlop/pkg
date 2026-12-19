@@ -40,7 +40,7 @@ func TestAggregateMinExactInt64AboveFloat53(t *testing.T) {
 	}
 
 	found := false
-	for row := range output.Query("lowest", datalog.Variable("M")) {
+	for row, _ := range output.Query(context.Background(), "lowest", datalog.Variable("M")) {
 		found = true
 		m := int64(row[0].(datalog.Integer))
 		if m != want {
@@ -79,13 +79,13 @@ func TestAggregateSumMinExactNanosecondTimestamp(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	for row := range output.Query("total", datalog.Variable("T")) {
+	for row, _ := range output.Query(context.Background(), "total", datalog.Variable("T")) {
 		got := int64(row[0].(datalog.Integer))
 		if got != want {
 			t.Errorf("expected total = %d, got %d", want, got)
 		}
 	}
-	for row := range output.Query("earliest", datalog.Variable("M")) {
+	for row, _ := range output.Query(context.Background(), "earliest", datalog.Variable("M")) {
 		got := int64(row[0].(datalog.Integer))
 		if got != want {
 			t.Errorf("expected earliest = %d, got %d", want, got)
@@ -118,7 +118,7 @@ func TestAggregateSumMixedIntFloatPromotes(t *testing.T) {
 	}
 
 	found := false
-	for row := range output.Query("total", datalog.Variable("T")) {
+	for row, _ := range output.Query(context.Background(), "total", datalog.Variable("T")) {
 		found = true
 		f, ok := row[0].(datalog.Float)
 		if !ok {
@@ -186,19 +186,19 @@ func TestAggregatePlainFloatUnchanged(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	for row := range output.Query("total", datalog.Variable("T")) {
+	for row, _ := range output.Query(context.Background(), "total", datalog.Variable("T")) {
 		f := float64(row[0].(datalog.Float))
 		if f != 4.5 {
 			t.Errorf("expected total = 4.5, got %v", f)
 		}
 	}
-	for row := range output.Query("lowest", datalog.Variable("M")) {
+	for row, _ := range output.Query(context.Background(), "lowest", datalog.Variable("M")) {
 		f := float64(row[0].(datalog.Float))
 		if f != 0.75 {
 			t.Errorf("expected lowest = 0.75, got %v", f)
 		}
 	}
-	for row := range output.Query("highest", datalog.Variable("M")) {
+	for row, _ := range output.Query(context.Background(), "highest", datalog.Variable("M")) {
 		f := float64(row[0].(datalog.Float))
 		if f != 2.25 {
 			t.Errorf("expected highest = 2.25, got %v", f)
@@ -257,7 +257,7 @@ func TestAggregateMinMaxExactMixedIntFloat(t *testing.T) {
 				t.Fatal(err)
 			}
 			var got []datalog.Constant
-			for row := range output.Facts("m", 1) {
+			for row, _ := range output.Facts(context.Background(), "m", 1) {
 				got = append(got, row[0])
 			}
 			if len(got) != 1 || got[0] != tc.want {

@@ -995,7 +995,10 @@ func (qs *querySnapshot) runQuery(ctx context.Context, q *syntax.Query) (rows []
 		return nil, vars, stats, translateFactLimit(err)
 	}
 
-	for row := range output.Facts("_q_", len(vars)) {
+	for row, err := range output.Facts(ctx, "_q_", len(vars)) {
+		if err != nil {
+			return nil, vars, stats, err
+		}
 		rows = append(rows, row)
 	}
 	return rows, vars, stats, nil

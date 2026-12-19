@@ -216,7 +216,7 @@ func TestAggregateOverLowerRecursivePredicateCompiles(t *testing.T) {
 	)
 
 	got := map[string]int64{}
-	for row := range output.Facts("out_degree", 2) {
+	for row, _ := range output.Facts(context.Background(), "out_degree", 2) {
 		got[row[0].String()] = int64(row[1].(datalog.Integer))
 	}
 	want := map[string]int64{`"a"`: 2, `"b"`: 1}
@@ -227,7 +227,7 @@ func TestAggregateOverLowerRecursivePredicateCompiles(t *testing.T) {
 	}
 
 	var busy []string
-	for row := range output.Facts("busy", 1) {
+	for row, _ := range output.Facts(context.Background(), "busy", 1) {
 		busy = append(busy, row[0].String())
 	}
 	sort.Strings(busy)
@@ -279,18 +279,26 @@ func (db sliceDB) Declarations() iter.Seq[datalog.Declaration] {
 	return func(yield func(datalog.Declaration) bool) {}
 }
 
-func (db sliceDB) Facts(pred string, arity int) iter.Seq[[]datalog.Constant] {
-	return func(yield func([]datalog.Constant) bool) {
+func (db sliceDB) Facts(ctx context.Context, pred string, arity int) iter.Seq2[[]datalog.Constant, error] {
+	return func(yield func([]datalog.Constant, error) bool) {
+		if err := ctx.Err(); err != nil {
+			yield(nil, err)
+			return
+		}
 		for _, row := range db.facts[pred] {
-			if len(row) == arity && !yield(row) {
+			if len(row) == arity && !yield(row, nil) {
 				return
 			}
 		}
 	}
 }
 
-func (db sliceDB) Query(pred string, terms ...datalog.Term) iter.Seq[[]datalog.Constant] {
-	return func(yield func([]datalog.Constant) bool) {
+func (db sliceDB) Query(ctx context.Context, pred string, terms ...datalog.Term) iter.Seq2[[]datalog.Constant, error] {
+	return func(yield func([]datalog.Constant, error) bool) {
+		if err := ctx.Err(); err != nil {
+			yield(nil, err)
+			return
+		}
 		for _, row := range db.facts[pred] {
 			if len(row) != len(terms) {
 				continue
@@ -302,7 +310,7 @@ func (db sliceDB) Query(pred string, terms ...datalog.Term) iter.Seq[[]datalog.C
 					break
 				}
 			}
-			if match && !yield(row) {
+			if match && !yield(row, nil) {
 				return
 			}
 		}
@@ -329,10 +337,10 @@ func TestGenericLoadKeepsUnreferencedPredicates(t *testing.T) {
 	}
 
 	var unused, derived int
-	for range output.Facts("unused", 2) {
+	for range output.Facts(context.Background(), "unused", 2) {
 		unused++
 	}
-	for range output.Facts("derived", 2) {
+	for range output.Facts(context.Background(), "derived", 2) {
 		derived++
 	}
 	if unused != 1 {
@@ -351,7 +359,7 @@ func TestJoinFreeRuleDerivesFact(t *testing.T) {
 	output := transformFacts(t, seminaive.New(), `answer(Y) :- Y is 6*7.`)
 
 	var got []int64
-	for row := range output.Facts("answer", 1) {
+	for row, _ := range output.Facts(context.Background(), "answer", 1) {
 		got = append(got, int64(row[0].(datalog.Integer)))
 	}
 	if want := []int64{42}; !slices.Equal(got, want) {
@@ -368,7 +376,7 @@ func TestJoinFreeNegationOnlyRuleDerivesFact(t *testing.T) {
 	t.Run("absent", func(t *testing.T) {
 		output := transformFacts(t, seminaive.New(), `alarm() :- not ok().`)
 		count := 0
-		for range output.Facts("alarm", 0) {
+		for range output.Facts(context.Background(), "alarm", 0) {
 			count++
 		}
 		if count != 1 {
@@ -382,7 +390,7 @@ func TestJoinFreeNegationOnlyRuleDerivesFact(t *testing.T) {
 			alarm() :- not ok().
 		`)
 		count := 0
-		for range output.Facts("alarm", 0) {
+		for range output.Facts(context.Background(), "alarm", 0) {
 			count++
 		}
 		if count != 0 {
@@ -402,7 +410,7 @@ func TestJoinFreeRuleFeedsDownstreamRule(t *testing.T) {
 	`)
 
 	var got []int64
-	for row := range output.Facts("doubled", 1) {
+	for row, _ := range output.Facts(context.Background(), "doubled", 1) {
 		got = append(got, int64(row[0].(datalog.Integer)))
 	}
 	if want := []int64{84}; !slices.Equal(got, want) {
@@ -431,7 +439,7 @@ func TestAggregateNegationOrderIndependent(t *testing.T) {
 		t.Helper()
 		var total int64
 		found := false
-		for row := range output.Facts("total", 1) {
+		for row, _ := range output.Facts(context.Background(), "total", 1) {
 			total = int64(row[0].(datalog.Integer))
 			found = true
 		}
@@ -479,7 +487,7 @@ func TestAggregateConstraintBeforeJoinReorders(t *testing.T) {
 
 	var got int64
 	found := false
-	for row := range output.Facts("c", 1) {
+	for row, _ := range output.Facts(context.Background(), "c", 1) {
 		got = int64(row[0].(datalog.Integer))
 		found = true
 	}
@@ -915,7 +923,7 @@ func TestFactLimitUnaffectedUnderLimit(t *testing.T) {
 	}
 
 	count := 0
-	for range output.Facts("path", 2) {
+	for range output.Facts(context.Background(), "path", 2) {
 		count++
 	}
 	// A 10-edge chain has 10 + 9 + ... + 1 = 55 path facts.
@@ -972,14 +980,14 @@ func TestFactLimitAppliesAcrossStrataAndAggregates(t *testing.T) {
 		t.Fatalf("expected WithFactLimit(%d) to cover both strata, got: %v", n+1, err)
 	}
 	midCount := 0
-	for range output.Facts("mid", 1) {
+	for range output.Facts(context.Background(), "mid", 1) {
 		midCount++
 	}
 	if midCount != n {
 		t.Fatalf("expected %d mid facts, got %d", n, midCount)
 	}
 	totalCount := 0
-	for row := range output.Facts("total", 1) {
+	for row, _ := range output.Facts(context.Background(), "total", 1) {
 		totalCount++
 		if got, ok := row[0].(datalog.Integer); !ok || int(got) != n {
 			t.Fatalf("expected total(%d), got %v", n, row[0])

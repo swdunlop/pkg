@@ -71,9 +71,29 @@ func (h *mcpHandlers) checkFactCap(db datalog.Database) error {
 	if h.maxFacts <= 0 {
 		return nil
 	}
+	if cdb, ok := db.(datalog.CountedDatabase); ok {
+		var total int64
+		allKnown := true
+		for _, n := range cdb.PredicateCounts() {
+			if n < 0 {
+				allKnown = false
+				break
+			}
+			total += n
+			if total > int64(h.maxFacts) {
+				return fmt.Errorf(capExceededMsg, h.maxFacts)
+			}
+		}
+		if allKnown {
+			return nil
+		}
+	}
 	total := 0
 	for name, arity := range db.Predicates() {
-		for range db.Facts(name, arity) {
+		for _, err := range db.Facts(context.Background(), name, arity) {
+			if err != nil {
+				return err
+			}
 			total++
 			if total > h.maxFacts {
 				return fmt.Errorf(capExceededMsg, h.maxFacts)

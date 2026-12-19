@@ -1,6 +1,7 @@
 package jsonfacts_test
 
 import (
+	"context"
 	"bytes"
 	"strings"
 	"testing"
@@ -57,7 +58,7 @@ func TestImperativeMappingRuntimeErrorRoutesThroughOnMappingError(t *testing.T) 
 	}
 
 	var ids []string
-	for row := range db.Facts("rec", 2) {
+	for row, _ := range db.Facts(context.Background(), "rec", 2) {
 		ids = append(ids, string(row[0].(datalog.String)))
 	}
 	if len(ids) != 2 {
@@ -99,7 +100,7 @@ func TestImperativeMappingRuntimeErrorSkipsWithoutHook(t *testing.T) {
 		t.Fatalf("LoadFS: expected success, got error: %v", err)
 	}
 	count := 0
-	for range db.Facts("rec", 2) {
+	for range db.Facts(context.Background(), "rec", 2) {
 		count++
 	}
 	if count != 1 {
@@ -330,7 +331,7 @@ func TestResolvedFromFieldLoadsExpectedFacts(t *testing.T) {
 		t.Fatalf("LoadFS: %v", err)
 	}
 	count := 0
-	for range db.Facts("contains", 2) {
+	for range db.Facts(context.Background(), "contains", 2) {
 		count++
 	}
 	if count != 1 {
@@ -367,7 +368,7 @@ func TestMatcherWithoutFromFieldsStillLoads(t *testing.T) {
 		t.Fatalf("LoadFS: %v", err)
 	}
 	count := 0
-	for range db.Facts("contains", 2) {
+	for range db.Facts(context.Background(), "contains", 2) {
 		count++
 	}
 	if count != 1 {

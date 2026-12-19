@@ -134,7 +134,7 @@ func TestLoadFacts(t *testing.T) {
 
 	for pred, want := range expected {
 		got := 0
-		for range db.Facts(pred, want.arity) {
+		for range db.Facts(context.Background(), pred, want.arity) {
 			got++
 		}
 		if got != want.count {
@@ -154,7 +154,7 @@ func TestLoadFacts(t *testing.T) {
 	}
 	for _, mc := range matcherChecks {
 		count := 0
-		for range db.Facts(mc.pred, mc.arity) {
+		for range db.Facts(context.Background(), mc.pred, mc.arity) {
 			count++
 		}
 		t.Logf("%s/%d (%s): %d facts", mc.pred, mc.arity, mc.desc, count)
@@ -207,7 +207,7 @@ func TestLateralMovementDetection(t *testing.T) {
 	}
 	for _, im := range intermediates {
 		count := 0
-		for row := range output.Facts(im.pred, im.arity) {
+		for row, _ := range output.Facts(context.Background(), im.pred, im.arity) {
 			terms := make([]string, len(row))
 			for i, c := range row {
 				terms[i] = c.String()
@@ -223,7 +223,7 @@ func TestLateralMovementDetection(t *testing.T) {
 
 	// The kill chain: lateral movement should be fully reconstructed.
 	lmCount := 0
-	for row := range output.Facts("lateral_movement", 4) {
+	for row, _ := range output.Facts(context.Background(), "lateral_movement", 4) {
 		t.Logf("LATERAL MOVEMENT: user=%s src=%s target=%s path=%s",
 			row[0], row[1], row[2], row[3])
 		lmCount++
@@ -234,7 +234,7 @@ func TestLateralMovementDetection(t *testing.T) {
 
 	// The lateral movement should also be flagged as elevated.
 	elmCount := 0
-	for row := range output.Facts("elevated_lateral_movement", 4) {
+	for row, _ := range output.Facts(context.Background(), "elevated_lateral_movement", 4) {
 		t.Logf("ELEVATED LATERAL MOVEMENT: user=%s src=%s target=%s path=%s",
 			row[0], row[1], row[2], row[3])
 		elmCount++
@@ -245,7 +245,7 @@ func TestLateralMovementDetection(t *testing.T) {
 
 	// Corroboration: share drop should match Sysmon file-create.
 	cdCount := 0
-	for row := range output.Facts("confirmed_drop", 4) {
+	for row, _ := range output.Facts(context.Background(), "confirmed_drop", 4) {
 		t.Logf("CONFIRMED DROP: user=%s host=%s share_path=%s disk_path=%s",
 			row[0], row[1], row[2], row[3])
 		cdCount++

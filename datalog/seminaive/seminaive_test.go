@@ -39,7 +39,7 @@ func TestFactPassthrough(t *testing.T) {
 
 	// Input facts should still be present.
 	count := 0
-	for range output.Facts("parent", 2) {
+	for range output.Facts(context.Background(), "parent", 2) {
 		count++
 	}
 	if count != 2 {
@@ -68,7 +68,7 @@ func TestSimpleRule(t *testing.T) {
 	}
 
 	var results []string
-	for row := range output.Facts("grandparent", 2) {
+	for row, _ := range output.Facts(context.Background(), "grandparent", 2) {
 		results = append(results, string(row[0].(datalog.String))+","+string(row[1].(datalog.String)))
 	}
 	if len(results) != 1 || results[0] != "tom,ann" {
@@ -101,7 +101,7 @@ func TestRecursiveRule(t *testing.T) {
 	}
 
 	count := 0
-	for range output.Facts("ancestor", 2) {
+	for range output.Facts(context.Background(), "ancestor", 2) {
 		count++
 	}
 	// tom->bob, tom->ann, tom->pat, bob->ann, bob->pat, ann->pat = 6
@@ -153,7 +153,7 @@ func TestQuery(t *testing.T) {
 
 	// Query ancestors of tom.
 	var results []string
-	for row := range output.Query("ancestor", datalog.String("tom"), datalog.Variable("X")) {
+	for row, _ := range output.Query(context.Background(), "ancestor", datalog.String("tom"), datalog.Variable("X")) {
 		results = append(results, string(row[1].(datalog.String)))
 	}
 	slices.Sort(results)
@@ -190,7 +190,7 @@ func TestNegation(t *testing.T) {
 	}
 
 	count := 0
-	for range output.Facts("unreachable", 2) {
+	for range output.Facts(context.Background(), "unreachable", 2) {
 		count++
 	}
 	// a->c, b->a, b->c, c->a, c->b = 5 unreachable pairs
@@ -222,7 +222,7 @@ func TestArithmetic(t *testing.T) {
 	}
 
 	count := 0
-	for row := range output.Facts("sum_val", 3) {
+	for row, _ := range output.Facts(context.Background(), "sum_val", 3) {
 		r := int64(row[2].(datalog.Integer))
 		if r != 13 {
 			t.Errorf("expected sum 13, got %d", r)
@@ -343,7 +343,7 @@ func TestIsFloatMod(t *testing.T) {
 				t.Fatal(err)
 			}
 			count := 0
-			for row := range output.Facts("r", 1) {
+			for row, _ := range output.Facts(context.Background(), "r", 1) {
 				var got float64
 				switch v := row[0].(type) {
 				case datalog.Float:
@@ -385,7 +385,7 @@ func TestIsIntModUnchanged(t *testing.T) {
 		t.Fatal(err)
 	}
 	count := 0
-	for row := range output.Facts("r", 1) {
+	for row, _ := range output.Facts(context.Background(), "r", 1) {
 		got, ok := row[0].(datalog.Integer)
 		if !ok {
 			t.Fatalf("expected Integer result, got %T: %v", row[0], row[0])
@@ -423,7 +423,7 @@ func TestStringContains(t *testing.T) {
 	}
 
 	count := 0
-	for range output.Facts("has_hello", 1) {
+	for range output.Facts(context.Background(), "has_hello", 1) {
 		count++
 	}
 	if count != 1 {
@@ -463,7 +463,7 @@ func TestStringConstraintBuiltins(t *testing.T) {
 				t.Fatal(err)
 			}
 			var got []string
-			for row := range output.Facts("hit", 1) {
+			for row, _ := range output.Facts(context.Background(), "hit", 1) {
 				got = append(got, string(row[0].(datalog.String)))
 			}
 			if len(got) != 1 || got[0] != c.wantHit {
@@ -530,7 +530,7 @@ func TestConstraintBuiltinsStratifyAndReorderAsBefore(t *testing.T) {
 		t.Fatal(err)
 	}
 	count := 0
-	for range output.Facts("flagged", 1) {
+	for range output.Facts(context.Background(), "flagged", 1) {
 		count++
 	}
 	if count != 1 {
@@ -561,7 +561,7 @@ func TestAggregateCount(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	for row := range output.Query("out_degree", datalog.String("a"), datalog.Variable("N")) {
+	for row, _ := range output.Query(context.Background(), "out_degree", datalog.String("a"), datalog.Variable("N")) {
 		n := int64(row[1].(datalog.Integer))
 		if n != 2 {
 			t.Errorf("expected out_degree(a) = 2, got %d", n)
@@ -592,7 +592,7 @@ func TestAggregateSum(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	for row := range output.Query("total", datalog.String("alice"), datalog.Variable("T")) {
+	for row, _ := range output.Query(context.Background(), "total", datalog.String("alice"), datalog.Variable("T")) {
 		total := int64(row[1].(datalog.Integer))
 		if total != 30 {
 			t.Errorf("expected total(alice) = 30, got %d", total)
@@ -623,13 +623,13 @@ func TestAggregateMin(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	for row := range output.Query("lowest", datalog.String("alice"), datalog.Variable("M")) {
+	for row, _ := range output.Query(context.Background(), "lowest", datalog.String("alice"), datalog.Variable("M")) {
 		m := int64(row[1].(datalog.Integer))
 		if m != 10 {
 			t.Errorf("expected lowest(alice) = 10, got %d", m)
 		}
 	}
-	for row := range output.Query("lowest", datalog.String("bob"), datalog.Variable("M")) {
+	for row, _ := range output.Query(context.Background(), "lowest", datalog.String("bob"), datalog.Variable("M")) {
 		m := int64(row[1].(datalog.Integer))
 		if m != 15 {
 			t.Errorf("expected lowest(bob) = 15, got %d", m)
@@ -660,13 +660,13 @@ func TestAggregateMax(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	for row := range output.Query("highest", datalog.String("alice"), datalog.Variable("M")) {
+	for row, _ := range output.Query(context.Background(), "highest", datalog.String("alice"), datalog.Variable("M")) {
 		m := int64(row[1].(datalog.Integer))
 		if m != 20 {
 			t.Errorf("expected highest(alice) = 20, got %d", m)
 		}
 	}
-	for row := range output.Query("highest", datalog.String("bob"), datalog.Variable("M")) {
+	for row, _ := range output.Query(context.Background(), "highest", datalog.String("bob"), datalog.Variable("M")) {
 		m := int64(row[1].(datalog.Integer))
 		if m != 15 {
 			t.Errorf("expected highest(bob) = 15, got %d", m)
@@ -706,7 +706,7 @@ func TestRulesetFacts(t *testing.T) {
 	}
 
 	count := 0
-	for range output.Facts("grandparent", 2) {
+	for range output.Facts(context.Background(), "grandparent", 2) {
 		count++
 	}
 	if count != 1 {
@@ -865,7 +865,7 @@ func TestAggregateCrossProductBackground(t *testing.T) {
 	}
 
 	found := false
-	for row := range output.Query("total", datalog.Variable("S")) {
+	for row, _ := range output.Query(context.Background(), "total", datalog.Variable("S")) {
 		found = true
 		got := int64(row[0].(datalog.Integer))
 		want := int64(n * n * n)
@@ -1006,7 +1006,7 @@ func TestParseAndTransform(t *testing.T) {
 	}
 
 	count := 0
-	for range output.Facts("child", 2) {
+	for range output.Facts(context.Background(), "child", 2) {
 		count++
 	}
 	if count != 1 {
@@ -1049,13 +1049,13 @@ func TestBuiltin(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	for row := range output.Query("doubled", datalog.String("x"), datalog.Variable("D")) {
+	for row, _ := range output.Query(context.Background(), "doubled", datalog.String("x"), datalog.Variable("D")) {
 		d := int64(row[1].(datalog.Integer))
 		if d != 10 {
 			t.Errorf("expected doubled(x) = 10, got %d", d)
 		}
 	}
-	for row := range output.Query("doubled", datalog.String("y"), datalog.Variable("D")) {
+	for row, _ := range output.Query(context.Background(), "doubled", datalog.String("y"), datalog.Variable("D")) {
 		d := int64(row[1].(datalog.Integer))
 		if d != 20 {
 			t.Errorf("expected doubled(y) = 20, got %d", d)
@@ -1063,7 +1063,7 @@ func TestBuiltin(t *testing.T) {
 	}
 
 	count := 0
-	for range output.Facts("doubled", 2) {
+	for range output.Facts(context.Background(), "doubled", 2) {
 		count++
 	}
 	if count != 2 {
@@ -1109,7 +1109,7 @@ func TestBuiltinWithAggregates(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	for row := range output.Facts("total", 1) {
+	for row, _ := range output.Facts(context.Background(), "total", 1) {
 		s := int64(row[0].(datalog.Integer))
 		if s != -10 {
 			t.Errorf("expected total = -10, got %d", s)
@@ -1144,13 +1144,13 @@ func TestTimeDiff(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	for row := range output.Query("diff", datalog.String("a"), datalog.String("b"), datalog.Variable("D")) {
+	for row, _ := range output.Query(context.Background(), "diff", datalog.String("a"), datalog.String("b"), datalog.Variable("D")) {
 		d := int64(row[2].(datalog.Integer))
 		if d != 3600 {
 			t.Errorf("expected diff(a, b) = 3600, got %d", d)
 		}
 	}
-	for row := range output.Query("diff", datalog.String("b"), datalog.String("a"), datalog.Variable("D")) {
+	for row, _ := range output.Query(context.Background(), "diff", datalog.String("b"), datalog.String("a"), datalog.Variable("D")) {
 		d := int64(row[2].(datalog.Integer))
 		if d != -3600 {
 			t.Errorf("expected diff(b, a) = -3600, got %d", d)
@@ -1185,7 +1185,7 @@ func TestTimeDiffEpoch(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	for row := range output.Query("delta", datalog.String("a"), datalog.String("b"), datalog.Variable("D")) {
+	for row, _ := range output.Query(context.Background(), "delta", datalog.String("a"), datalog.String("b"), datalog.Variable("D")) {
 		d := int64(row[2].(datalog.Integer))
 		if d != 60 {
 			t.Errorf("expected delta(a, b) = 60, got %d", d)
@@ -1444,7 +1444,7 @@ func TestExternalPredicate(t *testing.T) {
 	}
 
 	var results []string
-	for row := range output.Facts("threat", 3) {
+	for row, _ := range output.Facts(context.Background(), "threat", 3) {
 		host := string(row[0].(datalog.String))
 		cat := string(row[2].(datalog.String))
 		results = append(results, host+":"+cat)
@@ -1598,7 +1598,7 @@ func TestExternalPredicateNegation(t *testing.T) {
 	}
 
 	var results []string
-	for row := range output.Facts("allowed", 1) {
+	for row, _ := range output.Facts(context.Background(), "allowed", 1) {
 		results = append(results, string(row[0].(datalog.String)))
 	}
 	slices.Sort(results)
@@ -1651,7 +1651,7 @@ func TestExternalPredicateOnlyBody(t *testing.T) {
 	}
 
 	count := 0
-	for range output.Facts("result", 2) {
+	for range output.Facts(context.Background(), "result", 2) {
 		count++
 	}
 	if count != 2 {
@@ -1718,7 +1718,7 @@ func TestExternalPredicateDerivedAnchor(t *testing.T) {
 	}
 
 	var results []string
-	for row := range output.Facts("r", 1) {
+	for row, _ := range output.Facts(context.Background(), "r", 1) {
 		results = append(results, string(row[0].(datalog.String)))
 	}
 	slices.Sort(results)
@@ -1787,7 +1787,7 @@ func TestExternalPredicateEDBAnchorStillPushesDown(t *testing.T) {
 	}
 
 	var results []string
-	for row := range output.Facts("r", 1) {
+	for row, _ := range output.Facts(context.Background(), "r", 1) {
 		results = append(results, string(row[0].(datalog.String)))
 	}
 	slices.Sort(results)
@@ -1855,7 +1855,7 @@ func TestExternalPredicateMixedEDBAndIDBAnchor(t *testing.T) {
 	}
 
 	var results []string
-	for row := range output.Facts("r", 1) {
+	for row, _ := range output.Facts(context.Background(), "r", 1) {
 		results = append(results, string(row[0].(datalog.String)))
 	}
 	slices.Sort(results)
@@ -1931,10 +1931,10 @@ func TestExternalPredicateUnconstrainedOccurrenceVetoesPushdown(t *testing.T) {
 	}
 
 	var admins, everyone []string
-	for row := range output.Facts("admin", 1) {
+	for row, _ := range output.Facts(context.Background(), "admin", 1) {
 		admins = append(admins, string(row[0].(datalog.String)))
 	}
-	for row := range output.Facts("everyone", 1) {
+	for row, _ := range output.Facts(context.Background(), "everyone", 1) {
 		everyone = append(everyone, string(row[0].(datalog.String)))
 	}
 	slices.Sort(admins)
@@ -2001,7 +2001,7 @@ func TestExternalPredicateEmptyAnchorDoesNotVetoUnrelatedPosition(t *testing.T) 
 	}
 
 	var everyone []string
-	for row := range output.Facts("everyone", 1) {
+	for row, _ := range output.Facts(context.Background(), "everyone", 1) {
 		everyone = append(everyone, string(row[0].(datalog.String)))
 	}
 	slices.Sort(everyone)
@@ -2010,7 +2010,7 @@ func TestExternalPredicateEmptyAnchorDoesNotVetoUnrelatedPosition(t *testing.T) 
 	}
 
 	var flagged []string
-	for row := range output.Facts("flagged", 1) {
+	for row, _ := range output.Facts(context.Background(), "flagged", 1) {
 		flagged = append(flagged, string(row[0].(datalog.String)))
 	}
 	if len(flagged) != 0 {
@@ -2055,7 +2055,7 @@ func TestExternalGoIntNormalizesAndJoins(t *testing.T) {
 	}
 
 	var results []string
-	for row := range output.Facts("matched", 1) {
+	for row, _ := range output.Facts(context.Background(), "matched", 1) {
 		results = append(results, string(row[0].(datalog.String)))
 	}
 	expected := []string{"alice"}
@@ -2065,7 +2065,7 @@ func TestExternalGoIntNormalizesAndJoins(t *testing.T) {
 
 	// Facts() must not panic walking the "score" external facts themselves.
 	count := 0
-	for range output.Facts("score", 2) {
+	for range output.Facts(context.Background(), "score", 2) {
 		count++
 	}
 	if count != 2 {
@@ -2127,7 +2127,7 @@ func TestExternalUint64LargeValue(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	var got []datalog.Constant
-	for row := range out.Facts("huge", 2) {
+	for row, _ := range out.Facts(context.Background(), "huge", 2) {
 		got = append(got, row[1])
 	}
 	if len(got) != 1 || got[0] != datalog.Uint(want) {
@@ -2167,7 +2167,7 @@ func TestBuiltinGoIntNormalizesAndJoins(t *testing.T) {
 	}
 
 	var results []string
-	for row := range output.Facts("matched", 1) {
+	for row, _ := range output.Facts(context.Background(), "matched", 1) {
 		results = append(results, string(row[0].(datalog.String)))
 	}
 	expected := []string{"x"}
@@ -2177,7 +2177,7 @@ func TestBuiltinGoIntNormalizesAndJoins(t *testing.T) {
 
 	// Facts() must not panic walking the "derived" facts themselves.
 	count := 0
-	for range output.Facts("derived", 2) {
+	for range output.Facts(context.Background(), "derived", 2) {
 		count++
 	}
 	if count != 1 {
@@ -2238,7 +2238,7 @@ func TestBuiltinUint64LargeValue(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	var got []datalog.Constant
-	for row := range out.Facts("huge", 2) {
+	for row, _ := range out.Facts(context.Background(), "huge", 2) {
 		got = append(got, row[1])
 	}
 	if len(got) != 1 || got[0] != datalog.Uint(want) {
@@ -2348,7 +2348,7 @@ func TestStageTwoAcceptsStageOneDocOnlyRuleHeadDeclarations(t *testing.T) {
 	}
 
 	var results []string
-	for row := range output.Facts("ancestor", 2) {
+	for row, _ := range output.Facts(context.Background(), "ancestor", 2) {
 		results = append(results, string(row[0].(datalog.String))+","+string(row[1].(datalog.String)))
 	}
 	if len(results) != 1 || results[0] != "tom,ann" {

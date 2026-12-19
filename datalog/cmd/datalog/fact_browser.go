@@ -87,7 +87,11 @@ func (wb *workbench) handleFacts(w http.ResponseWriter, r *http.Request) {
 	}
 	var page [][]html.Content
 	i := 0
-	for row := range db.Facts(name, arity) {
+	for row, err := range db.Facts(r.Context(), name, arity) {
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
 		if i >= offset && len(page) < factsPageSize {
 			page = append(page, renderFactRow(name, arity, row, showWhy))
 			if countedTotal && len(page) == factsPageSize {

@@ -82,14 +82,24 @@ func cmdList(r *repl, _ string) error {
 		pred  string
 		arity int
 	}
-	counts := map[predArity]int{}
+	counts := map[predArity]int64{}
 	db, err := r.buildDB()
 	if err != nil {
 		return err
 	}
+	cdb, hasCount := db.(datalog.CountedDatabase)
 	for pred, arity := range db.Predicates() {
 		key := predArity{pred, arity}
-		for range db.Facts(pred, arity) {
+		if hasCount {
+			if n := cdb.FactCount(pred, arity); n >= 0 {
+				counts[key] = n
+				continue
+			}
+		}
+		for _, err := range db.Facts(context.Background(), pred, arity) {
+			if err != nil {
+				return err
+			}
 			counts[key]++
 		}
 	}
@@ -143,7 +153,10 @@ func cmdFacts(r *repl, args string) error {
 		return err
 	}
 	count := 0
-	for row := range db.Facts(pred, arity) {
+	for row, err := range db.Facts(context.Background(), pred, arity) {
+		if err != nil {
+			return err
+		}
 		fmt.Fprintf(r.out, "  %s(%s)\n", pred, formatTerms(row))
 		count++
 	}

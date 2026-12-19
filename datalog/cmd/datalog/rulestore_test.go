@@ -641,11 +641,11 @@ func TestImportMordorExampleAndLoadViaRulesDir(t *testing.T) {
 		{"lateral_movement", 4},
 	} {
 		nFile := 0
-		for range dbFile.Facts(pa.name, pa.arity) {
+		for range dbFile.Facts(context.Background(), pa.name, pa.arity) {
 			nFile++
 		}
 		nDir := 0
-		for range dbDir.Facts(pa.name, pa.arity) {
+		for range dbDir.Facts(context.Background(), pa.name, pa.arity) {
 			nDir++
 		}
 		if nFile == 0 {

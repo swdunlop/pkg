@@ -59,7 +59,7 @@ func BenchmarkJSONEachExtraction(b *testing.B) {
 			b.Fatal(err)
 		}
 		count := 0
-		for range output.Facts("tag", 2) {
+		for range output.Facts(context.Background(), "tag", 2) {
 			count++
 		}
 		// tag(D, T) is a set keyed by (D, T): every item in a doc shares the

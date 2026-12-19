@@ -1,6 +1,7 @@
 package jsonfacts_test
 
 import (
+	"context"
 	"compress/gzip"
 	"os"
 	"path/filepath"
@@ -54,7 +55,7 @@ func TestGzipSource(t *testing.T) {
 		t.Fatal(err)
 	}
 	count := 0
-	for range db.Facts("person", 2) {
+	for range db.Facts(context.Background(), "person", 2) {
 		count++
 	}
 	if count != 2 {

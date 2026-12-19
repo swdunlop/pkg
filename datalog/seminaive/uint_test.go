@@ -79,7 +79,7 @@ func TestUint64ConstantsAndOperations(t *testing.T) {
 
 	// small_match: Uint(42) joins with Integer literal 42.
 	var small []string
-	for row := range out.Facts("small_match", 1) {
+	for row, _ := range out.Facts(context.Background(), "small_match", 1) {
 		small = append(small, string(row[0].(datalog.String)))
 	}
 	if len(small) != 1 || small[0] != "/a" {
@@ -88,7 +88,7 @@ func TestUint64ConstantsAndOperations(t *testing.T) {
 
 	// max_match: parsed uint64 literal matches Uint(MaxUint64).
 	var maxm []string
-	for row := range out.Facts("max_match", 1) {
+	for row, _ := range out.Facts(context.Background(), "max_match", 1) {
 		maxm = append(maxm, string(row[0].(datalog.String)))
 	}
 	if len(maxm) != 1 || maxm[0] != "/d" {
@@ -97,7 +97,7 @@ func TestUint64ConstantsAndOperations(t *testing.T) {
 
 	// above_int64: exact comparison against MaxInt64.
 	gotAbove := map[string]datalog.Constant{}
-	for row := range out.Facts("above_int64", 2) {
+	for row, _ := range out.Facts(context.Background(), "above_int64", 2) {
 		gotAbove[string(row[0].(datalog.String))] = row[1]
 	}
 	if len(gotAbove) != 3 || gotAbove["/b"] != datalog.Uint(bigA) || gotAbove["/c"] != datalog.Uint(bigB) || gotAbove["/d"] != datalog.Uint(bigC) {
@@ -106,7 +106,7 @@ func TestUint64ConstantsAndOperations(t *testing.T) {
 
 	// delta: exact uint64 subtraction.
 	gotDelta := map[string]int64{}
-	for row := range out.Facts("delta", 2) {
+	for row, _ := range out.Facts(context.Background(), "delta", 2) {
 		gotDelta[string(row[0].(datalog.String))] = int64(row[1].(datalog.Integer))
 	}
 	if gotDelta["/c"] != 10 || gotDelta["/d"] != 0 || len(gotDelta) != 2 {
@@ -114,12 +114,12 @@ func TestUint64ConstantsAndOperations(t *testing.T) {
 	}
 
 	// min / max aggregates preserve exact uint64 / int64 values.
-	for row := range out.Facts("max_inode", 1) {
+	for row, _ := range out.Facts(context.Background(), "max_inode", 1) {
 		if row[0] != datalog.Uint(bigC) {
 			t.Fatalf("max_inode = %T(%v), want Uint(%d)", row[0], row[0], bigC)
 		}
 	}
-	for row := range out.Facts("min_inode", 1) {
+	for row, _ := range out.Facts(context.Background(), "min_inode", 1) {
 		if row[0] != datalog.Integer(42) {
 			t.Fatalf("min_inode = %T(%v), want Integer(42)", row[0], row[0])
 		}
@@ -265,7 +265,7 @@ func TestUint64ArithmeticAndAggSumEdgeCases(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := map[string]datalog.Constant{}
-	for row := range out.Facts("s", 2) {
+	for row, _ := range out.Facts(context.Background(), "s", 2) {
 		got[string(row[0].(datalog.String))] = row[1]
 	}
 	if got["u_plus_i"] != datalog.Uint(big+5) {

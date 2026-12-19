@@ -73,7 +73,7 @@ func TestProvenanceAggregateSumUnderCap(t *testing.T) {
 		w := int64(bf.Fact.Terms[1].(datalog.Integer))
 		seenWeights[w] = true
 		found := false
-		for row := range input.Facts("indicator", 2) {
+		for row, _ := range input.Facts(context.Background(), "indicator", 2) {
 			if row[0].(datalog.String) == bf.Fact.Terms[0].(datalog.String) &&
 				int64(row[1].(datalog.Integer)) == w {
 				found = true
@@ -233,7 +233,7 @@ func TestProvenanceAggregateDisabledNoOp(t *testing.T) {
 		t.Fatal(err)
 	}
 	var found bool
-	for row := range output.Facts("concern", 2) {
+	for row, _ := range output.Facts(context.Background(), "concern", 2) {
 		if row[0].(datalog.String) == "ws01" && int64(row[1].(datalog.Integer)) == 10 {
 			found = true
 		}
@@ -270,7 +270,7 @@ func TestProvenanceAggregateDeterministicAcrossTransforms(t *testing.T) {
 			t.Fatal(err)
 		}
 		var head datalog.Fact
-		for row := range output.Facts("concern", 2) {
+		for row, _ := range output.Facts(context.Background(), "concern", 2) {
 			head = datalog.Fact{Name: "concern", Terms: row}
 		}
 		d, ok := prov.Explain(head)

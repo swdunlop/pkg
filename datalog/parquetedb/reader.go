@@ -332,23 +332,13 @@ func (db *Database) Declarations() iter.Seq[datalog.Declaration] {
 }
 
 // Facts implements datalog.Database by executing an unconstrained pushdown scan.
-func (db *Database) Facts(pred string, arity int) iter.Seq[[]datalog.Constant] {
-	return func(yield func([]datalog.Constant) bool) {
-		q := datalog.PushdownQuery{Predicate: pred, Arity: arity}
-		for row, err := range db.QueryPushdown(context.Background(), q) {
-			if err != nil {
-				return
-			}
-			if !yield(row) {
-				return
-			}
-		}
-	}
+func (db *Database) Facts(ctx context.Context, pred string, arity int) iter.Seq2[[]datalog.Constant, error] {
+	return db.QueryPushdown(ctx, datalog.PushdownQuery{Predicate: pred, Arity: arity})
 }
 
 // Query implements datalog.Database, translating constant terms into pushdown
-// bounds and wildcard/anonymous variables into unprojected columns where safe.
-func (db *Database) Query(pred string, terms ...datalog.Term) iter.Seq[[]datalog.Constant] {
+// bounds. Variables act as independent wildcards.
+func (db *Database) Query(ctx context.Context, pred string, terms ...datalog.Term) iter.Seq2[[]datalog.Constant, error] {
 	q := datalog.PushdownQuery{
 		Predicate: pred,
 		Arity:     len(terms),
@@ -361,16 +351,7 @@ func (db *Database) Query(pred string, terms ...datalog.Term) iter.Seq[[]datalog
 			})
 		}
 	}
-	return func(yield func([]datalog.Constant) bool) {
-		for row, err := range db.QueryPushdown(context.Background(), q) {
-			if err != nil {
-				return
-			}
-			if !yield(row) {
-				return
-			}
-		}
-	}
+	return db.QueryPushdown(ctx, q)
 }
 
 // FactCount implements datalog.CountedDatabase in O(1) from Parquet footers

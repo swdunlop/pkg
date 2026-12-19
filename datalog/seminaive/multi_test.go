@@ -69,7 +69,7 @@ func TestMultiBuiltinFanOut(t *testing.T) {
 		datalog.Fact{Name: "task", Terms: []datalog.Constant{datalog.String("b"), datalog.Integer(1)}},
 	)
 	var got []string
-	for row := range output.Facts("slot", 2) {
+	for row, _ := range output.Facts(context.Background(), "slot", 2) {
 		got = append(got, row[0].String()+":"+row[1].String())
 	}
 	sort.Strings(got)
@@ -91,7 +91,7 @@ func TestMultiBuiltinTwoOutputs(t *testing.T) {
 		datalog.Fact{Name: "csv", Terms: []datalog.Constant{datalog.String("x,y")}},
 	)
 	var got []string
-	for row := range output.Facts("part", 2) {
+	for row, _ := range output.Facts(context.Background(), "part", 2) {
 		got = append(got, row[0].String()+"="+row[1].String())
 	}
 	sort.Strings(got)
@@ -108,7 +108,7 @@ func TestMultiBuiltinConstantOutputFilters(t *testing.T) {
 		datalog.Fact{Name: "task", Terms: []datalog.Constant{datalog.String("b"), datalog.Integer(1)}},
 	)
 	var got []string
-	for row := range output.Facts("has_two", 1) {
+	for row, _ := range output.Facts(context.Background(), "has_two", 1) {
 		got = append(got, row[0].String())
 	}
 	if len(got) != 1 || got[0] != `"a"` {
@@ -127,7 +127,7 @@ func TestMultiBuiltinBoundOutputEquality(t *testing.T) {
 		datalog.Fact{Name: "key", Terms: []datalog.Constant{datalog.Integer(5)}},
 	)
 	var got []string
-	for row := range output.Facts("ok", 2) {
+	for row, _ := range output.Facts(context.Background(), "ok", 2) {
 		got = append(got, row[0].String()+":"+row[1].String())
 	}
 	if len(got) != 1 || got[0] != `"a":1` {
@@ -154,7 +154,7 @@ func TestMultiBuiltinInQueryPath(t *testing.T) {
 		datalog.Fact{Name: "task", Terms: []datalog.Constant{datalog.String("a"), datalog.Integer(3)}},
 	)
 	var got []string
-	for row := range output.Facts("total", 2) {
+	for row, _ := range output.Facts(context.Background(), "total", 2) {
 		got = append(got, row[0].String()+":"+row[1].String())
 	}
 	if len(got) != 1 || got[0] != `"a":3` {
@@ -172,7 +172,7 @@ func TestMultiBuiltinRecursiveDelta(t *testing.T) {
 		datalog.Fact{Name: "seed", Terms: []datalog.Constant{datalog.Integer(3)}},
 	)
 	count := 0
-	for range output.Facts("down", 2) {
+	for range output.Facts(context.Background(), "down", 2) {
 		count++
 	}
 	// down(3,{0,1,2}), down(2,{0,1}), down(1,{0}) = 6 facts.

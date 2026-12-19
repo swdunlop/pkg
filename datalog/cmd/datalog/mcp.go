@@ -882,7 +882,10 @@ func countPredicates(db datalog.Database) []predicateCount {
 	counts := map[key]int{}
 	for name, arity := range db.Predicates() {
 		k := key{name, arity}
-		for range db.Facts(name, arity) {
+		for _, err := range db.Facts(context.Background(), name, arity) {
+			if err != nil {
+				break
+			}
 			counts[k]++
 		}
 	}
@@ -1326,7 +1329,10 @@ func (h *mcpHandlers) sampleFacts(in sampleFactsInput) (sampleFactsOutput, error
 
 	var out [][]any
 	truncated := false
-	for row := range db.Facts(in.Predicate, in.Arity) {
+	for row, err := range db.Facts(context.Background(), in.Predicate, in.Arity) {
+		if err != nil {
+			return sampleFactsOutput{}, err
+		}
 		if len(out) >= limit {
 			truncated = true
 			break

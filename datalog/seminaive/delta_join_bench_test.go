@@ -51,7 +51,7 @@ func runChainBenchmark(b *testing.B, n int, rules string) {
 			b.Fatal(err)
 		}
 		count := 0
-		for range output.Facts("reachable", 2) {
+		for range output.Facts(context.Background(), "reachable", 2) {
 			count++
 		}
 		if count != expected {

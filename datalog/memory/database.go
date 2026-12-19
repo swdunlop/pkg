@@ -1,6 +1,7 @@
 package memory
 
 import (
+	"context"
 	"iter"
 	"sort"
 	"sync"
@@ -68,21 +69,31 @@ func (db *Database) Declarations() iter.Seq[datalog.Declaration] {
 }
 
 // Facts iterates through ordered distinct facts for a given predicate.
-func (db *Database) Facts(pred string, arity int) iter.Seq[[]datalog.Constant] {
-	if db == nil || db.dict == nil {
-		return func(yield func([]datalog.Constant) bool) {}
-	}
-	predID, ok := db.dict.Has(pred)
-	if !ok {
-		return func(yield func([]datalog.Constant) bool) {}
-	}
-	return func(yield func([]datalog.Constant) bool) {
-		for _, fact := range db.facts.Get(predID, arity) {
-			row := make([]datalog.Constant, arity)
-			for i := range arity {
-				row[i] = db.dict.ResolveConstant(fact.Values[i])
+func (db *Database) Facts(ctx context.Context, pred string, arity int) iter.Seq2[[]datalog.Constant, error] {
+	return func(yield func([]datalog.Constant, error) bool) {
+		if err := ctx.Err(); err != nil {
+			yield(nil, err)
+			return
+		}
+		if db == nil || db.dict == nil {
+			return
+		}
+		predID, ok := db.dict.Has(pred)
+		if !ok {
+			return
+		}
+		for i, fact := range db.facts.Get(predID, arity) {
+			if i&4095 == 4095 {
+				if err := ctx.Err(); err != nil {
+					yield(nil, err)
+					return
+				}
 			}
-			if !yield(row) {
+			row := make([]datalog.Constant, arity)
+			for j := range arity {
+				row[j] = db.dict.ResolveConstant(fact.Values[j])
+			}
+			if !yield(row, nil) {
 				return
 			}
 		}
@@ -90,40 +101,50 @@ func (db *Database) Facts(pred string, arity int) iter.Seq[[]datalog.Constant] {
 }
 
 // Query iterates through facts in the database that match the predicate and terms.
-// Constants in terms must match exactly; Variables act as wildcards.
-func (db *Database) Query(pred string, terms ...datalog.Term) iter.Seq[[]datalog.Constant] {
-	if db == nil || db.dict == nil {
-		return func(yield func([]datalog.Constant) bool) {}
-	}
-	predID, ok := db.dict.Has(pred)
-	if !ok {
-		return func(yield func([]datalog.Constant) bool) {}
-	}
-	arity := len(terms)
-	if arity > interned.MaxFactArity {
-		// No fact can have this many terms (interned.MaxFactArity is the
-		// hard limit), so a query this wide can never match anything.
-		return func(yield func([]datalog.Constant) bool) {}
-	}
-
-	// Build bound set from constant positions.
-	var bs interned.BoundSet
-	for i, t := range terms {
-		if c, ok := t.(datalog.Constant); ok {
-			cID, has := db.dict.Has(interned.ConstantToAny(c))
-			if !has {
-				// Constant not in dict means no facts can match.
-				return func(yield func([]datalog.Constant) bool) {}
-			}
-			bs.Set(i, cID)
+// Constants in terms must match exactly; Variables act as independent wildcards.
+func (db *Database) Query(ctx context.Context, pred string, terms ...datalog.Term) iter.Seq2[[]datalog.Constant, error] {
+	return func(yield func([]datalog.Constant, error) bool) {
+		if err := ctx.Err(); err != nil {
+			yield(nil, err)
+			return
 		}
-	}
+		if db == nil || db.dict == nil {
+			return
+		}
+		predID, ok := db.dict.Has(pred)
+		if !ok {
+			return
+		}
+		arity := len(terms)
+		if arity > interned.MaxFactArity {
+			// No fact can have this many terms (interned.MaxFactArity is the
+			// hard limit), so a query this wide can never match anything.
+			return
+		}
 
-	return func(yield func([]datalog.Constant) bool) {
+		// Build bound set from constant positions.
+		var bs interned.BoundSet
+		for i, t := range terms {
+			if c, ok := t.(datalog.Constant); ok {
+				cID, has := db.dict.Has(interned.ConstantToAny(c))
+				if !has {
+					// Constant not in dict means no facts can match.
+					return
+				}
+				bs.Set(i, cID)
+			}
+		}
+
 		db.scanMu.Lock()
 		scan := db.facts.Scan(predID, arity, &bs)
 		db.scanMu.Unlock()
 		for i := range scan.Len() {
+			if i&4095 == 4095 {
+				if err := ctx.Err(); err != nil {
+					yield(nil, err)
+					return
+				}
+			}
 			fact := scan.Fact(i)
 			if !interned.MatchesBound(&bs, fact) {
 				continue
@@ -132,7 +153,7 @@ func (db *Database) Query(pred string, terms ...datalog.Term) iter.Seq[[]datalog
 			for j := range arity {
 				row[j] = db.dict.ResolveConstant(fact.Values[j])
 			}
-			if !yield(row) {
+			if !yield(row, nil) {
 				return
 			}
 		}

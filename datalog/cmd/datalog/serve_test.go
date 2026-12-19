@@ -106,7 +106,7 @@ func TestStartupEvaluatesRules(t *testing.T) {
 		t.Fatalf("derivedDB not populated at startup")
 	}
 	n := 0
-	for range wb.h.sess.derivedDB.Facts("smb_conn", 3) {
+	for range wb.h.sess.derivedDB.Facts(context.Background(), "smb_conn", 3) {
 		n++
 	}
 	if n == 0 {
@@ -145,7 +145,7 @@ func TestStartupEvaluatesRules_RulesDir(t *testing.T) {
 		t.Fatalf("derivedDB not populated at startup")
 	}
 	n := 0
-	for range wb.h.sess.derivedDB.Facts("smb_conn", 3) {
+	for range wb.h.sess.derivedDB.Facts(context.Background(), "smb_conn", 3) {
 		n++
 	}
 	if n == 0 {

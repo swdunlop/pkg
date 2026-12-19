@@ -211,7 +211,7 @@ func buildDataFS(t *testing.T, cfg *jsonfacts.Config) fstest.MapFS {
 // termSet collects the String() form of one column of a predicate.
 func termSet(db datalog.Database, pred string, arity, col int) map[string]int {
 	set := map[string]int{}
-	for row := range db.Facts(pred, arity) {
+	for row, _ := range db.Facts(context.Background(), pred, arity) {
 		set[row[col].String()]++
 	}
 	return set
@@ -238,7 +238,7 @@ func TestLoadSyntheticFacts(t *testing.T) {
 	}
 	for pred, want := range expected {
 		got := 0
-		for range db.Facts(pred, want.arity) {
+		for range db.Facts(context.Background(), pred, want.arity) {
 			got++
 		}
 		if got != want.count {
@@ -258,7 +258,7 @@ func TestLoadSyntheticFacts(t *testing.T) {
 		{"cidr_match", 2},              // internal 142.20/16 destinations
 	} {
 		count := 0
-		for range db.Facts(mc.pred, mc.arity) {
+		for range db.Facts(context.Background(), mc.pred, mc.arity) {
 			count++
 		}
 		t.Logf("%s/%d: %d facts", mc.pred, mc.arity, count)

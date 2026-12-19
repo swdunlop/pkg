@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -70,7 +71,7 @@ func TestReloadFromDisk_RulesEditBumpsRevisionAndReevaluates(t *testing.T) {
 		t.Fatal("derivedDB is nil after reload; auto re-evaluation did not run")
 	}
 	n := 0
-	for range db.Facts("busy", 2) {
+	for range db.Facts(context.Background(), "busy", 2) {
 		n++
 	}
 	if n != 1 {
@@ -292,7 +293,7 @@ func TestReloadFromDisk_SchemaEditSwapsAndBumps(t *testing.T) {
 	db := wb.h.sess.dataDB
 	wb.h.mu.Unlock()
 	n := 0
-	for range db.Facts("event", 3) {
+	for range db.Facts(context.Background(), "event", 3) {
 		n++
 	}
 	if n != 3 {

@@ -49,7 +49,7 @@ func BenchmarkAggregateGroupingLarge(b *testing.B) {
 			b.Fatal(err)
 		}
 		count := 0
-		for range output.Facts("dept_total", 3) {
+		for range output.Facts(context.Background(), "dept_total", 3) {
 			count++
 		}
 		if count != groups*7 {

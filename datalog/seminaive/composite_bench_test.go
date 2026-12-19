@@ -88,7 +88,7 @@ func runDetection(b *testing.B, input datalog.Database, tr datalog.Transformer) 
 			b.Fatal(err)
 		}
 		count := 0
-		for range output.Facts("suspicious", 1) {
+		for range output.Facts(context.Background(), "suspicious", 1) {
 			count++
 		}
 		if count == 0 {

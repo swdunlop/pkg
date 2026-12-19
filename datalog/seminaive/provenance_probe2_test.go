@@ -45,7 +45,7 @@ func TestProbeDetailSubFidelity(t *testing.T) {
 	for host, n := range cases {
 		var head datalog.Fact
 		out, _ := tr.Transform(context.Background(), input)
-		for row := range out.Facts("concern", 2) {
+		for row, _ := range out.Facts(context.Background(), "concern", 2) {
 			if row[0].(datalog.String) == datalog.String(host) {
 				head = datalog.Fact{Name: "concern", Terms: row}
 			}

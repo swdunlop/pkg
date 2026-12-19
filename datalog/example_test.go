@@ -57,7 +57,7 @@ func TestReadmeSimpleMapping(t *testing.T) {
 
 	// Filter should exclude pid=0.
 	count := 0
-	for range db.Facts("process", 3) {
+	for range db.Facts(context.Background(), "process", 3) {
 		count++
 	}
 	if count != 2 {
@@ -97,7 +97,7 @@ func TestReadmeImperativeMapping(t *testing.T) {
 	}
 
 	emailCount := 0
-	for range db.Facts("email", 3) {
+	for range db.Facts(context.Background(), "email", 3) {
 		emailCount++
 	}
 	if emailCount != 1 {
@@ -105,7 +105,7 @@ func TestReadmeImperativeMapping(t *testing.T) {
 	}
 
 	recipientCount := 0
-	for range db.Facts("email_to", 2) {
+	for range db.Facts(context.Background(), "email_to", 2) {
 		recipientCount++
 	}
 	if recipientCount != 2 {
@@ -113,7 +113,7 @@ func TestReadmeImperativeMapping(t *testing.T) {
 	}
 
 	// Verify ID linkage: email and email_to share ID #0.
-	for row := range db.Query("email", datalog.ID(0), datalog.Variable("S"), datalog.Variable("T")) {
+	for row, _ := range db.Query(context.Background(), "email", datalog.ID(0), datalog.Variable("S"), datalog.Variable("T")) {
 		if string(row[1].(datalog.String)) != "alice" {
 			t.Errorf("expected sender alice, got %s", row[1])
 		}
@@ -150,7 +150,7 @@ func TestReadmeRules(t *testing.T) {
 
 		// init should be ancestor of python (init->sshd->bash->python).
 		found := false
-		for row := range output.Query("descendant", datalog.String("init"), datalog.Variable("C")) {
+		for row, _ := range output.Query(context.Background(), "descendant", datalog.String("init"), datalog.Variable("C")) {
 			if string(row[1].(datalog.String)) == "python" {
 				found = true
 			}
@@ -177,7 +177,7 @@ func TestReadmeRules(t *testing.T) {
 		}
 
 		count := 0
-		for row := range output.Facts("unexpected", 2) {
+		for row, _ := range output.Facts(context.Background(), "unexpected", 2) {
 			if string(row[1].(datalog.String)) != "cmd.exe" {
 				t.Errorf("unexpected should only match cmd.exe, got %s", row[1])
 			}
@@ -205,7 +205,7 @@ func TestReadmeRules(t *testing.T) {
 		}
 
 		count := 0
-		for range output.Facts("large_transfer", 3) {
+		for range output.Facts(context.Background(), "large_transfer", 3) {
 			count++
 		}
 		if count != 2 {
@@ -229,7 +229,7 @@ func TestReadmeRules(t *testing.T) {
 		}
 
 		found := false
-		for row := range output.Facts("cost", 2) {
+		for row, _ := range output.Facts(context.Background(), "cost", 2) {
 			total := row[1]
 			// 100 * (1 + 0.1) = 110.0 (float because tax_rate is float)
 			switch v := total.(type) {
@@ -269,7 +269,7 @@ func TestReadmeRules(t *testing.T) {
 		}
 
 		counts := map[string]int64{}
-		for row := range output.Facts("alert_count", 2) {
+		for row, _ := range output.Facts(context.Background(), "alert_count", 2) {
 			sev := string(row[0].(datalog.String))
 			n := int64(row[1].(datalog.Integer))
 			counts[sev] = n
@@ -299,7 +299,7 @@ func TestReadmeRules(t *testing.T) {
 		}
 
 		var matched []string
-		for row := range output.Facts("matched", 1) {
+		for row, _ := range output.Facts(context.Background(), "matched", 1) {
 			matched = append(matched, string(row[0].(datalog.String)))
 		}
 		sort.Strings(matched)
@@ -355,7 +355,7 @@ func TestReadmeMatchers(t *testing.T) {
 
 	// With case_insensitive + windash, predicate is ci_wd_contains.
 	matchCount := 0
-	for range db.Facts("ci_wd_contains", 2) {
+	for range db.Facts(context.Background(), "ci_wd_contains", 2) {
 		matchCount++
 	}
 	if matchCount < 2 {
@@ -472,7 +472,7 @@ func TestReadmeProcessMonitoring(t *testing.T) {
 
 	// Verify: pid 300 (certutil) should be suspicious.
 	susCount := 0
-	for row := range output.Facts("suspicious", 3) {
+	for row, _ := range output.Facts(context.Background(), "suspicious", 3) {
 		pid := string(row[1].(datalog.String))
 		if pid != "300" {
 			t.Errorf("expected suspicious pid=300, got %s", pid)
@@ -485,7 +485,7 @@ func TestReadmeProcessMonitoring(t *testing.T) {
 
 	// Verify: ancestor(ws01, 100, 300) should exist (explorer -> cmd -> certutil).
 	found := false
-	for range output.Query("ancestor",
+	for range output.Query(context.Background(), "ancestor",
 		datalog.String("ws01"),
 		datalog.String("100"),
 		datalog.String("300"),
@@ -511,7 +511,7 @@ func TestReadmeQueryPatterns(t *testing.T) {
 
 	// README pattern: iterate all facts.
 	var pids []int64
-	for row := range db.Facts("suspicious", 2) {
+	for row, _ := range db.Facts(context.Background(), "suspicious", 2) {
 		pid := row[0].(datalog.Integer)
 		_ = row[1].(datalog.String) // cmd
 		pids = append(pids, int64(pid))
@@ -522,7 +522,7 @@ func TestReadmeQueryPatterns(t *testing.T) {
 
 	// README pattern: query with a constant PID.
 	found := false
-	for row := range db.Query("suspicious",
+	for row, _ := range db.Query(context.Background(), "suspicious",
 		datalog.Integer(1234),
 		datalog.Variable("Cmd"),
 	) {
@@ -607,7 +607,7 @@ func TestReadmeFullPipeline(t *testing.T) {
 	enc := jsonfacts.NewEncoder(&bytes.Buffer{}, slices.Collect(output.Declarations()))
 
 	var results []string
-	for row := range output.Query("suspicious", datalog.Variable("Pid"), datalog.Variable("Cmd")) {
+	for row, _ := range output.Query(context.Background(), "suspicious", datalog.Variable("Pid"), datalog.Variable("Cmd")) {
 		var buf bytes.Buffer
 		enc2 := jsonfacts.NewEncoder(&buf, slices.Collect(output.Declarations()))
 		if err := enc2.Encode("suspicious", row); err != nil {
@@ -700,7 +700,7 @@ map(value.attachments, (
 
 	// Should find the executable attachment.
 	exeCount := 0
-	for row := range output.Facts("executable_attachment", 3) {
+	for row, _ := range output.Facts(context.Background(), "executable_attachment", 3) {
 		fname := string(row[1].(datalog.String))
 		if fname != "payload.exe" {
 			t.Errorf("expected payload.exe, got %s", fname)
@@ -713,7 +713,7 @@ map(value.attachments, (
 
 	// Should detect broadcast (2 recipients + executable).
 	broadcastCount := 0
-	for row := range output.Facts("broadcast_executable", 3) {
+	for row, _ := range output.Facts(context.Background(), "broadcast_executable", 3) {
 		sender := string(row[0].(datalog.String))
 		if sender != "mallory" {
 			t.Errorf("expected sender mallory, got %s", sender)
@@ -739,7 +739,7 @@ func TestDatabaseExtend(t *testing.T) {
 
 	// Original should still have 1 fact.
 	origCount := 0
-	for range original.Facts("parent", 2) {
+	for range original.Facts(context.Background(), "parent", 2) {
 		origCount++
 	}
 	if origCount != 1 {
@@ -748,7 +748,7 @@ func TestDatabaseExtend(t *testing.T) {
 
 	// Extended should have 2 facts.
 	extCount := 0
-	for range extended.Facts("parent", 2) {
+	for range extended.Facts(context.Background(), "parent", 2) {
 		extCount++
 	}
 	if extCount != 2 {

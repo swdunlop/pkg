@@ -93,7 +93,7 @@ func TestFinBenchCycleQuery(t *testing.T) {
 	}
 
 	count := 0
-	for row := range output.Facts("cycle", 3) {
+	for row, _ := range output.Facts(context.Background(), "cycle", 3) {
 		owner := string(row[0].(datalog.String))
 		a1 := string(row[1].(datalog.String))
 		a2 := string(row[2].(datalog.String))

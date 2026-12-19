@@ -70,7 +70,7 @@ within_three(N, D) :- dist(N, D), D >= 2, D <= 3.
 	// Verify exact single winning distance per node (no superseded dist("d", 10)!).
 	got := map[string]int64{}
 	count := 0
-	for row := range out.Facts("dist", 2) {
+	for row, _ := range out.Facts(context.Background(), "dist", 2) {
 		count++
 		got[string(row[0].(datalog.String))] = int64(row[1].(datalog.Integer))
 	}
@@ -86,7 +86,7 @@ within_three(N, D) :- dist(N, D), D >= 2, D <= 3.
 
 	// Verify later stratum saw only final values.
 	wt := map[string]int64{}
-	for row := range out.Facts("within_three", 2) {
+	for row, _ := range out.Facts(context.Background(), "within_three", 2) {
 		wt[string(row[0].(datalog.String))] = int64(row[1].(datalog.Integer))
 	}
 	if len(wt) != 2 || wt["c"] != 2 || wt["d"] != 3 {
@@ -170,7 +170,7 @@ compromised(DstHost, Time) :-
 	}
 
 	got := map[string]string{}
-	for row := range out.Facts("compromised", 2) {
+	for row, _ := range out.Facts(context.Background(), "compromised", 2) {
 		got[string(row[0].(datalog.String))] = string(row[1].(datalog.String))
 	}
 	if got["ws01"] != "2026-12-18T01:00:00.000Z" ||
@@ -231,7 +231,7 @@ max_inode(H, Ino) :- raw_inode(H, Ino).
 
 	// entity_risk: c=100, b=70, a=35 (integer-normalized from 70.0 and 35.0!)
 	risks := map[string]datalog.Constant{}
-	for row := range out.Facts("entity_risk", 2) {
+	for row, _ := range out.Facts(context.Background(), "entity_risk", 2) {
 		risks[string(row[0].(datalog.String))] = row[1]
 	}
 	if risks["c"] != datalog.Integer(100) || risks["b"] != datalog.Integer(70) || risks["a"] != datalog.Integer(35) {
@@ -240,7 +240,7 @@ max_inode(H, Ino) :- raw_inode(H, Ino).
 
 	// host_alert: component-wise (max=5, min=01:00:00Z), null row ignored!
 	var alerts [][]datalog.Constant
-	for row := range out.Facts("host_alert", 3) {
+	for row, _ := range out.Facts(context.Background(), "host_alert", 3) {
 		alerts = append(alerts, row)
 	}
 	if len(alerts) != 1 || alerts[0][1] != datalog.Integer(5) || alerts[0][2] != datalog.String("2026-12-18T01:00:00Z") {
@@ -248,7 +248,7 @@ max_inode(H, Ino) :- raw_inode(H, Ino).
 	}
 
 	// max_inode: exact MaxUint64!
-	for row := range out.Facts("max_inode", 2) {
+	for row, _ := range out.Facts(context.Background(), "max_inode", 2) {
 		if row[1] != datalog.Uint(bigB) {
 			t.Fatalf("max_inode = %T(%v), want Uint(%d)", row[1], row[1], bigB)
 		}
@@ -421,7 +421,7 @@ report(K, V) :- best(K, V).
 			t.Fatal(err)
 		}
 		var vals []int64
-		for row := range out.Facts("report", 2) {
+		for row, _ := range out.Facts(context.Background(), "report", 2) {
 			vals = append(vals, int64(row[1].(datalog.Integer)))
 		}
 		if len(vals) != 1 || vals[0] != 3 {

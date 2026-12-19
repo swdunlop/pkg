@@ -23,7 +23,7 @@ import (
 func allFacts(db datalog.Database) []datalog.Fact {
 	var out []datalog.Fact
 	for pred, arity := range db.Predicates() {
-		for row := range db.Facts(pred, arity) {
+		for row, _ := range db.Facts(context.Background(), pred, arity) {
 			terms := make([]datalog.Constant, len(row))
 			copy(terms, row)
 			out = append(out, datalog.Fact{Name: pred, Terms: terms})
@@ -466,7 +466,7 @@ func replayOne(t *testing.T, opts []seminaive.Option, f datalog.Fact, d seminaiv
 	}
 
 	found := false
-	for row := range out.Facts(f.Name, len(f.Terms)) {
+	for row, _ := range out.Facts(context.Background(), f.Name, len(f.Terms)) {
 		if termsEqual(row, f.Terms) {
 			found = true
 			break
@@ -664,7 +664,7 @@ func TestDeterminismAggregateAcrossRepeatedTransforms(t *testing.T) {
 			t.Fatalf("transform: %v", err)
 		}
 		var head datalog.Fact
-		for row := range output.Facts("lo", 2) {
+		for row, _ := range output.Facts(context.Background(), "lo", 2) {
 			head = datalog.Fact{Name: "lo", Terms: row}
 		}
 		d, ok := prov.Explain(head)
@@ -1003,7 +1003,7 @@ func TestExplainTreeMaxNodesTruncates(t *testing.T) {
 		t.Fatalf("transform: %v", err)
 	}
 	var head datalog.Fact
-	for row := range output.Facts("concern", 2) {
+	for row, _ := range output.Facts(context.Background(), "concern", 2) {
 		head = datalog.Fact{Name: "concern", Terms: row}
 	}
 	tree, ok := prov.ExplainTree(head, seminaive.MaxNodes(3))

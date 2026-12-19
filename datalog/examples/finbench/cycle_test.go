@@ -60,7 +60,7 @@ func TestCycleDetection(t *testing.T) {
 
 	type cycle struct{ owner, a1, a2 string }
 	var results []cycle
-	for row := range output.Facts("cycle", 3) {
+	for row, _ := range output.Facts(context.Background(), "cycle", 3) {
 		results = append(results, cycle{
 			owner: string(row[0].(datalog.String)),
 			a1:    string(row[1].(datalog.String)),

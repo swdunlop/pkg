@@ -19,6 +19,7 @@ package jsonfacts_test
 // expr.AllowUndefinedVariables() anywhere in this package.
 
 import (
+	"context"
 	"strings"
 	"testing"
 
@@ -150,7 +151,7 @@ match_contains("cmd_contains", id, value.cmd, ["certutil", "bitsadmin"])`,
 	}
 
 	procCount := 0
-	for range db.Facts("proc", 2) {
+	for range db.Facts(context.Background(), "proc", 2) {
 		procCount++
 	}
 	if procCount != 2 {
@@ -158,7 +159,7 @@ match_contains("cmd_contains", id, value.cmd, ["certutil", "bitsadmin"])`,
 	}
 
 	matchCount := 0
-	for range db.Facts("cmd_contains", 2) {
+	for range db.Facts(context.Background(), "cmd_contains", 2) {
 		matchCount++
 	}
 	if matchCount != 1 {

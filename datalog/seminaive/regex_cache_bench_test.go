@@ -47,7 +47,7 @@ func TestRegexCacheBounded(t *testing.T) {
 		t.Fatal(err)
 	}
 	count := 0
-	for range output.Facts("match", 1) {
+	for range output.Facts(context.Background(), "match", 1) {
 		count++
 	}
 	if count != patterns {
@@ -84,7 +84,7 @@ func TestRegexCacheBounded(t *testing.T) {
 		t.Fatal(err)
 	}
 	count2 := 0
-	for range output2.Facts("rowmatch", 1) {
+	for range output2.Facts(context.Background(), "rowmatch", 1) {
 		count2++
 	}
 	if count2 != patterns {
@@ -124,7 +124,7 @@ func BenchmarkRegexMatchCacheHit(b *testing.B) {
 			b.Fatal(err)
 		}
 		count := 0
-		for range output.Facts("match", 1) {
+		for range output.Facts(context.Background(), "match", 1) {
 			count++
 		}
 		if count != 2000 {

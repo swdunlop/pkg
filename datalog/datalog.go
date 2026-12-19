@@ -23,13 +23,21 @@ func (Empty) Declarations() iter.Seq[Declaration] {
 }
 
 // Facts implements [Database] by yielding nothing.
-func (Empty) Facts(pred string, arity int) iter.Seq[[]Constant] {
-	return func(yield func([]Constant) bool) {}
+func (Empty) Facts(ctx context.Context, pred string, arity int) iter.Seq2[[]Constant, error] {
+	return func(yield func([]Constant, error) bool) {
+		if err := ctx.Err(); err != nil {
+			yield(nil, err)
+		}
+	}
 }
 
 // Query implements [Database] by matching nothing.
-func (Empty) Query(pred string, terms ...Term) iter.Seq[[]Constant] {
-	return func(yield func([]Constant) bool) {}
+func (Empty) Query(ctx context.Context, pred string, terms ...Term) iter.Seq2[[]Constant, error] {
+	return func(yield func([]Constant, error) bool) {
+		if err := ctx.Err(); err != nil {
+			yield(nil, err)
+		}
+	}
 }
 
 var _ Database = Empty{}
@@ -42,11 +50,15 @@ type Database interface {
 	// Declarations iterates through ordered distinct declarations of predicates.
 	Declarations() iter.Seq[Declaration]
 
-	// Facts iterates through ordered distinct facts for a given predicate.
-	Facts(pred string, arity int) iter.Seq[[]Constant]
+	// Facts iterates through ordered distinct facts for a given predicate,
+	// yielding a non-nil error and terminating iteration on I/O or context failure.
+	Facts(ctx context.Context, pred string, arity int) iter.Seq2[[]Constant, error]
 
-	// Query iterates through facts in the database that match the predicate and terms.
-	Query(pred string, terms ...Term) iter.Seq[[]Constant]
+	// Query iterates through facts in the database that match the predicate and terms,
+	// yielding a non-nil error and terminating iteration on I/O or context failure.
+	// Constants in terms must match exactly; Variables act as independent wildcards
+	// (repeated variable names do not enforce equality).
+	Query(ctx context.Context, pred string, terms ...Term) iter.Seq2[[]Constant, error]
 }
 
 // A Transformer derives a new database from an existing one.

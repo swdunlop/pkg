@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"context"
 	"encoding/binary"
+	"errors"
 	"math"
 	"os"
 	"path/filepath"
@@ -348,15 +349,32 @@ func TestConfigValidationAndDatabaseDirectMethodsAndLocalGlob(t *testing.T) {
 
 	// Direct Database.Query() and Database.Facts().
 	var qRows [][]datalog.Constant
-	for row := range db.Query("item", datalog.String("h2"), datalog.Variable("ID"), datalog.Variable("S"), datalog.String("beta")) {
+	for row, err := range db.Query(context.Background(), "item", datalog.String("h2"), datalog.Variable("ID"), datalog.Variable("S"), datalog.String("beta")) {
+		if err != nil {
+			t.Fatalf("Query() error: %v", err)
+		}
 		qRows = append(qRows, row)
 	}
 	if len(qRows) != 1 || qRows[0][1] != datalog.Integer(2) || qRows[0][2] != datalog.Float(3.5) {
 		t.Fatalf("Query() = %v", qRows)
 	}
 
+	// Cancelled context propagates an error from Facts and Query.
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	var gotCancelErr error
+	for _, err := range db.Facts(cancelCtx, "item", 4) {
+		gotCancelErr = err
+	}
+	if !errors.Is(gotCancelErr, context.Canceled) {
+		t.Fatalf("Facts(canceled) err = %v, want context.Canceled", gotCancelErr)
+	}
+
 	totalFacts := 0
-	for range db.Facts("item", 4) {
+	for _, err := range db.Facts(context.Background(), "item", 4) {
+		if err != nil {
+			t.Fatalf("Facts() error: %v", err)
+		}
 		totalFacts++
 	}
 	if totalFacts != 4 {
@@ -401,7 +419,7 @@ func TestConfigValidationAndDatabaseDirectMethodsAndLocalGlob(t *testing.T) {
 	}
 	defer zdb.Close()
 	zCount := 0
-	for range zdb.Facts("item", 3) {
+	for range zdb.Facts(context.Background(), "item", 3) {
 		zCount++
 	}
 	if zCount != 2 {

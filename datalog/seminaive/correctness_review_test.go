@@ -62,7 +62,7 @@ func TestRegexMatchValidConstantPatternStillCompilesAndFires(t *testing.T) {
 		t.Fatal(err)
 	}
 	found := false
-	for range output.Query("hit", datalog.Variable("X")) {
+	for range output.Query(context.Background(), "hit", datalog.Variable("X")) {
 		found = true
 	}
 	if !found {
@@ -92,7 +92,7 @@ func TestRegexMatchVariablePatternStillCompiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	found := false
-	for range output.Query("hit", datalog.Variable("V")) {
+	for range output.Query(context.Background(), "hit", datalog.Variable("V")) {
 		found = true
 	}
 	if !found {
@@ -209,7 +209,7 @@ func TestCorrectlySpelledCorrectArityBuiltinsStillCompileAndFire(t *testing.T) {
 		t.Fatal(err)
 	}
 	found := false
-	for row := range output.Query("out", datalog.Variable("V")) {
+	for row, _ := range output.Query(context.Background(), "out", datalog.Variable("V")) {
 		if row[0] == datalog.String("x") {
 			found = true
 		}
@@ -387,12 +387,12 @@ func TestOrdinaryDivisionAndMultiplicationStillWork(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for row := range output.Query("d", datalog.Variable("R")) {
+	for row, _ := range output.Query(context.Background(), "d", datalog.Variable("R")) {
 		if row[0] != datalog.Integer(25) {
 			t.Fatalf("expected d = 25, got %v", row[0])
 		}
 	}
-	for row := range output.Query("m", datalog.Variable("R")) {
+	for row, _ := range output.Query(context.Background(), "m", datalog.Variable("R")) {
 		if row[0] != datalog.Integer(300) {
 			t.Fatalf("expected m = 300, got %v", row[0])
 		}
@@ -451,7 +451,7 @@ func TestAtSignExternalNotRejectedAsUnknownBuiltin(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := 0
-	for range out.Facts("out", 2) {
+	for range out.Facts(context.Background(), "out", 2) {
 		got++
 	}
 	if got != 1 {

@@ -1,6 +1,7 @@
 package seminaive
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"sync"
@@ -504,7 +505,10 @@ func (p *Provenance) hasBaseFactInEDB(fact datalog.Fact) bool {
 	for i, c := range fact.Terms {
 		terms[i] = c
 	}
-	for range p.edbFallback.Query(fact.Name, terms...) {
+	for _, err := range p.edbFallback.Query(context.Background(), fact.Name, terms...) {
+		if err != nil {
+			return false
+		}
 		return true
 	}
 	return false

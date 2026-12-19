@@ -1,6 +1,7 @@
 package seminaive_test
 
 import (
+	"context"
 	"slices"
 	"testing"
 
@@ -24,7 +25,7 @@ func TestRepeatedVariableInAtom(t *testing.T) {
 	}
 	ints := func(output datalog.Database, pred string) []int64 {
 		var got []int64
-		for row := range output.Facts(pred, 1) {
+		for row, _ := range output.Facts(context.Background(), pred, 1) {
 			got = append(got, int64(row[0].(datalog.Integer)))
 		}
 		slices.Sort(got)

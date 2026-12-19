@@ -813,15 +813,15 @@ func (l *layeredDatabase) Predicates() iter.Seq2[string, int] {
 	}
 }
 
-func (l *layeredDatabase) Facts(pred string, arity int) iter.Seq[[]datalog.Constant] {
+func (l *layeredDatabase) Facts(ctx context.Context, pred string, arity int) iter.Seq2[[]datalog.Constant, error] {
 	pa := datalog.PredArity{Name: pred, Arity: arity}
 	if l.pureEDB[pa] {
-		return l.edb.Facts(pred, arity)
+		return l.edb.Facts(ctx, pred, arity)
 	}
 	if !l.mixedPreds[pa] {
-		return l.mem.Facts(pred, arity)
+		return l.mem.Facts(ctx, pred, arity)
 	}
-	return func(yield func([]datalog.Constant) bool) {
+	return func(yield func([]datalog.Constant, error) bool) {
 		seen := interned.NewDict()
 		seenSet := interned.NewInternedFactSet()
 		emit := func(row []datalog.Constant) bool {
@@ -833,14 +833,22 @@ func (l *layeredDatabase) Facts(pred string, arity int) iter.Seq[[]datalog.Const
 				}
 				seenSet.Add(ifact)
 			}
-			return yield(row)
+			return yield(row, nil)
 		}
-		for row := range l.edb.Facts(pred, arity) {
+		for row, err := range l.edb.Facts(ctx, pred, arity) {
+			if err != nil {
+				yield(nil, err)
+				return
+			}
 			if !emit(row) {
 				return
 			}
 		}
-		for row := range l.mem.Facts(pred, arity) {
+		for row, err := range l.mem.Facts(ctx, pred, arity) {
+			if err != nil {
+				yield(nil, err)
+				return
+			}
 			if !emit(row) {
 				return
 			}
@@ -848,15 +856,15 @@ func (l *layeredDatabase) Facts(pred string, arity int) iter.Seq[[]datalog.Const
 	}
 }
 
-func (l *layeredDatabase) Query(pred string, terms ...datalog.Term) iter.Seq[[]datalog.Constant] {
+func (l *layeredDatabase) Query(ctx context.Context, pred string, terms ...datalog.Term) iter.Seq2[[]datalog.Constant, error] {
 	pa := datalog.PredArity{Name: pred, Arity: len(terms)}
 	if l.pureEDB[pa] {
-		return l.edb.Query(pred, terms...)
+		return l.edb.Query(ctx, pred, terms...)
 	}
 	if !l.mixedPreds[pa] {
-		return l.mem.Query(pred, terms...)
+		return l.mem.Query(ctx, pred, terms...)
 	}
-	return func(yield func([]datalog.Constant) bool) {
+	return func(yield func([]datalog.Constant, error) bool) {
 		seen := interned.NewDict()
 		seenSet := interned.NewInternedFactSet()
 		emit := func(row []datalog.Constant) bool {
@@ -868,14 +876,22 @@ func (l *layeredDatabase) Query(pred string, terms ...datalog.Term) iter.Seq[[]d
 				}
 				seenSet.Add(ifact)
 			}
-			return yield(row)
+			return yield(row, nil)
 		}
-		for row := range l.edb.Query(pred, terms...) {
+		for row, err := range l.edb.Query(ctx, pred, terms...) {
+			if err != nil {
+				yield(nil, err)
+				return
+			}
 			if !emit(row) {
 				return
 			}
 		}
-		for row := range l.mem.Query(pred, terms...) {
+		for row, err := range l.mem.Query(ctx, pred, terms...) {
+			if err != nil {
+				yield(nil, err)
+				return
+			}
 			if !emit(row) {
 				return
 			}
@@ -890,11 +906,11 @@ func (l *layeredDatabase) QueryPushdown(ctx context.Context, q datalog.PushdownQ
 	}
 	if !l.mixedPreds[pa] {
 		return func(yield func([]datalog.Constant, error) bool) {
-			if err := ctx.Err(); err != nil {
-				yield(nil, err)
-				return
-			}
-			for row := range l.mem.Facts(q.Predicate, q.Arity) {
+			for row, err := range l.mem.Facts(ctx, q.Predicate, q.Arity) {
+				if err != nil {
+					yield(nil, err)
+					return
+				}
 				if matchPushdownRow(row, q) {
 					if !yield(row, nil) {
 						return
@@ -926,7 +942,11 @@ func (l *layeredDatabase) QueryPushdown(ctx context.Context, q datalog.PushdownQ
 				return
 			}
 		}
-		for row := range l.mem.Facts(q.Predicate, q.Arity) {
+		for row, err := range l.mem.Facts(ctx, q.Predicate, q.Arity) {
+			if err != nil {
+				yield(nil, err)
+				return
+			}
 			if matchPushdownRow(row, q) {
 				if !emit(row) {
 					return

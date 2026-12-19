@@ -63,7 +63,7 @@ func TestValidateDocOnlyTravelsToDownstreamWithDeclarations(t *testing.T) {
 		t.Fatalf("Transform: %v", err)
 	}
 	got := 0
-	for range out.Facts("hit", 1) {
+	for range out.Facts(context.Background(), "hit", 1) {
 		got++
 	}
 	if got != 1 {

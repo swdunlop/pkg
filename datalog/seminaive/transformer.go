@@ -257,7 +257,7 @@ func (t *transformer) Transform(ctx context.Context, input datalog.Database) (da
 		}
 		ps = t.initPushdownState(pdb)
 	} else {
-		dict, existing, decls, err = t.loadInput(input)
+		dict, existing, decls, err = t.loadInput(ctx, input)
 		if err != nil {
 			return nil, err
 		}
@@ -454,12 +454,15 @@ func (t *transformer) Transform(ctx context.Context, input datalog.Database) (da
 // loadInput reads facts from the input database into a dict and interned fact set.
 // When the input is already a memory.Database, it reuses the dict and clones the
 // facts directly via the interned.Memory hook, avoiding re-interning overhead.
-func (t *transformer) loadInput(input datalog.Database) (*interned.Dict, interned.InternedFactSet, []datalog.Declaration, error) {
+func (t *transformer) loadInput(ctx context.Context, input datalog.Database) (*interned.Dict, interned.InternedFactSet, []datalog.Declaration, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, interned.InternedFactSet{}, nil, err
+	}
 	// Fast path: reuse internals from a memory database.
 	if srcDict, srcFacts, _, ok := interned.Memory.Unwrap(input); ok {
 		return t.loadFromInterned(srcDict, srcFacts, input)
 	}
-	return t.loadFromGeneric(input)
+	return t.loadFromGeneric(ctx, input)
 }
 
 // loadFromInterned clones the dict and facts from an interned database, then adds
@@ -492,7 +495,7 @@ func (t *transformer) loadFromInterned(srcDict *interned.Dict, srcFacts interned
 }
 
 // loadFromGeneric reads facts from an arbitrary Database implementation via iterators.
-func (t *transformer) loadFromGeneric(input datalog.Database) (*interned.Dict, interned.InternedFactSet, []datalog.Declaration, error) {
+func (t *transformer) loadFromGeneric(ctx context.Context, input datalog.Database) (*interned.Dict, interned.InternedFactSet, []datalog.Declaration, error) {
 	dict := interned.NewDict()
 	existing := interned.NewInternedFactSet()
 
@@ -531,7 +534,10 @@ func (t *transformer) loadFromGeneric(input datalog.Database) (*interned.Dict, i
 	}
 	for pred, arities := range predArities {
 		for arity := range arities {
-			for row := range input.Facts(pred, arity) {
+			for row, err := range input.Facts(ctx, pred, arity) {
+				if err != nil {
+					return nil, interned.InternedFactSet{}, nil, err
+				}
 				if err := internFact(datalog.Fact{Name: pred, Terms: row}); err != nil {
 					return nil, interned.InternedFactSet{}, nil, err
 				}
@@ -549,7 +555,10 @@ func (t *transformer) loadFromGeneric(input datalog.Database) (*interned.Dict, i
 		if predArities[a.Pred] != nil && predArities[a.Pred][arity] {
 			return nil
 		}
-		for row := range input.Facts(a.Pred, arity) {
+		for row, err := range input.Facts(ctx, a.Pred, arity) {
+			if err != nil {
+				return err
+			}
 			if err := internFact(datalog.Fact{Name: a.Pred, Terms: row}); err != nil {
 				return err
 			}

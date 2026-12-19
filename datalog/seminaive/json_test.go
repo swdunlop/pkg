@@ -1,6 +1,7 @@
 package seminaive_test
 
 import (
+	"context"
 	"sort"
 	"testing"
 
@@ -28,7 +29,7 @@ func eventFact(t *testing.T, id uint64, record any) datalog.Fact {
 func factStrings(t *testing.T, db datalog.Database, pred string, arity int) []string {
 	t.Helper()
 	var got []string
-	for row := range db.Facts(pred, arity) {
+	for row, _ := range db.Facts(context.Background(), pred, arity) {
 		s := ""
 		for i, c := range row {
 			if i > 0 {

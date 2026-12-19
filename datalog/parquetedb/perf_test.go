@@ -490,7 +490,7 @@ func TestS3ScaleReport(t *testing.T) {
 		wall := time.Since(start)
 
 		hits := 0
-		for row := range out.Facts("owner_hits", 2) {
+		for row, _ := range out.Facts(context.Background(), "owner_hits", 2) {
 			if row[0] == datalog.String("svc_22") && row[1] == datalog.Integer(3) {
 				hits++
 			}
@@ -608,7 +608,7 @@ func TestS3ScaleReport(t *testing.T) {
 		wall := time.Since(start)
 
 		var found []string
-		for row := range out.Facts("suspect_hash", 3) {
+		for row, _ := range out.Facts(context.Background(), "suspect_hash", 3) {
 			found = append(found, string(row[0].(datalog.String)))
 		}
 		if len(found) != 3 {

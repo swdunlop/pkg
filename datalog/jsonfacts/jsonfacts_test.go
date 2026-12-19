@@ -1,6 +1,7 @@
 package jsonfacts_test
 
 import (
+	"context"
 	"bytes"
 	"encoding/json"
 	"fmt"
@@ -69,7 +70,7 @@ func TestSimpleMapping(t *testing.T) {
 	}
 
 	personCount := 0
-	for range db.Facts("person", 2) {
+	for range db.Facts(context.Background(), "person", 2) {
 		personCount++
 	}
 	if personCount != 3 {
@@ -77,7 +78,7 @@ func TestSimpleMapping(t *testing.T) {
 	}
 
 	livesInCount := 0
-	for range db.Facts("lives_in", 2) {
+	for range db.Facts(context.Background(), "lives_in", 2) {
 		livesInCount++
 	}
 	if livesInCount != 2 {
@@ -117,7 +118,7 @@ map(value.attachments, assert("email_attachment", [id, #.name, #.hash, #.size]))
 	}
 
 	emailCount := 0
-	for range db.Facts("email", 3) {
+	for range db.Facts(context.Background(), "email", 3) {
 		emailCount++
 	}
 	if emailCount != 2 {
@@ -125,7 +126,7 @@ map(value.attachments, assert("email_attachment", [id, #.name, #.hash, #.size]))
 	}
 
 	recipientCount := 0
-	for range db.Facts("email_recipient", 2) {
+	for range db.Facts(context.Background(), "email_recipient", 2) {
 		recipientCount++
 	}
 	if recipientCount != 3 {
@@ -133,7 +134,7 @@ map(value.attachments, assert("email_attachment", [id, #.name, #.hash, #.size]))
 	}
 
 	attachmentCount := 0
-	for range db.Facts("email_attachment", 4) {
+	for range db.Facts(context.Background(), "email_attachment", 4) {
 		attachmentCount++
 	}
 	if attachmentCount != 3 {
@@ -141,7 +142,7 @@ map(value.attachments, assert("email_attachment", [id, #.name, #.hash, #.size]))
 	}
 
 	// Verify ID linkage.
-	for row := range db.Query("email", datalog.ID(0), datalog.Variable("S"), datalog.Variable("T")) {
+	for row, _ := range db.Query(context.Background(), "email", datalog.ID(0), datalog.Variable("S"), datalog.Variable("T")) {
 		sender := row[1].(datalog.String)
 		if string(sender) != "alice" {
 			t.Errorf("email ID 0: expected sender alice, got %s", sender)
@@ -190,7 +191,7 @@ func TestImperativeMappingErrorSkipsRecord(t *testing.T) {
 		t.Fatalf("LoadDir: %v", err)
 	}
 	count := 0
-	for range db.Facts("rec", 2) {
+	for range db.Facts(context.Background(), "rec", 2) {
 		count++
 	}
 	if count != 2 {
@@ -230,7 +231,7 @@ func TestMixedMappings(t *testing.T) {
 	}
 
 	senderCount := 0
-	for range db.Facts("sender", 2) {
+	for range db.Facts(context.Background(), "sender", 2) {
 		senderCount++
 	}
 	if senderCount != 1 {
@@ -238,7 +239,7 @@ func TestMixedMappings(t *testing.T) {
 	}
 
 	tagCount := 0
-	for range db.Facts("tag", 2) {
+	for range db.Facts(context.Background(), "tag", 2) {
 		tagCount++
 	}
 	if tagCount != 2 {
@@ -279,7 +280,7 @@ match_contains("cmd_contains", value.id, value.cmd, [
 	}
 
 	procCount := 0
-	for range db.Facts("proc", 2) {
+	for range db.Facts(context.Background(), "proc", 2) {
 		procCount++
 	}
 	if procCount != 3 {
@@ -287,7 +288,7 @@ match_contains("cmd_contains", value.id, value.cmd, [
 	}
 
 	matchCount := 0
-	for range db.Facts("cmd_contains", 2) {
+	for range db.Facts(context.Background(), "cmd_contains", 2) {
 		matchCount++
 	}
 	if matchCount != 3 {
@@ -334,7 +335,7 @@ func TestPostLoadMatchers(t *testing.T) {
 
 	matchCount := 0
 	var matchValues []string
-	for row := range db.Facts("contains", 2) {
+	for row, _ := range db.Facts(context.Background(), "contains", 2) {
 		matchCount++
 		matchValues = append(matchValues, string(row[1].(datalog.String)))
 	}
@@ -386,7 +387,7 @@ func TestPostLoadMatcherCIDR(t *testing.T) {
 	}
 
 	matchCount := 0
-	for range db.Facts("cidr_match", 2) {
+	for range db.Facts(context.Background(), "cidr_match", 2) {
 		matchCount++
 	}
 	if matchCount != 2 {
@@ -431,7 +432,7 @@ func TestPostLoadMatcherRegex(t *testing.T) {
 	}
 
 	matchCount := 0
-	for range db.Facts("regex_match", 2) {
+	for range db.Facts(context.Background(), "regex_match", 2) {
 		matchCount++
 	}
 	if matchCount != 2 {
@@ -486,7 +487,7 @@ func TestBase64MatcherAllOffsets(t *testing.T) {
 	}
 
 	matched := map[string]bool{}
-	for row := range db.Facts("base64_contains", 2) {
+	for row, _ := range db.Facts(context.Background(), "base64_contains", 2) {
 		matched[string(row[0].(datalog.String))] = true
 	}
 	for _, id := range []string{
@@ -544,7 +545,7 @@ bitsadmin
 	}
 
 	matchCount := 0
-	for range db.Facts("contains", 2) {
+	for range db.Facts(context.Background(), "contains", 2) {
 		matchCount++
 	}
 	if matchCount != 1 {
@@ -755,7 +756,7 @@ func TestIDType(t *testing.T) {
 	}
 
 	count := 0
-	for row := range db.Facts("item", 2) {
+	for row, _ := range db.Facts(context.Background(), "item", 2) {
 		id, ok := row[0].(datalog.ID)
 		if !ok {
 			t.Errorf("expected first term to be ID, got %T", row[0])
@@ -809,7 +810,7 @@ func TestWindashMatcher(t *testing.T) {
 	}
 
 	matchCount := 0
-	for row := range db.Facts("wd_contains", 2) {
+	for row, _ := range db.Facts(context.Background(), "wd_contains", 2) {
 		pat := string(row[1].(datalog.String))
 		if pat != "-transfer" {
 			t.Errorf("expected pattern '-transfer', got %q", pat)
@@ -865,7 +866,7 @@ func TestWindashCaseInsensitive(t *testing.T) {
 	}
 
 	matchCount := 0
-	for row := range db.Facts("ci_wd_contains", 2) {
+	for row, _ := range db.Facts(context.Background(), "ci_wd_contains", 2) {
 		pat := string(row[1].(datalog.String))
 		if pat != "-transfer" {
 			t.Errorf("expected pattern '-transfer', got %q", pat)
@@ -965,7 +966,7 @@ func TestMatcherGateCompileFailureFallsBackAndWarns(t *testing.T) {
 			}
 
 			matchCount := 0
-			for range db.Facts(tc.pred, 2) {
+			for range db.Facts(context.Background(), tc.pred, 2) {
 				matchCount++
 			}
 			if matchCount == 0 {
@@ -1004,7 +1005,7 @@ func TestRegexGateFlagLeak(t *testing.T) {
 		t.Fatalf("LoadFS: %v", err)
 	}
 	count := 0
-	for range db.Facts("ci_regex_match", 2) {
+	for range db.Facts(context.Background(), "ci_regex_match", 2) {
 		count++
 	}
 	if count == 0 {
@@ -1054,7 +1055,7 @@ func TestWhitespaceOnlyLineSkipped(t *testing.T) {
 		t.Fatalf("expected a whitespace-only line to be skipped, not abort the load: %v", err)
 	}
 	count := 0
-	for range db.Facts("proc", 1) {
+	for range db.Facts(context.Background(), "proc", 1) {
 		count++
 	}
 	if count != 2 {
@@ -1084,7 +1085,7 @@ func TestBOMOnlyLineSkipped(t *testing.T) {
 		t.Fatalf("expected a BOM-only line to be skipped, not abort the load: %v", err)
 	}
 	count := 0
-	for range db.Facts("proc", 1) {
+	for range db.Facts(context.Background(), "proc", 1) {
 		count++
 	}
 	if count != 2 {
@@ -1107,7 +1108,7 @@ func TestLeadingBOMBeforeFirstRecord(t *testing.T) {
 		t.Fatalf("expected a leading BOM before the first record not to abort the load: %v", err)
 	}
 	count := 0
-	for range db.Facts("proc", 1) {
+	for range db.Facts(context.Background(), "proc", 1) {
 		count++
 	}
 	if count != 2 {
@@ -1147,7 +1148,7 @@ func TestOnMappingErrorFiresOnArgEvalError(t *testing.T) {
 		t.Error("expected OnMappingError to fire for the arg expression evaluation failure")
 	}
 	count := 0
-	for range db.Facts("proc", 1) {
+	for range db.Facts(context.Background(), "proc", 1) {
 		count++
 	}
 	if count != 0 {
@@ -1182,7 +1183,7 @@ func TestOnMappingErrorFiresOnFilterEvalError(t *testing.T) {
 		t.Error("expected OnMappingError to fire for the filter expression evaluation failure")
 	}
 	count := 0
-	for range db.Facts("proc", 1) {
+	for range db.Facts(context.Background(), "proc", 1) {
 		count++
 	}
 	if count != 0 {
@@ -1231,7 +1232,7 @@ func TestOnMappingErrorFiresOnArgFieldNameTypo(t *testing.T) {
 	// The Null term is still emitted -- this is about observability, not a
 	// behavior change.
 	count := 0
-	for terms := range db.Facts("user", 1) {
+	for terms, _ := range db.Facts(context.Background(), "user", 1) {
 		count++
 		if _, ok := terms[0].(datalog.Null); !ok {
 			t.Errorf("expected the mistyped arg to still emit a Null term, got %#v", terms[0])
@@ -1272,7 +1273,7 @@ func TestOnMappingErrorFiresOnFilterFieldNameTypo(t *testing.T) {
 		t.Fatal("expected OnMappingError to fire for the filter field-name typo (value.usrname evaluating to non-bool nil)")
 	}
 	count := 0
-	for range db.Facts("user", 1) {
+	for range db.Facts(context.Background(), "user", 1) {
 		count++
 	}
 	if count != 0 {
@@ -1325,7 +1326,7 @@ func TestLoadFS(t *testing.T) {
 	}
 
 	count := 0
-	for range db.Facts("item", 2) {
+	for range db.Facts(context.Background(), "item", 2) {
 		count++
 	}
 	if count != 2 {
@@ -1420,11 +1421,11 @@ func TestMultipleSchemas(t *testing.T) {
 	}
 
 	alertCount := 0
-	for range db.Facts("alert", 2) {
+	for range db.Facts(context.Background(), "alert", 2) {
 		alertCount++
 	}
 	connCount := 0
-	for range db.Facts("conn", 2) {
+	for range db.Facts(context.Background(), "conn", 2) {
 		connCount++
 	}
 	if alertCount != 1 {
@@ -1514,7 +1515,7 @@ func TestNormalizeToConstantTwoTo63StaysFloat(t *testing.T) {
 	}
 
 	var rows [][]datalog.Constant
-	for row := range db.Facts("big", 1) {
+	for row, _ := range db.Facts(context.Background(), "big", 1) {
 		rows = append(rows, row)
 	}
 	if len(rows) != 1 {
@@ -1577,7 +1578,7 @@ func TestDocOnlyDeclarationDoesNotRejectRealArityFacts(t *testing.T) {
 	}
 
 	count := 0
-	for range db.Facts("conn", 3) {
+	for range db.Facts(context.Background(), "conn", 3) {
 		count++
 	}
 	if count != 2 {

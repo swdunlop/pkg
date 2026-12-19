@@ -170,7 +170,7 @@ func TestProvenanceDisabledChangesNothing(t *testing.T) {
 	}
 
 	var results []string
-	for row := range output.Facts("grandparent", 2) {
+	for row, _ := range output.Facts(context.Background(), "grandparent", 2) {
 		results = append(results, string(row[0].(datalog.String))+","+string(row[1].(datalog.String)))
 	}
 	if len(results) != 1 || results[0] != "tom,ann" {

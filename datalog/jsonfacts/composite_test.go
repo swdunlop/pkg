@@ -40,7 +40,7 @@ func TestSimpleMappingCompositeArg(t *testing.T) {
 	}
 
 	var got []*datalog.Composite
-	for row := range db.Facts("proc", 2) {
+	for row, _ := range db.Facts(context.Background(), "proc", 2) {
 		c, ok := row[1].(*datalog.Composite)
 		if !ok {
 			t.Fatalf("expected *Composite, got %T", row[1])
@@ -105,7 +105,7 @@ func TestImperativeFlattenAndRetain(t *testing.T) {
 		Terms: []datalog.TermDeclaration{{Name: "id"}, {Name: "record"}},
 	}})
 	count := 0
-	for row := range out.Facts("alert", 2) {
+	for row, _ := range out.Facts(context.Background(), "alert", 2) {
 		if err := enc.Encode("alert", row); err != nil {
 			t.Fatal(err)
 		}
@@ -145,7 +145,7 @@ func TestNullArgBecomesNull(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for row := range db.Facts("p", 1) {
+	for row, _ := range db.Facts(context.Background(), "p", 1) {
 		if _, ok := row[0].(datalog.Null); !ok {
 			t.Errorf("expected datalog.Null, got %T", row[0])
 		}
@@ -178,7 +178,7 @@ func TestLargeIntegerSurvivesLoad(t *testing.T) {
 		t.Fatal(err)
 	}
 	count := 0
-	for row := range db.Facts("p", 1) {
+	for row, _ := range db.Facts(context.Background(), "p", 1) {
 		i, ok := row[0].(datalog.Integer)
 		if !ok {
 			t.Fatalf("expected datalog.Integer, got %T", row[0])
@@ -219,7 +219,7 @@ func TestFractionalNumberLoadsAsFloat(t *testing.T) {
 		t.Fatal(err)
 	}
 	count := 0
-	for row := range db.Facts("p", 2) {
+	for row, _ := range db.Facts(context.Background(), "p", 2) {
 		a, ok := row[0].(datalog.Float)
 		if !ok {
 			t.Fatalf("expected datalog.Float for a, got %T", row[0])
@@ -268,7 +268,7 @@ func TestExactIntegerFloatNormalizesToInteger(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for row := range db.Facts("p", 1) {
+	for row, _ := range db.Facts(context.Background(), "p", 1) {
 		i, ok := row[0].(datalog.Integer)
 		if !ok {
 			t.Fatalf("expected datalog.Integer, got %T", row[0])
@@ -307,7 +307,7 @@ func TestBoolFieldLoadsAsDatalogBool(t *testing.T) {
 		t.Fatal(err)
 	}
 	var got []datalog.Bool
-	for row := range db.Facts("p", 1) {
+	for row, _ := range db.Facts(context.Background(), "p", 1) {
 		b, ok := row[0].(datalog.Bool)
 		if !ok {
 			t.Fatalf("expected datalog.Bool, got %T", row[0])
@@ -366,7 +366,7 @@ func TestBoolJoinsWithJSONGet(t *testing.T) {
 	}
 
 	names := map[string]bool{}
-	for row := range out.Facts("joined", 2) {
+	for row, _ := range out.Facts(context.Background(), "joined", 2) {
 		n, ok := row[1].(datalog.String)
 		if !ok {
 			t.Fatalf("expected datalog.String name, got %T", row[1])

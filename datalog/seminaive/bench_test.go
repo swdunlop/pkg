@@ -49,7 +49,7 @@ func BenchmarkTransitiveClosure50(b *testing.B) {
 			b.Fatal(err)
 		}
 		count := 0
-		for range output.Facts("reachable", 2) {
+		for range output.Facts(context.Background(), "reachable", 2) {
 			count++
 		}
 		if count != expected {
@@ -69,7 +69,7 @@ func BenchmarkTransitiveClosure100(b *testing.B) {
 			b.Fatal(err)
 		}
 		count := 0
-		for range output.Facts("reachable", 2) {
+		for range output.Facts(context.Background(), "reachable", 2) {
 			count++
 		}
 		if count != expected {
@@ -92,7 +92,7 @@ func BenchmarkFactLookup(b *testing.B) {
 	b.ResetTimer()
 	for b.Loop() {
 		count := 0
-		for range input.Query("item", datalog.Variable("K"), datalog.Variable("V")) {
+		for range input.Query(context.Background(), "item", datalog.Variable("K"), datalog.Variable("V")) {
 			count++
 		}
 		if count != 1000 {
@@ -128,7 +128,7 @@ func BenchmarkAggregateCount(b *testing.B) {
 			b.Fatal(err)
 		}
 		count := 0
-		for range output.Facts("dept_count", 2) {
+		for range output.Facts(context.Background(), "dept_count", 2) {
 			count++
 		}
 		if count != 10 {
@@ -172,7 +172,7 @@ func BenchmarkJoinRule(b *testing.B) {
 			b.Fatal(err)
 		}
 		count := 0
-		for range output.Facts("finding", 3) {
+		for range output.Facts(context.Background(), "finding", 3) {
 			count++
 		}
 		if count != 500 {
@@ -236,7 +236,7 @@ func BenchmarkSameGeneration127(b *testing.B) {
 			b.Fatal(err)
 		}
 		count := 0
-		for range output.Facts("sg", 2) {
+		for range output.Facts(context.Background(), "sg", 2) {
 			count++
 		}
 		if count != expected {
@@ -255,7 +255,7 @@ func BenchmarkSameGeneration255(b *testing.B) {
 			b.Fatal(err)
 		}
 		count := 0
-		for range output.Facts("sg", 2) {
+		for range output.Facts(context.Background(), "sg", 2) {
 			count++
 		}
 		if count != expected {
@@ -310,7 +310,7 @@ func BenchmarkConnectedComponents100(b *testing.B) {
 			b.Fatal(err)
 		}
 		count := 0
-		for range output.Facts("cc", 2) {
+		for range output.Facts(context.Background(), "cc", 2) {
 			count++
 		}
 		if count != expected {
@@ -329,7 +329,7 @@ func BenchmarkConnectedComponents200(b *testing.B) {
 			b.Fatal(err)
 		}
 		count := 0
-		for range output.Facts("cc", 2) {
+		for range output.Facts(context.Background(), "cc", 2) {
 			count++
 		}
 		if count != expected {
@@ -382,7 +382,7 @@ func BenchmarkJoin1_1000(b *testing.B) {
 			b.Fatal(err)
 		}
 		count := 0
-		for range output.Facts("result", 2) {
+		for range output.Facts(context.Background(), "result", 2) {
 			count++
 		}
 		if count != 1000 {
@@ -401,7 +401,7 @@ func BenchmarkJoin1_5000(b *testing.B) {
 			b.Fatal(err)
 		}
 		count := 0
-		for range output.Facts("result", 2) {
+		for range output.Facts(context.Background(), "result", 2) {
 			count++
 		}
 		if count != 5000 {
@@ -456,7 +456,7 @@ func BenchmarkJoinArg1_5000(b *testing.B) {
 			b.Fatal(err)
 		}
 		count := 0
-		for range output.Facts("result", 2) {
+		for range output.Facts(context.Background(), "result", 2) {
 			count++
 		}
 		if count != 500 {
@@ -505,7 +505,7 @@ func BenchmarkNegation(b *testing.B) {
 			b.Fatal(err)
 		}
 		count := 0
-		for range output.Facts("unreachable", 2) {
+		for range output.Facts(context.Background(), "unreachable", 2) {
 			count++
 		}
 		// 200*200 = 40000 total pairs, 200*199/2 = 19900 reachable (X<Y)
@@ -555,7 +555,7 @@ func BenchmarkJoinReorder(b *testing.B) {
 			b.Fatal(err)
 		}
 		count := 0
-		for range output.Facts("result", 1) {
+		for range output.Facts(context.Background(), "result", 1) {
 			count++
 		}
 		if count == 0 {
@@ -591,7 +591,7 @@ func BenchmarkArithmeticExpr(b *testing.B) {
 			b.Fatal(err)
 		}
 		count := 0
-		for range output.Facts("computed", 2) {
+		for range output.Facts(context.Background(), "computed", 2) {
 			count++
 		}
 		if count != 1000 {

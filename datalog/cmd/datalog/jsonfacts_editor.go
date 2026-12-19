@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"sort"
 	"strings"
@@ -74,7 +75,10 @@ func extractRecord(cfg jsonfacts.Config, file, raw string) ([]string, error) {
 
 	var lines []string
 	for name, arity := range db.Predicates() {
-		for row := range db.Facts(name, arity) {
+		for row, err := range db.Facts(context.Background(), name, arity) {
+			if err != nil {
+				return nil, err
+			}
 			args := make([]string, len(row))
 			for i, c := range row {
 				args[i] = c.String()

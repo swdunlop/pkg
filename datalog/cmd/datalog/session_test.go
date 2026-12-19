@@ -179,7 +179,7 @@ matchers:
 	}
 
 	got := 0
-	for range s.dataDB.Facts("contains", 2) {
+	for range s.dataDB.Facts(context.Background(), "contains", 2) {
 		got++
 	}
 	if got != 1 {
@@ -219,7 +219,7 @@ matchers:
 	}
 
 	got := 0
-	for range s.dataDB.Facts("contains", 2) {
+	for range s.dataDB.Facts(context.Background(), "contains", 2) {
 		got++
 	}
 	if got != 1 {

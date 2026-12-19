@@ -142,7 +142,7 @@ func TestEndToEndMultiStratumPushdownOverS3Sim(t *testing.T) {
 
 	// Verify exact derived fact.
 	var got [][]datalog.Constant
-	for row := range out.Facts("implant_on_disk", 2) {
+	for row, _ := range out.Facts(context.Background(), "implant_on_disk", 2) {
 		got = append(got, row)
 	}
 	if len(got) != 1 || got[0][0] != datalog.String("/tmp/suspect/rg17/file_087500.bin") || got[0][1] != datalog.String("hash_087500_17") {

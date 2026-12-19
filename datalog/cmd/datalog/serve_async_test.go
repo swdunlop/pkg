@@ -116,7 +116,7 @@ func TestAsyncStartup_LoadingFlagClearsAndSessionPopulates(t *testing.T) {
 		t.Fatalf("evaluatedDB after load: %v", err)
 	}
 	n := 0
-	for range db.Facts("event", 3) {
+	for range db.Facts(context.Background(), "event", 3) {
 		n++
 	}
 	if n != 5 {
@@ -197,7 +197,7 @@ func TestNewWorkbench_SyncWrapperWaitsForLoad(t *testing.T) {
 		t.Fatalf("evaluatedDB: %v", err)
 	}
 	n := 0
-	for range db.Facts("event", 3) {
+	for range db.Facts(context.Background(), "event", 3) {
 		n++
 	}
 	if n != 2 {

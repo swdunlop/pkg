@@ -47,18 +47,26 @@ func (s *spyPushdownDB) Declarations() iter.Seq[datalog.Declaration] {
 	}
 }
 
-func (s *spyPushdownDB) Facts(pred string, arity int) iter.Seq[[]datalog.Constant] {
-	return func(yield func([]datalog.Constant) bool) {
+func (s *spyPushdownDB) Facts(ctx context.Context, pred string, arity int) iter.Seq2[[]datalog.Constant, error] {
+	return func(yield func([]datalog.Constant, error) bool) {
+		if err := ctx.Err(); err != nil {
+			yield(nil, err)
+			return
+		}
 		for _, row := range s.tables[datalog.PredArity{Name: pred, Arity: arity}] {
-			if !yield(row) {
+			if !yield(row, nil) {
 				return
 			}
 		}
 	}
 }
 
-func (s *spyPushdownDB) Query(pred string, terms ...datalog.Term) iter.Seq[[]datalog.Constant] {
-	return func(yield func([]datalog.Constant) bool) {
+func (s *spyPushdownDB) Query(ctx context.Context, pred string, terms ...datalog.Term) iter.Seq2[[]datalog.Constant, error] {
+	return func(yield func([]datalog.Constant, error) bool) {
+		if err := ctx.Err(); err != nil {
+			yield(nil, err)
+			return
+		}
 		for _, row := range s.tables[datalog.PredArity{Name: pred, Arity: len(terms)}] {
 			ok := true
 			for i, t := range terms {
@@ -67,7 +75,7 @@ func (s *spyPushdownDB) Query(pred string, terms ...datalog.Term) iter.Seq[[]dat
 					break
 				}
 			}
-			if ok && !yield(row) {
+			if ok && !yield(row, nil) {
 				return
 			}
 		}
@@ -207,7 +215,7 @@ func TestPushdownPerStratumDerivedAnchorAndLayeredOutput(t *testing.T) {
 
 	// Verify derived output.
 	var got [][]datalog.Constant
-	for row := range out.Facts("implant_on_disk", 2) {
+	for row, _ := range out.Facts(context.Background(), "implant_on_disk", 2) {
 		got = append(got, row)
 	}
 	if len(got) != 1 || got[0][0] != datalog.String("/tmp/implant") || got[0][1] != datalog.String("hash_implant") {
@@ -241,7 +249,7 @@ func TestPushdownPerStratumDerivedAnchorAndLayeredOutput(t *testing.T) {
 	// Verify layered output database serves ALL 3 rows of `files/3` (not just the
 	// 1 row pushed down during Transform) and reports O(1) counts!
 	filesCount := 0
-	for range out.Facts("files", 3) {
+	for range out.Facts(context.Background(), "files", 3) {
 		filesCount++
 	}
 	if filesCount != 3 {
@@ -300,7 +308,7 @@ func TestPushdownSingleRuleSmallestFirstAndDeltaStrata(t *testing.T) {
 	}
 
 	var hit2 []string
-	for row := range out.Facts("hit2", 2) {
+	for row, _ := range out.Facts(context.Background(), "hit2", 2) {
 		hit2 = append(hit2, string(row[1].(datalog.String)))
 	}
 	if len(hit2) != 2 {
@@ -354,7 +362,7 @@ func TestPushdownAggregateCountAndProvenanceSafety(t *testing.T) {
 	}
 
 	got := map[string]int64{}
-	for row := range out.Facts("dir_count", 2) {
+	for row, _ := range out.Facts(context.Background(), "dir_count", 2) {
 		got[string(row[0].(datalog.String))] = int64(row[1].(datalog.Integer))
 	}
 	if got["/tmp"] != 2 || got["/etc"] != 1 {

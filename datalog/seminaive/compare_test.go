@@ -42,7 +42,7 @@ func TestMixedIntFloatComparisonTransferRepro(t *testing.T) {
 	}
 
 	count := 0
-	for range output.Facts("large_transfer", 3) {
+	for range output.Facts(context.Background(), "large_transfer", 3) {
 		count++
 	}
 	if count != 2 {
@@ -111,7 +111,7 @@ func TestMixedIntFloatComparisonOperators(t *testing.T) {
 			}
 
 			count := 0
-			for range output.Facts("q", 1) {
+			for range output.Facts(context.Background(), "q", 1) {
 				count++
 			}
 			got := count == 1
@@ -150,7 +150,7 @@ func TestLargeInt64FloatComparisonExact(t *testing.T) {
 			t.Fatalf("transform: %v", err)
 		}
 		count := 0
-		for range output.Facts("q", 1) {
+		for range output.Facts(context.Background(), "q", 1) {
 			count++
 		}
 		if count != 0 {
@@ -173,7 +173,7 @@ func TestLargeInt64FloatComparisonExact(t *testing.T) {
 			t.Fatalf("transform: %v", err)
 		}
 		count := 0
-		for range output.Facts("q", 1) {
+		for range output.Facts(context.Background(), "q", 1) {
 			count++
 		}
 		if count != 1 {
@@ -230,7 +230,7 @@ func TestNaNComparisonUnordered(t *testing.T) {
 				t.Fatalf("transform: %v", err)
 			}
 			count := 0
-			for range output.Facts("q", 1) {
+			for range output.Facts(context.Background(), "q", 1) {
 				count++
 			}
 			if got := count > 0; got != tc.wantMatch {

@@ -1,6 +1,8 @@
 package memory_test
 
 import (
+	"context"
+	"errors"
 	"strings"
 	"testing"
 
@@ -24,7 +26,7 @@ func TestQueryWideArityReturnsEmpty(t *testing.T) {
 	terms[16] = datalog.Integer(42)
 
 	count := 0
-	for range db.Query("wide", terms...) {
+	for range db.Query(context.Background(), "wide", terms...) {
 		count++
 	}
 	if count != 0 {
@@ -53,7 +55,7 @@ func TestQueryMaxArityStillWorks(t *testing.T) {
 	queryTerms[15] = datalog.Integer(15)
 
 	count := 0
-	for row := range db.Query("wide16", queryTerms...) {
+	for row, _ := range db.Query(context.Background(), "wide16", queryTerms...) {
 		count++
 		if len(row) != 16 {
 			t.Fatalf("expected row of length 16, got %d", len(row))
@@ -110,7 +112,7 @@ func TestExtendWideArityReturnsError(t *testing.T) {
 
 	// Original database should still only see the narrow fact.
 	count := 0
-	for range db.Facts("narrow", 1) {
+	for range db.Facts(context.Background(), "narrow", 1) {
 		count++
 	}
 	if count != 1 {
@@ -147,7 +149,7 @@ func TestFactCountMatchesFacts(t *testing.T) {
 	}
 
 	var scanned int64
-	for range db.Facts("event", 1) {
+	for range db.Facts(context.Background(), "event", 1) {
 		scanned++
 	}
 	if scanned != db.FactCount("event", 1) {
@@ -194,7 +196,7 @@ func TestPredicateCountsMatchesFacts(t *testing.T) {
 	// Cross-check against Predicates()/Facts() directly.
 	for name, arity := range db.Predicates() {
 		var scanned int64
-		for range db.Facts(name, arity) {
+		for range db.Facts(context.Background(), name, arity) {
 			scanned++
 		}
 		pa := datalog.PredArity{Name: name, Arity: arity}
@@ -217,10 +219,10 @@ func TestZeroValueDatabaseAndBuilderIsolation(t *testing.T) {
 	for range zero.Predicates() {
 		t.Fatal("zero Database should have no predicates")
 	}
-	for range zero.Facts("p", 1) {
+	for range zero.Facts(context.Background(), "p", 1) {
 		t.Fatal("zero Database should have no facts")
 	}
-	for range zero.Query("p", datalog.Variable("X")) {
+	for range zero.Query(context.Background(), "p", datalog.Variable("X")) {
 		t.Fatal("zero Database should have no query matches")
 	}
 
@@ -259,5 +261,23 @@ func TestZeroValueDatabaseAndBuilderIsolation(t *testing.T) {
 	}
 	if declCount != 1 {
 		t.Fatalf("expected 1 deduplicated declaration, got %d", declCount)
+	}
+
+	// Cancelled context yields context.Canceled from Facts and Query.
+	cctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	var gotErr error
+	for _, err := range db1.Facts(cctx, "p", 1) {
+		gotErr = err
+	}
+	if !errors.Is(gotErr, context.Canceled) {
+		t.Fatalf("Facts(canceled) err = %v, want context.Canceled", gotErr)
+	}
+	gotErr = nil
+	for _, err := range db1.Query(cctx, "p", datalog.Variable("X")) {
+		gotErr = err
+	}
+	if !errors.Is(gotErr, context.Canceled) {
+		t.Fatalf("Query(canceled) err = %v, want context.Canceled", gotErr)
 	}
 }

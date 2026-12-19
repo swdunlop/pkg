@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"net/http"
 	"net/url"
 	"strings"
@@ -77,7 +78,7 @@ func TestHandleWhy_StructuralTree(t *testing.T) {
 		t.Fatalf("evaluatedDB: %v", dbErr)
 	}
 	var lit string
-	for row := range db.Facts("smb_conn", 3) {
+	for row, _ := range db.Facts(context.Background(), "smb_conn", 3) {
 		if l, ok := factLiteral("smb_conn", row); ok {
 			lit = l
 			break
