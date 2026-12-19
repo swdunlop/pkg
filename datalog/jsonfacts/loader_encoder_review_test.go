@@ -1,8 +1,9 @@
 package jsonfacts_test
 
 import (
-	"context"
 	"bytes"
+	"context"
+	"slices"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -45,7 +46,7 @@ func TestImperativeMappingRuntimeErrorRoutesThroughOnMappingError(t *testing.T) 
 	var mappingErrs []error
 	cfg.OnMappingError = func(err error) { mappingErrs = append(mappingErrs, err) }
 
-	db, err := cfg.LoadFS(dataFS)
+	db, err := cfg.LoadFS(context.Background(), dataFS)
 	if err != nil {
 		t.Fatalf("LoadFS: expected success (bad record skipped via OnMappingError), got error: %v", err)
 	}
@@ -95,7 +96,7 @@ func TestImperativeMappingRuntimeErrorSkipsWithoutHook(t *testing.T) {
 		}},
 	}
 
-	db, err := cfg.LoadFS(dataFS)
+	db, err := cfg.LoadFS(context.Background(), dataFS)
 	if err != nil {
 		t.Fatalf("LoadFS: expected success, got error: %v", err)
 	}
@@ -127,7 +128,7 @@ func TestImperativeMappingCompileErrorStillFatal(t *testing.T) {
 	var mappingErrs []error
 	cfg.OnMappingError = func(err error) { mappingErrs = append(mappingErrs, err) }
 
-	_, err := cfg.LoadFS(dataFS)
+	_, err := cfg.LoadFS(context.Background(), dataFS)
 	if err == nil {
 		t.Fatal("expected a fatal error for the expr compile failure, got nil")
 	}
@@ -168,7 +169,7 @@ func TestDeclarationDuplicateTermNamesRejectedAtConfigValidate(t *testing.T) {
 		}},
 	}
 
-	_, err := cfg.LoadFS(dataFS)
+	_, err := cfg.LoadFS(context.Background(), dataFS)
 	if err == nil {
 		t.Fatal("expected LoadFS to reject a declaration with duplicate term names, got nil error")
 	}
@@ -189,7 +190,7 @@ func TestEncoderDistinctTermNamesEncodeAllValues(t *testing.T) {
 		},
 	}}
 	var buf bytes.Buffer
-	enc := jsonfacts.NewEncoder(&buf, decls)
+	enc := jsonfacts.NewEncoder(&buf, slices.Values(decls))
 	err := enc.Encode("transfer", []datalog.Constant{
 		datalog.String("a1"), datalog.String("a2"), datalog.Integer(100),
 	})
@@ -218,7 +219,7 @@ func TestEncoderRejectsDuplicateTermNamesInsteadOfDroppingValue(t *testing.T) {
 		},
 	}}
 	var buf bytes.Buffer
-	enc := jsonfacts.NewEncoder(&buf, decls)
+	enc := jsonfacts.NewEncoder(&buf, slices.Values(decls))
 	err := enc.Encode("transfer", []datalog.Constant{
 		datalog.String("a1"), datalog.String("a2"), datalog.Integer(100),
 	})
@@ -243,7 +244,7 @@ func TestEncoderRejectsPositionalKeyCollision(t *testing.T) {
 	// Defense-in-depth: even if this reaches the encoder directly (bypassing
 	// Config.validate), Encode must not silently drop a value.
 	var buf bytes.Buffer
-	enc := jsonfacts.NewEncoder(&buf, decls)
+	enc := jsonfacts.NewEncoder(&buf, slices.Values(decls))
 	err := enc.Encode("weird", []datalog.Constant{datalog.String("x"), datalog.String("y")})
 	if err == nil {
 		t.Fatalf("Encode: expected an error for positional-key collision, got success with output: %s", buf.String())
@@ -255,7 +256,7 @@ func TestEncoderRejectsPositionalKeyCollision(t *testing.T) {
 	if err := cfg.ResolveFromFS(dataFS); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := cfg.LoadFS(dataFS); err == nil {
+	if _, err := cfg.LoadFS(context.Background(), dataFS); err == nil {
 		t.Fatal("expected Config.LoadFS to reject the positional-key collision declaration, got nil error")
 	}
 }
@@ -291,7 +292,7 @@ func TestUnresolvedFromFieldFailsLoudly(t *testing.T) {
 	}
 
 	// Deliberately do NOT call cfg.ResolveFromFS here.
-	_, err := cfg.LoadFS(dataFS)
+	_, err := cfg.LoadFS(context.Background(), dataFS)
 	if err == nil {
 		t.Fatal("expected LoadFS to fail loudly on an unresolved _from field, got nil error (silent zero-fact load)")
 	}
@@ -326,7 +327,7 @@ func TestResolvedFromFieldLoadsExpectedFacts(t *testing.T) {
 		t.Fatalf("ResolveFromFS: %v", err)
 	}
 
-	db, err := cfg.LoadFS(dataFS)
+	db, err := cfg.LoadFS(context.Background(), dataFS)
 	if err != nil {
 		t.Fatalf("LoadFS: %v", err)
 	}
@@ -363,7 +364,7 @@ func TestMatcherWithoutFromFieldsStillLoads(t *testing.T) {
 		}},
 	}
 
-	db, err := cfg.LoadFS(dataFS)
+	db, err := cfg.LoadFS(context.Background(), dataFS)
 	if err != nil {
 		t.Fatalf("LoadFS: %v", err)
 	}

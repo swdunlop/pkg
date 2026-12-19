@@ -1,8 +1,10 @@
 package jsonfacts
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"io/fs"
 	"net/netip"
 	"os"
@@ -134,15 +136,20 @@ func (cfg *Config) loadSchemaFile(fsys fs.FS, name string) error {
 		return err
 	}
 	var s Config
-	if err := json.Unmarshal(data, &s); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&s); err != nil {
 		return fmt.Errorf("parsing: %w", err)
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return fmt.Errorf("parsing: unexpected trailing JSON data")
 	}
 	for i := range s.Matchers {
 		if err := s.Matchers[i].resolveFromFS(fsys); err != nil {
 			return fmt.Errorf("matcher %d: %w", i, err)
 		}
 	}
-	if err := s.validate(); err != nil {
+	if err := s.Validate(); err != nil {
 		return err
 	}
 	cfg.Sources = append(cfg.Sources, s.Sources...)
@@ -151,7 +158,10 @@ func (cfg *Config) loadSchemaFile(fsys fs.FS, name string) error {
 	return nil
 }
 
-func (cfg *Config) validate() error {
+// Validate checks every source mapping, matcher, and declaration in cfg for
+// structural errors (such as missing fields, unresolved _from files, or
+// duplicate declaration term names).
+func (cfg *Config) Validate() error {
 	for si, src := range cfg.Sources {
 		for mi, m := range src.Mappings {
 			if err := m.validate(); err != nil {

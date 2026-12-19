@@ -9,6 +9,7 @@ import (
 	"github.com/mark3labs/kit/pkg/kit"
 	html "github.com/swdunlop/html-go"
 	"github.com/swdunlop/html-go/tag"
+	"swdunlop.dev/pkg/datalog"
 	"swdunlop.dev/pkg/datalog/cmd/datalog/internal/view"
 	"swdunlop.dev/pkg/datalog/jsonfacts"
 )
@@ -218,10 +219,10 @@ func (wb *workbench) runComposerExpr(mode conversationMode, input string) (html.
 			text := assertedFactText(f)
 			lines = append(lines, tag.New("li", html.Text(text)))
 			fmt.Fprintf(&summary, "asserted %s\n", text)
-			key := fmt.Sprintf("%s/%d", f.Predicate, len(f.Args))
-			if !seen[key] && isPredicateIdent(f.Predicate) {
+			key := fmt.Sprintf("%s/%d", f.Name, len(f.Terms))
+			if !seen[key] && isPredicateIdent(f.Name) {
 				seen[key] = true
-				links = append(links, view.FactsLink(f.Predicate, len(f.Args), f.Predicate))
+				links = append(links, view.FactsLink(f.Name, len(f.Terms), f.Name))
 			}
 		}
 		parts = append(parts, tag.New("ul.asserted-facts", lines),
@@ -244,12 +245,12 @@ func exprValueText(v any) string {
 // args in their JSON form — a probe display, not datalog source (the
 // loader's own normalizeToConstant rules apply only when a mapping
 // actually loads facts).
-func assertedFactText(f jsonfacts.AssertedFact) string {
-	args := make([]string, len(f.Args))
-	for i, a := range f.Args {
-		args[i] = exprValueText(a)
+func assertedFactText(f datalog.Fact) string {
+	args := make([]string, len(f.Terms))
+	for i, a := range f.Terms {
+		args[i] = a.String()
 	}
-	return fmt.Sprintf("%s(%s)", f.Predicate, strings.Join(args, ", "))
+	return fmt.Sprintf("%s(%s)", f.Name, strings.Join(args, ", "))
 }
 
 // commandError renders a command failure inline in its transcript entry.

@@ -104,7 +104,7 @@ func TestSandboxRejectsUndefinedIdentifiers(t *testing.T) {
 					t.Fatalf("LoadSchemaDir: unexpected error before compilation: %v", err)
 				}
 
-				_, err := cfg.LoadDir(dir)
+				_, err := cfg.LoadDir(context.Background(), dir)
 				if err == nil {
 					t.Fatalf("expected LoadDir compile error for identifier %q in %s mode, got nil", ident, mode)
 				}
@@ -145,7 +145,7 @@ match_contains("cmd_contains", id, value.cmd, ["certutil", "bitsadmin"])`,
 		t.Fatalf("expected known-good function set to compile, got: %v", err)
 	}
 
-	db, err := cfg.LoadDir(dir)
+	db, err := cfg.LoadDir(context.Background(), dir)
 	if err != nil {
 		t.Fatalf("expected known-good function set to load, got: %v", err)
 	}

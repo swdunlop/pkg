@@ -64,7 +64,7 @@ func TestSimpleMapping(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	db, err := cfg.LoadDir(dir)
+	db, err := cfg.LoadDir(context.Background(), dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -112,7 +112,7 @@ map(value.attachments, assert("email_attachment", [id, #.name, #.hash, #.size]))
 		t.Fatal(err)
 	}
 
-	db, err := cfg.LoadDir(dir)
+	db, err := cfg.LoadDir(context.Background(), dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -186,7 +186,7 @@ func TestImperativeMappingErrorSkipsRecord(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	db, err := cfg.LoadDir(dir)
+	db, err := cfg.LoadDir(context.Background(), dir)
 	if err != nil {
 		t.Fatalf("LoadDir: %v", err)
 	}
@@ -225,7 +225,7 @@ func TestMixedMappings(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	db, err := cfg.LoadDir(dir)
+	db, err := cfg.LoadDir(context.Background(), dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -274,7 +274,7 @@ match_contains("cmd_contains", value.id, value.cmd, [
 		t.Fatal(err)
 	}
 
-	db, err := cfg.LoadDir(dir)
+	db, err := cfg.LoadDir(context.Background(), dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -328,7 +328,7 @@ func TestPostLoadMatchers(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	db, err := cfg.LoadDir(dir)
+	db, err := cfg.LoadDir(context.Background(), dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -381,7 +381,7 @@ func TestPostLoadMatcherCIDR(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	db, err := cfg.LoadDir(dir)
+	db, err := cfg.LoadDir(context.Background(), dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -426,7 +426,7 @@ func TestPostLoadMatcherRegex(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	db, err := cfg.LoadDir(dir)
+	db, err := cfg.LoadDir(context.Background(), dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -481,7 +481,7 @@ func TestBase64MatcherAllOffsets(t *testing.T) {
 	if err := cfg.LoadSchemaDir(dir); err != nil {
 		t.Fatal(err)
 	}
-	db, err := cfg.LoadDir(dir)
+	db, err := cfg.LoadDir(context.Background(), dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -539,7 +539,7 @@ bitsadmin
 		t.Fatal(err)
 	}
 
-	db, err := cfg.LoadDir(dir)
+	db, err := cfg.LoadDir(context.Background(), dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -618,7 +618,7 @@ func TestEncoder(t *testing.T) {
 	}
 
 	var buf bytes.Buffer
-	enc := jsonfacts.NewEncoder(&buf, decls)
+	enc := jsonfacts.NewEncoder(&buf, slices.Values(decls))
 
 	if err := enc.Encode("person", []datalog.Constant{
 		datalog.String("tom"),
@@ -750,7 +750,7 @@ func TestIDType(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	db, err := cfg.LoadDir(dir)
+	db, err := cfg.LoadDir(context.Background(), dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -804,7 +804,7 @@ func TestWindashMatcher(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	db, err := cfg.LoadDir(dir)
+	db, err := cfg.LoadDir(context.Background(), dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -860,7 +860,7 @@ func TestWindashCaseInsensitive(t *testing.T) {
 	if err := cfg.LoadSchemaDir(dir); err != nil {
 		t.Fatal(err)
 	}
-	db, err := cfg.LoadDir(dir)
+	db, err := cfg.LoadDir(context.Background(), dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -957,7 +957,7 @@ func TestMatcherGateCompileFailureFallsBackAndWarns(t *testing.T) {
 			var warnings []error
 			cfg.OnMatcherWarning = func(err error) { warnings = append(warnings, err) }
 
-			db, err := cfg.LoadFS(dataFS)
+			db, err := cfg.LoadFS(context.Background(), dataFS)
 			if err != nil {
 				t.Fatalf("LoadFS: %v", err)
 			}
@@ -1000,7 +1000,7 @@ func TestRegexGateFlagLeak(t *testing.T) {
 			RegexMatch: []string{`a(?-i)b`, `FOO`},
 		}},
 	}
-	db, err := cfg.LoadFS(dataFS)
+	db, err := cfg.LoadFS(context.Background(), dataFS)
 	if err != nil {
 		t.Fatalf("LoadFS: %v", err)
 	}
@@ -1027,7 +1027,7 @@ func TestTrailingGarbageAfterJSONValueErrors(t *testing.T) {
 			Mappings: []jsonfacts.Mapping{{Predicate: "proc", Args: []string{"value.cmd"}}},
 		}},
 	}
-	_, err := cfg.LoadFS(dataFS)
+	_, err := cfg.LoadFS(context.Background(), dataFS)
 	if err == nil {
 		t.Fatal("expected an error for trailing garbage after a JSON value on a JSONL line, got nil")
 	}
@@ -1050,7 +1050,7 @@ func TestWhitespaceOnlyLineSkipped(t *testing.T) {
 			Mappings: []jsonfacts.Mapping{{Predicate: "proc", Args: []string{"value.cmd"}}},
 		}},
 	}
-	db, err := cfg.LoadFS(dataFS)
+	db, err := cfg.LoadFS(context.Background(), dataFS)
 	if err != nil {
 		t.Fatalf("expected a whitespace-only line to be skipped, not abort the load: %v", err)
 	}
@@ -1080,7 +1080,7 @@ func TestBOMOnlyLineSkipped(t *testing.T) {
 			Mappings: []jsonfacts.Mapping{{Predicate: "proc", Args: []string{"value.cmd"}}},
 		}},
 	}
-	db, err := cfg.LoadFS(dataFS)
+	db, err := cfg.LoadFS(context.Background(), dataFS)
 	if err != nil {
 		t.Fatalf("expected a BOM-only line to be skipped, not abort the load: %v", err)
 	}
@@ -1103,7 +1103,7 @@ func TestLeadingBOMBeforeFirstRecord(t *testing.T) {
 			Mappings: []jsonfacts.Mapping{{Predicate: "proc", Args: []string{"value.cmd"}}},
 		}},
 	}
-	db, err := cfg.LoadFS(dataFS)
+	db, err := cfg.LoadFS(context.Background(), dataFS)
 	if err != nil {
 		t.Fatalf("expected a leading BOM before the first record not to abort the load: %v", err)
 	}
@@ -1140,7 +1140,7 @@ func TestOnMappingErrorFiresOnArgEvalError(t *testing.T) {
 	var mappingErrs []error
 	cfg.OnMappingError = func(err error) { mappingErrs = append(mappingErrs, err) }
 
-	db, err := cfg.LoadFS(dataFS)
+	db, err := cfg.LoadFS(context.Background(), dataFS)
 	if err != nil {
 		t.Fatalf("LoadFS: %v", err)
 	}
@@ -1175,7 +1175,7 @@ func TestOnMappingErrorFiresOnFilterEvalError(t *testing.T) {
 	var mappingErrs []error
 	cfg.OnMappingError = func(err error) { mappingErrs = append(mappingErrs, err) }
 
-	db, err := cfg.LoadFS(dataFS)
+	db, err := cfg.LoadFS(context.Background(), dataFS)
 	if err != nil {
 		t.Fatalf("LoadFS: %v", err)
 	}
@@ -1221,7 +1221,7 @@ func TestOnMappingErrorFiresOnArgFieldNameTypo(t *testing.T) {
 	var mappingErrs []error
 	cfg.OnMappingError = func(err error) { mappingErrs = append(mappingErrs, err) }
 
-	db, err := cfg.LoadFS(dataFS)
+	db, err := cfg.LoadFS(context.Background(), dataFS)
 	if err != nil {
 		t.Fatalf("LoadFS: %v", err)
 	}
@@ -1265,7 +1265,7 @@ func TestOnMappingErrorFiresOnFilterFieldNameTypo(t *testing.T) {
 	var mappingErrs []error
 	cfg.OnMappingError = func(err error) { mappingErrs = append(mappingErrs, err) }
 
-	db, err := cfg.LoadFS(dataFS)
+	db, err := cfg.LoadFS(context.Background(), dataFS)
 	if err != nil {
 		t.Fatalf("LoadFS: %v", err)
 	}
@@ -1320,7 +1320,7 @@ func TestLoadFS(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	db, err := cfg.LoadFS(dataFS)
+	db, err := cfg.LoadFS(context.Background(), dataFS)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1368,7 +1368,7 @@ func TestLoadFSValidatesProgrammaticConfig(t *testing.T) {
 		"data.jsonl": {Data: []byte(`{"x":1}` + "\n")},
 	}
 
-	if _, err := cfg.LoadFS(dataFS); err == nil {
+	if _, err := cfg.LoadFS(context.Background(), dataFS); err == nil {
 		t.Fatal("expected LoadFS to reject a programmatically-built config with a conflicting mapping, got nil error")
 	}
 }
@@ -1415,7 +1415,7 @@ func TestMultipleSchemas(t *testing.T) {
 		t.Fatalf("expected 2 sources, got %d", len(cfg.Sources))
 	}
 
-	db, err := cfg.LoadFS(dataFS)
+	db, err := cfg.LoadFS(context.Background(), dataFS)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1489,7 +1489,7 @@ func TestConfigJSON(t *testing.T) {
 // platform.
 func TestNormalizeToConstantTwoTo63StaysFloat(t *testing.T) {
 	dir := t.TempDir()
-	writeFile(t, dir, "big.jsonl", `{"id":9223372036854775808}
+	writeFile(t, dir, "big.jsonl", `{"id":9223372036854775808.0}
 `)
 	writeSchema(t, dir, map[string]any{
 		"sources": []any{
@@ -1509,7 +1509,7 @@ func TestNormalizeToConstantTwoTo63StaysFloat(t *testing.T) {
 	if err := cfg.LoadSchemaDir(dir); err != nil {
 		t.Fatal(err)
 	}
-	db, err := cfg.LoadDir(dir)
+	db, err := cfg.LoadDir(context.Background(), dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1524,13 +1524,86 @@ func TestNormalizeToConstantTwoTo63StaysFloat(t *testing.T) {
 
 	got, ok := rows[0][0].(datalog.Float)
 	if !ok {
-		t.Fatalf("expected datalog.Float for 2^63, got %T (%v) -- "+
-			"normalizeToConstant collapsed an out-of-range float to int64",
-			rows[0][0], rows[0][0])
+		t.Fatalf("expected datalog.Float for 2^63 float literal, got %T (%v)", rows[0][0], rows[0][0])
 	}
 	const twoTo63 = 9223372036854775808.0
 	if float64(got) != twoTo63 {
 		t.Fatalf("expected Float(2^63) = %v, got %v", twoTo63, got)
+	}
+}
+
+func TestUint64JSONLRoundTripAndContextCancel(t *testing.T) {
+	dir := t.TempDir()
+	// Exact integer literals > MaxInt64 preserve full 64-bit uint64 precision.
+	writeFile(t, dir, "inodes.jsonl", `{"id":9223372036854775808}
+{"id":18446744073709551615}
+`)
+	writeSchema(t, dir, map[string]any{
+		"sources": []any{
+			map[string]any{
+				"file": "inodes.jsonl",
+				"mappings": []any{
+					map[string]any{
+						"predicate": "inode",
+						"args":      []string{"value.id"},
+					},
+				},
+			},
+		},
+		"declarations": []any{
+			map[string]any{
+				"name":  "inode",
+				"terms": []any{map[string]any{"name": "id", "type": "uint"}},
+			},
+		},
+	})
+
+	var cfg jsonfacts.Config
+	if err := cfg.LoadSchemaDir(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	db, err := cfg.LoadDir(context.Background(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var got []datalog.Constant
+	for row, err := range db.Facts(context.Background(), "inode", 1) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, row[0])
+	}
+	if len(got) != 2 || got[0] != datalog.Uint(9223372036854775808) || got[1] != datalog.Uint(18446744073709551615) {
+		t.Fatalf("loaded uint64 facts = %#v", got)
+	}
+
+	// Encoder -> JSONL preserves exact uint64 text.
+	var buf bytes.Buffer
+	enc := jsonfacts.NewEncoder(&buf, db.Declarations())
+	if err := enc.Encode("inode", []datalog.Constant{datalog.Uint(18446744073709551615)}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(buf.String(), "18446744073709551615") {
+		t.Fatalf("encoded uint64 lost precision: %s", buf.String())
+	}
+
+	// Cancelled context stops LoadDir cleanly.
+	cctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := cfg.LoadDir(cctx, dir); err == nil {
+		t.Fatal("expected context cancellation error from LoadDir")
+	}
+
+	// Unknown JSON fields in schema are rejected.
+	badDir := t.TempDir()
+	writeFile(t, badDir, "bad.json", `{"source": []}`)
+	var badCfg jsonfacts.Config
+	if err := badCfg.LoadSchemaDir(badDir); err == nil {
+		t.Fatal("expected error for unknown schema field 'source'")
 	}
 }
 
@@ -1568,7 +1641,7 @@ func TestDocOnlyDeclarationDoesNotRejectRealArityFacts(t *testing.T) {
 		},
 	}
 
-	db, err := cfg.LoadFS(dataFS)
+	db, err := cfg.LoadFS(context.Background(), dataFS)
 	if err != nil {
 		t.Fatalf("LoadFS: %v", err)
 	}

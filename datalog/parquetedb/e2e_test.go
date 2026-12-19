@@ -121,13 +121,8 @@ func TestEndToEndMultiStratumPushdownOverS3Sim(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var decls []datalog.Declaration
-	for d := range edb.Declarations() {
-		decls = append(decls, d)
-	}
-
 	tr, err := seminaive.New(
-		seminaive.WithDeclarations(decls),
+		seminaive.WithDeclarations(edb.Declarations()),
 		seminaive.WithProvenance(),
 	).Compile(rs)
 	if err != nil {

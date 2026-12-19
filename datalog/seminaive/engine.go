@@ -192,17 +192,16 @@ func WithExternal(name string, arity int, fn ExternalFunc) Option {
 	}
 }
 
-// WithDeclarations registers predicate declarations for compile-time type checking.
+// WithDeclarations registers predicate declarations (for example,
+// db.Declarations() or slices.Values(decls)) for compile-time type checking.
 // Constants in rule atoms are validated against declared types and arities.
-func WithDeclarations(decls []datalog.Declaration) Option {
+func WithDeclarations(decls iter.Seq[datalog.Declaration]) Option {
 	return func(e *Engine) {
-		e.decls = datalog.NewDeclarationSet(func(yield func(datalog.Declaration) bool) {
-			for _, d := range decls {
-				if !yield(d) {
-					return
-				}
-			}
-		})
+		if decls == nil {
+			e.decls = datalog.DeclarationSet{}
+			return
+		}
+		e.decls = datalog.NewDeclarationSet(decls)
 	}
 }
 

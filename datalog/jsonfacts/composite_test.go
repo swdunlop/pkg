@@ -3,6 +3,7 @@ package jsonfacts_test
 import (
 	"bytes"
 	"context"
+	"slices"
 	"strings"
 	"testing"
 
@@ -34,7 +35,7 @@ func TestSimpleMappingCompositeArg(t *testing.T) {
 	if err := cfg.LoadSchemaDir(dir); err != nil {
 		t.Fatal(err)
 	}
-	db, err := cfg.LoadDir(dir)
+	db, err := cfg.LoadDir(context.Background(), dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -77,7 +78,7 @@ func TestImperativeFlattenAndRetain(t *testing.T) {
 	if err := cfg.LoadSchemaDir(dir); err != nil {
 		t.Fatal(err)
 	}
-	db, err := cfg.LoadDir(dir)
+	db, err := cfg.LoadDir(context.Background(), dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -100,10 +101,10 @@ func TestImperativeFlattenAndRetain(t *testing.T) {
 	}
 
 	var buf bytes.Buffer
-	enc := jsonfacts.NewEncoder(&buf, []datalog.Declaration{{
+	enc := jsonfacts.NewEncoder(&buf, slices.Values([]datalog.Declaration{{
 		Name:  "alert",
 		Terms: []datalog.TermDeclaration{{Name: "id"}, {Name: "record"}},
-	}})
+	}}))
 	count := 0
 	for row, _ := range out.Facts(context.Background(), "alert", 2) {
 		if err := enc.Encode("alert", row); err != nil {
@@ -141,7 +142,7 @@ func TestNullArgBecomesNull(t *testing.T) {
 	if err := cfg.LoadSchemaDir(dir); err != nil {
 		t.Fatal(err)
 	}
-	db, err := cfg.LoadDir(dir)
+	db, err := cfg.LoadDir(context.Background(), dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -173,7 +174,7 @@ func TestLargeIntegerSurvivesLoad(t *testing.T) {
 	if err := cfg.LoadSchemaDir(dir); err != nil {
 		t.Fatal(err)
 	}
-	db, err := cfg.LoadDir(dir)
+	db, err := cfg.LoadDir(context.Background(), dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -214,7 +215,7 @@ func TestFractionalNumberLoadsAsFloat(t *testing.T) {
 	if err := cfg.LoadSchemaDir(dir); err != nil {
 		t.Fatal(err)
 	}
-	db, err := cfg.LoadDir(dir)
+	db, err := cfg.LoadDir(context.Background(), dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -264,7 +265,7 @@ func TestExactIntegerFloatNormalizesToInteger(t *testing.T) {
 	if err := cfg.LoadSchemaDir(dir); err != nil {
 		t.Fatal(err)
 	}
-	db, err := cfg.LoadDir(dir)
+	db, err := cfg.LoadDir(context.Background(), dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -302,7 +303,7 @@ func TestBoolFieldLoadsAsDatalogBool(t *testing.T) {
 	if err := cfg.LoadSchemaDir(dir); err != nil {
 		t.Fatal(err)
 	}
-	db, err := cfg.LoadDir(dir)
+	db, err := cfg.LoadDir(context.Background(), dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -345,7 +346,7 @@ func TestBoolJoinsWithJSONGet(t *testing.T) {
 	if err := cfg.LoadSchemaDir(dir); err != nil {
 		t.Fatal(err)
 	}
-	db, err := cfg.LoadDir(dir)
+	db, err := cfg.LoadDir(context.Background(), dir)
 	if err != nil {
 		t.Fatal(err)
 	}

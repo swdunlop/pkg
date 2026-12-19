@@ -63,11 +63,7 @@ func TestUint64ConstantsAndOperations(t *testing.T) {
 		t.Fatalf("ParseAll: %v", err)
 	}
 
-	var decls []datalog.Declaration
-	for d := range db.Declarations() {
-		decls = append(decls, d)
-	}
-	tr, err := New(WithDeclarations(decls), WithProvenance()).Compile(rs)
+	tr, err := New(WithDeclarations(db.Declarations()), WithProvenance()).Compile(rs)
 	if err != nil {
 		t.Fatalf("Compile: %v", err)
 	}

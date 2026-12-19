@@ -237,7 +237,7 @@ func TestAssembledExplicitDeclarationWins(t *testing.T) {
 	})
 	input := b.Build()
 
-	eng := seminaive.New(seminaive.WithDeclarations(sliceDecls(input)))
+	eng := seminaive.New(seminaive.WithDeclarations(input.Declarations()))
 	out := compileAndTransform(t, eng, `
 %% This doc must never appear -- the explicit declaration wins.
 grandparent(X, Z) :- parent(X, Y), parent(Y, Z).

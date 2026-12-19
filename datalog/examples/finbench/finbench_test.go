@@ -66,7 +66,7 @@ func TestFinBenchCycleQuery(t *testing.T) {
 		},
 	}
 
-	input, err := cfg.LoadDir(".")
+	input, err := cfg.LoadDir(context.Background(), ".")
 	if err != nil {
 		t.Fatal(err)
 	}

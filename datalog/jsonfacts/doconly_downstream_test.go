@@ -29,7 +29,7 @@ func TestValidateDocOnlyTravelsToDownstreamWithDeclarations(t *testing.T) {
 			Mappings: []jsonfacts.Mapping{{Predicate: "event", Args: []string{"value.id", "value.kind"}}},
 		}},
 	}
-	db, err := cfg.LoadFS(dataFS)
+	db, err := cfg.LoadFS(context.Background(), dataFS)
 	if err != nil {
 		t.Fatalf("LoadFS: %v", err)
 	}
@@ -53,7 +53,7 @@ func TestValidateDocOnlyTravelsToDownstreamWithDeclarations(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseAll: %v", err)
 	}
-	eng := seminaive.New(seminaive.WithDeclarations(stored))
+	eng := seminaive.New(seminaive.WithDeclarations(db.Declarations()))
 	tr, err := eng.Compile(rules)
 	if err != nil {
 		t.Fatalf("Compile with stored decls should succeed, got: %v", err)

@@ -222,7 +222,7 @@ func q(s string) string { return datalog.String(s).String() }
 
 func TestLoadSyntheticFacts(t *testing.T) {
 	cfg := loadConfig(t)
-	db, err := cfg.LoadFS(buildDataFS(t, cfg))
+	db, err := cfg.LoadFS(context.Background(), buildDataFS(t, cfg))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -270,7 +270,7 @@ func TestLoadSyntheticFacts(t *testing.T) {
 
 func TestEmpireKillChain(t *testing.T) {
 	cfg := loadConfig(t)
-	db, err := cfg.LoadFS(buildDataFS(t, cfg))
+	db, err := cfg.LoadFS(context.Background(), buildDataFS(t, cfg))
 	if err != nil {
 		t.Fatal(err)
 	}

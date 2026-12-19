@@ -303,7 +303,7 @@ func (s *session) loadData() error {
 		if err = cfg.ResolveFromFS(fsys); err != nil {
 			return fmt.Errorf("resolving *_from patterns in %s: %w", s.dataDir, err)
 		}
-		db, err = cfg.LoadFS(fsys)
+		db, err = cfg.LoadFS(context.Background(), fsys)
 	}
 	if err != nil {
 		return fmt.Errorf("loading data from %s: %w", s.dataDir, err)
@@ -337,7 +337,7 @@ func loadFromZip(cfg *jsonfacts.Config, path string) (*memory.Database, error) {
 	if err := cfg.ResolveFromFS(&r.Reader); err != nil {
 		return nil, fmt.Errorf("resolving *_from patterns in %s: %w", path, err)
 	}
-	return cfg.LoadFS(&r.Reader)
+	return cfg.LoadFS(context.Background(), &r.Reader)
 }
 
 // parseConfig decodes a jsonfacts.Config from JSON or YAML source; path is
@@ -455,7 +455,7 @@ func prepareSchema(text string, format string, fsys fs.FS, confine confineRef) (
 		return jsonfacts.Config{}, jsonfacts.Config{}, nil, err
 	}
 
-	db, err = runtime.LoadFS(fsys)
+	db, err = runtime.LoadFS(context.Background(), fsys)
 	if err != nil {
 		return jsonfacts.Config{}, jsonfacts.Config{}, nil, fmt.Errorf("loading data: %w", err)
 	}

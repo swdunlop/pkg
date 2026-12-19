@@ -68,7 +68,7 @@ func extractRecord(cfg jsonfacts.Config, file, raw string) ([]string, error) {
 		file: &fstest.MapFile{Data: []byte(raw + "\n")},
 	}
 
-	db, err := cfg.LoadFS(synthetic)
+	db, err := cfg.LoadFS(context.Background(), synthetic)
 	if err != nil {
 		return nil, err
 	}

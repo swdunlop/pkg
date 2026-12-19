@@ -50,7 +50,7 @@ func TestReadmeSimpleMapping(t *testing.T) {
 	if err := cfg.LoadSchemaFS(fstest.MapFS{"schema.json": {Data: schemaJSON}}); err != nil {
 		t.Fatal(err)
 	}
-	db, err := cfg.LoadFS(dataFS)
+	db, err := cfg.LoadFS(context.Background(), dataFS)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -91,7 +91,7 @@ func TestReadmeImperativeMapping(t *testing.T) {
 	if err := cfg.LoadSchemaFS(fstest.MapFS{"schema.json": {Data: schemaJSON}}); err != nil {
 		t.Fatal(err)
 	}
-	db, err := cfg.LoadFS(dataFS)
+	db, err := cfg.LoadFS(context.Background(), dataFS)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -348,7 +348,7 @@ func TestReadmeMatchers(t *testing.T) {
 	if err := cfg.LoadSchemaFS(fstest.MapFS{"schema.json": {Data: schemaJSON}}); err != nil {
 		t.Fatal(err)
 	}
-	db, err := cfg.LoadFS(dataFS)
+	db, err := cfg.LoadFS(context.Background(), dataFS)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -379,7 +379,7 @@ func TestReadmeEncoder(t *testing.T) {
 	}
 
 	var buf bytes.Buffer
-	enc := jsonfacts.NewEncoder(&buf, decls)
+	enc := jsonfacts.NewEncoder(&buf, slices.Values(decls))
 	if err := enc.Encode("suspicious", []datalog.Constant{
 		datalog.String("ws01"),
 		datalog.Integer(1234),
@@ -447,7 +447,7 @@ func TestReadmeProcessMonitoring(t *testing.T) {
 	if err := cfg.LoadSchemaFS(fstest.MapFS{"schema.json": {Data: schemaJSON}}); err != nil {
 		t.Fatal(err)
 	}
-	db, err := cfg.LoadFS(dataFS)
+	db, err := cfg.LoadFS(context.Background(), dataFS)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -580,7 +580,7 @@ func TestReadmeFullPipeline(t *testing.T) {
 	if err := cfg.LoadSchemaFS(fstest.MapFS{"schema.json": {Data: schemaJSON}}); err != nil {
 		t.Fatal(err)
 	}
-	db, err := cfg.LoadFS(dataFS)
+	db, err := cfg.LoadFS(context.Background(), dataFS)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -604,12 +604,12 @@ func TestReadmeFullPipeline(t *testing.T) {
 	}
 
 	// 4. Encode results.
-	enc := jsonfacts.NewEncoder(&bytes.Buffer{}, slices.Collect(output.Declarations()))
+	enc := jsonfacts.NewEncoder(&bytes.Buffer{}, output.Declarations())
 
 	var results []string
 	for row, _ := range output.Query(context.Background(), "suspicious", datalog.Variable("Pid"), datalog.Variable("Cmd")) {
 		var buf bytes.Buffer
-		enc2 := jsonfacts.NewEncoder(&buf, slices.Collect(output.Declarations()))
+		enc2 := jsonfacts.NewEncoder(&buf, output.Declarations())
 		if err := enc2.Encode("suspicious", row); err != nil {
 			t.Fatal(err)
 		}
@@ -671,7 +671,7 @@ map(value.attachments, (
 	if err := cfg.LoadSchemaFS(fstest.MapFS{"schema.json": {Data: schemaJSON}}); err != nil {
 		t.Fatal(err)
 	}
-	db, err := cfg.LoadFS(dataFS)
+	db, err := cfg.LoadFS(context.Background(), dataFS)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -1256,7 +1256,7 @@ func TestTypeCheckCompileArityMismatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	eng := seminaive.New(seminaive.WithDeclarations(decls))
+	eng := seminaive.New(seminaive.WithDeclarations(slices.Values(decls)))
 	_, err = eng.Compile(rs)
 	if err == nil {
 		t.Error("expected arity mismatch error, got nil")
@@ -1275,7 +1275,7 @@ func TestTypeCheckCompileTypeMismatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	eng := seminaive.New(seminaive.WithDeclarations(decls))
+	eng := seminaive.New(seminaive.WithDeclarations(slices.Values(decls)))
 	_, err = eng.Compile(rs)
 	if err == nil {
 		t.Error("expected type mismatch error, got nil")
@@ -1293,7 +1293,7 @@ func TestTypeCheckCompilePassesWithCorrectTypes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	eng := seminaive.New(seminaive.WithDeclarations(decls))
+	eng := seminaive.New(seminaive.WithDeclarations(slices.Values(decls)))
 	_, err = eng.Compile(rs)
 	if err != nil {
 		t.Errorf("expected no error, got: %v", err)
@@ -1324,7 +1324,7 @@ func TestTypeCheckCompileVariablesPass(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	eng := seminaive.New(seminaive.WithDeclarations(decls))
+	eng := seminaive.New(seminaive.WithDeclarations(slices.Values(decls)))
 	_, err = eng.Compile(rs)
 	if err != nil {
 		t.Errorf("expected no error for variables, got: %v", err)
@@ -2371,7 +2371,7 @@ func TestStageTwoAcceptsStageOneDocOnlyRuleHeadDeclarations(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	eng2 := seminaive.New(seminaive.WithDeclarations(stage1Decls))
+	eng2 := seminaive.New(seminaive.WithDeclarations(slices.Values(stage1Decls)))
 	tr2, err := eng2.Compile(rs2)
 	if err != nil {
 		t.Fatalf("stage 2 failed to compile using stage 1's DocOnly declarations: %v", err)

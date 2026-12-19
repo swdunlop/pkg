@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"iter"
 	"strconv"
 
 	"swdunlop.dev/pkg/datalog"
@@ -21,16 +22,19 @@ type declKey struct {
 	arity int
 }
 
-// NewEncoder creates an Encoder that writes to w. The declarations provide
-// term names for encoding facts as named JSON fields.
-func NewEncoder(w io.Writer, decls []datalog.Declaration) *Encoder {
+// NewEncoder creates an Encoder that writes to w. The optional declarations
+// iterator (e.g. db.Declarations(), or nil) provides term names for encoding
+// facts as named JSON fields.
+func NewEncoder(w io.Writer, decls iter.Seq[datalog.Declaration]) *Encoder {
 	m := make(map[declKey][]string)
-	for _, d := range decls {
-		names := make([]string, len(d.Terms))
-		for i, t := range d.Terms {
-			names[i] = t.Name
+	if decls != nil {
+		for d := range decls {
+			names := make([]string, len(d.Terms))
+			for i, t := range d.Terms {
+				names[i] = t.Name
+			}
+			m[declKey{d.Name, len(d.Terms)}] = names
 		}
-		m[declKey{d.Name, len(d.Terms)}] = names
 	}
 	return &Encoder{w: w, decls: m}
 }

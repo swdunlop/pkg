@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -22,27 +23,36 @@ import (
 
 // LoadDir loads JSONL files from dir according to the Config, applies matchers,
 // and returns a memory.Database containing all loaded and derived facts.
-func (cfg *Config) LoadDir(dir string) (*memory.Database, error) {
-	return cfg.LoadFS(os.DirFS(dir))
+func (cfg *Config) LoadDir(ctx context.Context, dir string) (*memory.Database, error) {
+	return cfg.LoadFS(ctx, os.DirFS(dir))
 }
 
 // LoadFS loads JSONL files from fsys according to the Config, applies matchers,
 // and returns a memory.Database containing all loaded and derived facts.
-func (cfg *Config) LoadFS(fsys fs.FS) (*memory.Database, error) {
-	if err := cfg.validate(); err != nil {
+func (cfg *Config) LoadFS(ctx context.Context, fsys fs.FS) (*memory.Database, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
 
 	var facts []datalog.Fact
 	counter := &idCounter{}
 	for _, src := range cfg.Sources {
-		srcFacts, err := loadSource(src, fsys, counter, cfg.OnMappingError)
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		srcFacts, err := loadSource(ctx, src, fsys, counter, cfg.OnMappingError)
 		if err != nil {
 			return nil, fmt.Errorf("source %s: %w", src.File, err)
 		}
 		facts = append(facts, srcFacts...)
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if len(cfg.Matchers) > 0 {
 		derived, err := applyMatchers(facts, cfg.Matchers, cfg.OnMatcherWarning)
 		if err != nil {
@@ -193,7 +203,7 @@ func (g *gzSourceReader) Close() error {
 	return gzErr
 }
 
-func loadSource(src Source, fsys fs.FS, counter *idCounter, onMappingError func(error)) ([]datalog.Fact, error) {
+func loadSource(ctx context.Context, src Source, fsys fs.FS, counter *idCounter, onMappingError func(error)) ([]datalog.Fact, error) {
 	var facts []datalog.Fact
 
 	assertFn := func(pred string, args []any) {
@@ -221,6 +231,11 @@ func loadSource(src Source, fsys fs.FS, counter *idCounter, onMappingError func(
 
 	for scanner.Scan() {
 		lineNum++
+		if lineNum&1023 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
 		line := scanner.Bytes()
 		// Strip a leading UTF-8 BOM (U+FEFF encodes as EF BB BF), which
 		// bytes.TrimSpace does not treat as whitespace since it is not one.
@@ -381,11 +396,16 @@ func resolveNumbers(v any) any {
 	}
 }
 
-// numberToConstantValue converts a json.Number into an int64 when the
-// literal has no fraction or exponent and fits in 64 bits, else a float64.
+// numberToConstantValue converts a json.Number into an int64 when the literal
+// fits in signed 64 bits, a uint64 when it fits in unsigned 64 bits (> MaxInt64),
+// else a float64.
 func numberToConstantValue(n json.Number) any {
-	if i, err := strconv.ParseInt(n.String(), 10, 64); err == nil {
+	s := n.String()
+	if i, err := strconv.ParseInt(s, 10, 64); err == nil {
 		return i
+	}
+	if u, err := strconv.ParseUint(s, 10, 64); err == nil {
+		return u
 	}
 	f, err := n.Float64()
 	if err != nil {
@@ -581,10 +601,22 @@ func normalizeToConstant(v any) datalog.Constant {
 		return datalog.String(val)
 	case int:
 		return datalog.Integer(int64(val))
+	case int8:
+		return datalog.Integer(int64(val))
+	case int16:
+		return datalog.Integer(int64(val))
+	case int32:
+		return datalog.Integer(int64(val))
 	case int64:
 		return datalog.Integer(val)
 	case uint:
 		return datalog.Uint(uint64(val))
+	case uint8:
+		return datalog.Integer(int64(val))
+	case uint16:
+		return datalog.Integer(int64(val))
+	case uint32:
+		return datalog.Integer(int64(val))
 	case uint64:
 		return datalog.Uint(val)
 	case float64:
@@ -617,6 +649,8 @@ func normalizeToConstant(v any) datalog.Constant {
 		switch n := numberToConstantValue(val).(type) {
 		case int64:
 			return datalog.Integer(n)
+		case uint64:
+			return datalog.Uint(n)
 		case float64:
 			return datalog.Float(n)
 		default:

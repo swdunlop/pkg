@@ -50,7 +50,7 @@ func TestGzipSource(t *testing.T) {
 	if err := cfg.LoadSchemaDir(dir); err != nil {
 		t.Fatal(err)
 	}
-	db, err := cfg.LoadDir(dir)
+	db, err := cfg.LoadDir(context.Background(), dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -84,7 +84,7 @@ func TestGzipSourceRejectsPlainFile(t *testing.T) {
 	if err := cfg.LoadSchemaDir(dir); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := cfg.LoadDir(dir); err == nil {
+	if _, err := cfg.LoadDir(context.Background(), dir); err == nil {
 		t.Fatal("expected error loading a non-gzip file with .gz name")
 	} else if !strings.Contains(err.Error(), "people.jsonl.gz") {
 		t.Errorf("error should name the file, got: %v", err)

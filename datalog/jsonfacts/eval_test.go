@@ -1,6 +1,10 @@
 package jsonfacts
 
-import "testing"
+import (
+	"testing"
+
+	"swdunlop.dev/pkg/datalog"
+)
 
 // TestEvalExpr pins the workbench `!` probe's contract: the mapping-expr
 // environment (value bound to the record), asserted facts collected rather
@@ -20,7 +24,7 @@ func TestEvalExpr(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EvalExpr assert: %v", err)
 	}
-	if len(asserted) != 1 || asserted[0].Predicate != "seen" || asserted[0].Args[0] != "WS6" {
+	if len(asserted) != 1 || asserted[0].Name != "seen" || asserted[0].Terms[0] != datalog.String("WS6") || asserted[0].Terms[1] != datalog.Integer(42) {
 		t.Fatalf("asserted = %+v", asserted)
 	}
 

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"fmt"
 	"io/fs"
+	"os"
 	"strings"
 )
 
@@ -29,6 +30,13 @@ func loadPatternFileFS(fsys fs.FS, path string) ([]string, error) {
 		return nil, err
 	}
 	return patterns, nil
+}
+
+// ResolveFromDir reads every matcher's _from pattern files from dir and merges
+// their contents into the corresponding inline pattern lists, clearing the
+// _from fields. Equivalent to cfg.ResolveFromFS(os.DirFS(dir)).
+func (cfg *Config) ResolveFromDir(dir string) error {
+	return cfg.ResolveFromFS(os.DirFS(dir))
 }
 
 // ResolveFromFS reads every matcher's _from pattern files from fsys and

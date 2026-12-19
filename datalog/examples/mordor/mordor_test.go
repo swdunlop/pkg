@@ -109,7 +109,7 @@ func loadDataset(t *testing.T) (*jsonfacts.Config, fstest.MapFS) {
 func TestLoadFacts(t *testing.T) {
 	cfg, dataFS := loadDataset(t)
 
-	db, err := cfg.LoadFS(dataFS)
+	db, err := cfg.LoadFS(context.Background(), dataFS)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -167,7 +167,7 @@ func TestLoadFacts(t *testing.T) {
 func TestLateralMovementDetection(t *testing.T) {
 	cfg, dataFS := loadDataset(t)
 
-	db, err := cfg.LoadFS(dataFS)
+	db, err := cfg.LoadFS(context.Background(), dataFS)
 	if err != nil {
 		t.Fatal(err)
 	}
