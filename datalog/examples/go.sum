@@ -36,7 +36,7 @@ gopkg.in/check.v1 v0.0.0-20161208181325-20d25e280405 h1:yhCVgyC4o1eVCa2tZl7eS0r+
 gopkg.in/check.v1 v0.0.0-20161208181325-20d25e280405/go.mod h1:Co6ibVJAznAaIkqp8huTwlJQCZ016jof/cbN4VW5Yz0=
 gopkg.in/yaml.v3 v3.0.1 h1:fxVm/GzAzEWqLHuvctI91KS9hhNmmWOoWu0XTYJS7CA=
 gopkg.in/yaml.v3 v3.0.1/go.mod h1:K4uyk7z7BCEPqu6E+C64Yfv1cQ7kz7rIZviUmN+EgEM=
-swdunlop.dev/pkg/datalog v0.2.0 h1:1niL8qQv7EFzMX8sAqiee2yacsL0FyOUIAtccm1rDzk=
-swdunlop.dev/pkg/datalog v0.2.0/go.mod h1:o00nee33rDAq/v8QF7G5lF0bpEb3KkWG61BeeefGmrE=
-swdunlop.dev/pkg/datalog/parquetedb v0.2.0 h1:H6Njqf+cQC2QPVJhFgSiHyQg7qXHmrpdDs1lwhtJvbc=
-swdunlop.dev/pkg/datalog/parquetedb v0.2.0/go.mod h1:cx+77rrPYAvGfEx0LAfKsVW8C4xppGExTQLFKAUkUrw=
+swdunlop.dev/pkg/datalog v0.2.1 h1:Zoq9vXoxznk/fwJlpcP6jTZNgvGoqkoO60xXbzzEEIo=
+swdunlop.dev/pkg/datalog v0.2.1/go.mod h1:o00nee33rDAq/v8QF7G5lF0bpEb3KkWG61BeeefGmrE=
+swdunlop.dev/pkg/datalog/parquetedb v0.2.1 h1:79k+j4VcyAoHafEbEuUKePH4Dg+/y9v7QjsUms7GbQQ=
+swdunlop.dev/pkg/datalog/parquetedb v0.2.1/go.mod h1:YG0JZb51pR6hb133m4SJCKughLDh8No/lrij+LRR7P0=

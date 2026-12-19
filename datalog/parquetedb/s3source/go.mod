@@ -5,7 +5,7 @@ go 1.26.0
 require (
 	github.com/aws/aws-sdk-go-v2 v1.43.4
 	github.com/aws/aws-sdk-go-v2/service/s3 v1.99.0
-	swdunlop.dev/pkg/datalog/parquetedb v0.2.0
+	swdunlop.dev/pkg/datalog/parquetedb v0.2.1
 )
 
 require (
@@ -28,5 +28,5 @@ require (
 	github.com/twpayne/go-geom v1.6.1 // indirect
 	golang.org/x/sys v0.48.0 // indirect
 	google.golang.org/protobuf v1.36.12 // indirect
-	swdunlop.dev/pkg/datalog v0.2.0 // indirect
+	swdunlop.dev/pkg/datalog v0.2.1 // indirect
 )
