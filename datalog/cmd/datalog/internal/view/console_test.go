@@ -28,7 +28,7 @@ func TestComposerSendButtonGatesOnOtherBusy(t *testing.T) {
 	// window after the id avoids depending on html-go's attribute order.
 	window := out[i:min(i+500, len(out))]
 
-	want := `data-attr:disabled='$busy &amp;&amp; !(($busy === &apos;agent&apos; || $busy === &apos;query&apos;) &amp;&amp; $busyConv === &apos;cid123&apos;)'`
+	want := `data-attr:disabled='Boolean($busy) &amp;&amp; !(($busy === &apos;agent&apos; || $busy === &apos;query&apos;) &amp;&amp; $busyConv === &apos;cid123&apos;)'`
 	if !strings.Contains(window, want) {
 		t.Fatalf("send's disabled expression must gate on any busy state other than this conversation's own turn or query; got window:\n%s", window)
 	}

@@ -190,9 +190,11 @@ func resultTable(b queryResultBlock) html.Content {
 	)
 
 	return tag.New("div.query-table-wrap",
-		tag.New("table",
-			tag.New("thead", tag.New("tr", header...)),
-			tag.New("tbody", rows...),
+		tag.New("div.query-table-scroll",
+			tag.New("table",
+				tag.New("thead", tag.New("tr", header...)),
+				tag.New("tbody", rows...),
+			),
 		),
 		meta,
 	)

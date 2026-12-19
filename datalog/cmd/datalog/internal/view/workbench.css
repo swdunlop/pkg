@@ -30,6 +30,24 @@
   --danger-foreground: #ffffff;
 }
 
+/* Ensure HTML [hidden] always wins over oat.css's unlayered button/element
+ * display rules (e.g. #scroll-latest and #sse-status). */
+[hidden] {
+  display: none !important;
+}
+
+/* Neutral badge styling overriding oat.css's solid-primary .badge so mode,
+ * base/derived, and lattice badges stay readable in both light and dark modes. */
+.badge {
+  background: var(--faint);
+  color: var(--muted-foreground);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-full);
+  padding: 0 var(--space-2);
+  font-size: var(--text-8, 0.7rem);
+  font-weight: 500;
+}
+
 /* The page itself never scrolls: main fills the whole viewport, and each
  * pane below scrolls on its own (see main#workbench / section.pane). */
 html,
@@ -273,20 +291,29 @@ nav#conv-rail {
 }
 form#conv-new {
   display: flex;
-  align-items: center;
+  flex-direction: column;
   gap: var(--space-1);
-  flex-wrap: wrap;
   margin-block-end: var(--space-2);
+  padding-bottom: var(--space-2);
+  border-bottom: 1px solid var(--border);
 }
 .conv-new-label {
   color: var(--muted-foreground);
-  font-size: var(--text-7);
+  font-size: var(--text-8, 0.7rem);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+.conv-new-modes {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--space-1);
 }
 button.conv-new-mode {
   background: none;
   border: 1px solid var(--border);
   border-radius: var(--radius-medium);
-  padding: var(--space-1) var(--space-2);
+  padding: var(--space-1) 0;
+  text-align: center;
   color: var(--muted-foreground);
   font-size: var(--text-7);
   cursor: pointer;
@@ -335,6 +362,7 @@ li.conv-item .conv-title {
 li.conv-item .badge {
   flex: none;
   font-size: var(--text-8, 0.7rem);
+  background: var(--faint);
   color: var(--muted-foreground);
   border: 1px solid var(--border);
   border-radius: var(--radius-full);
@@ -551,10 +579,21 @@ section.pane td {
   display: flex;
   align-items: center;
   gap: var(--space-2);
+  margin-block: var(--space-2);
+}
+.data-controls #data-files {
+  flex: 0 1 18rem;
+  min-width: 0;
+}
+.data-controls #data-files select {
+  margin: 0;
+  width: 100%;
+  max-width: 100%;
 }
 .data-controls #data-filter {
   flex: 1 1 auto;
   min-width: 0;
+  margin: 0;
   font-family: var(--font-mono);
   font-size: var(--text-7);
 }
@@ -635,8 +674,26 @@ details.json-node > summary,
 details.why-node > summary,
 details.composite-detail > summary,
 .schema-patterns details > summary {
-  padding: 1px 0;
+  display: flex;
+  justify-content: flex-start;
+  align-items: baseline;
+  gap: var(--space-1);
+  padding: 2px 0;
   margin: 0;
+  background: transparent;
+}
+details.json-node > summary::after,
+details.why-node > summary::after,
+details.composite-detail > summary::after,
+.schema-patterns details > summary::after {
+  margin-inline-start: var(--space-1);
+  flex: none;
+}
+details.why-node > summary code {
+  background: transparent;
+  padding: 0;
+  font-weight: 600;
+  color: var(--foreground);
 }
 details.json-node > *:not(summary),
 details.why-node > *:not(summary),
@@ -833,11 +890,15 @@ a.pred-link {
 }
 .pred-chevron {
   display: inline-block;
+  width: 0.9rem;
   color: var(--muted-foreground);
   transition: transform 120ms ease;
 }
 .predicate-row.expanded .pred-chevron {
   transform: rotate(90deg);
+}
+#browser-facts > section.pane {
+  flex: 1 1 0;
 }
 .pred-rule-jump {
   margin-inline-start: var(--space-2);
@@ -1031,15 +1092,32 @@ button.copy-code:hover {
   background: var(--accent);
   color: var(--foreground);
 }
-.console-entry table {
+.query-table-wrap {
   width: 100%;
-  display: block;
-  overflow-x: auto;
-  font-size: var(--text-7);
   margin-block: var(--space-1);
 }
+.query-table-scroll {
+  width: 100%;
+  overflow-x: auto;
+}
+.console-entry table {
+  width: max-content;
+  min-width: 100%;
+  border-collapse: collapse;
+  font-size: var(--text-7);
+  margin: 0;
+}
+.console-entry th,
 .console-entry td {
-  overflow-wrap: anywhere;
+  white-space: nowrap;
+  padding: var(--space-1) var(--space-2);
+  text-align: left;
+  vertical-align: top;
+}
+.console-entry td {
+  max-width: 28rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 p.query-text {
   margin: 0 0 var(--space-1);
@@ -1304,7 +1382,7 @@ details.consent-diff-archive > summary {
  * derivation trees never squash the Base/Derived predicate lists. */
 #why-output {
   flex: none;
-  max-height: 45%;
+  max-height: 40%;
   overflow-y: auto;
   background: var(--card);
   border: 1px solid var(--border);

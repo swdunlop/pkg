@@ -563,14 +563,27 @@ func parseSummarizedQuery(summary string) (queryResultBlock, bool) {
 	truncated := false
 	total := 0
 	for _, line := range lines[2:] {
-		if (strings.HasPrefix(line, "... (") && strings.HasSuffix(line, " more rows)")) ||
-			(strings.HasPrefix(line, "(") && strings.HasSuffix(line, "total, truncated)")) {
+		if strings.HasPrefix(line, "... (") && strings.HasSuffix(line, " more rows)") {
 			truncated = true
+			var more int
+			if _, err := fmt.Sscanf(line, "... (%d more rows)", &more); err == nil && more > 0 {
+				total = len(rows) + more
+			}
+			continue
+		}
+		if strings.HasPrefix(line, "(") && strings.HasSuffix(line, "total, truncated)") {
+			truncated = true
+			var n int
+			if _, err := fmt.Sscanf(line, "(%d total, truncated)", &n); err == nil && n > 0 {
+				total = n
+			}
 			continue
 		}
 		rows = append(rows, strings.Split(line, "\t"))
 	}
-	total = len(rows)
+	if total < len(rows) {
+		total = len(rows)
+	}
 	return queryResultBlock{
 		Query:     qLine,
 		Vars:      vars,

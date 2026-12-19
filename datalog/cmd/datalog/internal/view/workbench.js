@@ -17,17 +17,23 @@
     if (!transcript) return;
 
     let pinned = true;
+    const hasOverflow = () => transcript.scrollHeight > transcript.clientHeight + NEAR_BOTTOM_PX;
+    const syncJumpBtn = () => {
+      if (!jumpBtn) return;
+      jumpBtn.hidden = pinned || !hasOverflow();
+    };
+
     const scrollToBottom = () => {
       transcript.scrollTop = transcript.scrollHeight;
       pinned = true;
-      if (jumpBtn) jumpBtn.hidden = true;
+      syncJumpBtn();
     };
 
     requestAnimationFrame(scrollToBottom);
 
     transcript.addEventListener('scroll', () => {
       pinned = isNearBottom(transcript);
-      if (pinned && jumpBtn) jumpBtn.hidden = true;
+      syncJumpBtn();
     }, { passive: true });
 
     if (jumpBtn) {
@@ -48,10 +54,10 @@
         }
         if (hasPermission) break;
       }
-      if (pinned || hasPermission) {
+      if (pinned || hasPermission || !hasOverflow()) {
         requestAnimationFrame(scrollToBottom);
-      } else if (jumpBtn) {
-        jumpBtn.hidden = false;
+      } else {
+        syncJumpBtn();
       }
     });
     observer.observe(transcript, { childList: true, subtree: true, characterData: true });
@@ -94,17 +100,24 @@
       btn.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
     };
 
-    const stored = localStorage.getItem(RAIL_KEY);
-    if (stored === '1' || stored === '0') {
-      apply(stored === '1');
+    let manual = localStorage.getItem(RAIL_KEY);
+    if (manual === '1' || manual === '0') {
+      apply(manual === '1');
     } else {
       apply(window.innerWidth < 1150);
     }
 
+    window.addEventListener('resize', () => {
+      if (manual !== '1' && manual !== '0') {
+        apply(window.innerWidth < 1150);
+      }
+    });
+
     btn.addEventListener('click', () => {
       const next = !document.body.classList.contains('rail-collapsed');
       apply(next);
-      localStorage.setItem(RAIL_KEY, next ? '1' : '0');
+      manual = next ? '1' : '0';
+      localStorage.setItem(RAIL_KEY, manual);
     });
   }
 
@@ -242,13 +255,17 @@
     }
 
     // Re-apply .active & aria-current on the rail item matching the current
-    // conversation URL after publishRail() broadcasts a rail morph.
-    const rail = document.getElementById('conv-rail');
-    if (rail) {
+    // conversation URL (and keep .conv-header-title synced after auto-titling)
+    // whenever publishRail() morphs #conv-rail. Observe #conversations (parent)
+    // so replacing #conv-rail itself still triggers the observer.
+    const convSection = document.getElementById('conversations');
+    if (convSection) {
       const syncActiveConv = () => {
         const m = /^\/c\/([^/?#]+)/.exec(window.location.pathname);
         if (!m) return;
         const activeId = m[1];
+        const rail = document.getElementById('conv-rail');
+        if (!rail) return;
         for (const li of rail.querySelectorAll('li.conv-item[data-conv-id]')) {
           const isActive = li.dataset.convId === activeId;
           li.classList.toggle('active', isActive);
@@ -257,10 +274,18 @@
             if (isActive) link.setAttribute('aria-current', 'page');
             else link.removeAttribute('aria-current');
           }
+          if (isActive) {
+            const railTitle = li.querySelector('.conv-title')?.textContent;
+            const headerTitle = document.querySelector('.conv-header-title');
+            if (railTitle && headerTitle && headerTitle.textContent !== railTitle) {
+              headerTitle.textContent = railTitle;
+              document.title = railTitle + ' · Datalog Workbench';
+            }
+          }
         }
       };
       const railObs = new MutationObserver(syncActiveConv);
-      railObs.observe(rail, { childList: true, subtree: true });
+      railObs.observe(convSection, { childList: true, subtree: true });
     }
 
     // Live client-side filters for Facts predicates and Rules groups.

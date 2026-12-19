@@ -122,6 +122,11 @@ func (c *consoleLog) Render(tab string) []html.Content {
 // consoleUpdate calls.
 func (wb *workbench) consoleAppend(tab, kind string, content ...html.Content) uint64 {
 	id, rendered := wb.console.Append(tab, kind, content...)
+	if tab == "" {
+		// Global load log has no #log- DOM target (surfaced in #workbench-status
+		// instead); skip broadcasting a selector that would warn in Datastar.
+		return id
+	}
 	wb.bus.Publish(datastar.Elements(rendered,
 		datastar.Selector(view.LogSelector(tab)),
 		datastar.Mode("append"),

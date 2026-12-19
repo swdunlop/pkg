@@ -64,16 +64,11 @@ func ConversationHeader(convID, title, mode string) html.Content {
 	if title == "" {
 		title = "untitled"
 	}
-	hint := "? pred(X, Y)? to query · Shift+Enter newline"
-	if mode == "facts" {
-		hint = "? query · ! expr against selected Data row · Shift+Enter newline"
-	}
 	return tag.New("div.conv-header").
 		Set("data-conv-id", convID).
 		Add(
 			tag.New("span.conv-header-title", html.Text(title)),
 			tag.New("span.badge.mode-"+mode, html.Text(mode)),
-			tag.New("span.conv-header-hint", html.Text(hint)),
 		)
 }
 
@@ -84,10 +79,12 @@ func ConversationHeader(convID, title, mode string) html.Content {
 func Rail(items []RailItem) html.Content {
 	return tag.New("nav#conv-rail",
 		tag.New("form#conv-new[method=post][action=/conversations]",
-			tag.New("span.conv-new-label", html.Text("New:")),
-			newConvButton("query", "Query"),
-			newConvButton("rules", "Rules"),
-			newConvButton("facts", "Facts"),
+			tag.New("span.conv-new-label", html.Text("New conversation")),
+			tag.New("div.conv-new-modes",
+				newConvButton("query", "Query"),
+				newConvButton("rules", "Rules"),
+				newConvButton("facts", "Facts"),
+			),
 		),
 		tag.New("ul#conv-list", html.Map(items, railItem)),
 	)
@@ -181,7 +178,7 @@ func ComposerFor(convID, mode string, hasAgent bool) html.Content {
 				Set("data-bind:prompt").
 				Set("data-on:keydown", "evt.key === 'Enter' && !evt.shiftKey && !evt.isComposing && (evt.preventDefault(), !$busy && @post('/c/"+convID+"/send'))"),
 			tag.New("button#send").
-				Set("data-attr:disabled", "$busy && !("+own+")").
+				Set("data-attr:disabled", "Boolean($busy) && !("+own+")").
 				Set("data-attr:title", own+" ? 'stop the running job' : 'send'").
 				Set("data-attr:aria-label", own+" ? 'Stop running job' : 'Send'").
 				Set("data-text", own+" ? '■' : '↑'").

@@ -111,6 +111,7 @@ func head(p Page) html.Content {
 	return tag.New("head",
 		tag.New("meta[charset=utf-8]"),
 		tag.New("meta[name=viewport][content=width=device-width, initial-scale=1]"),
+		tag.New("link[rel=icon]").Set("href", "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%232e3440'/%3E%3Ctext x='8' y='12' text-anchor='middle' font-family='monospace' font-size='11' fill='%2388c0d0'%3E%3F%3C/text%3E%3C/svg%3E"),
 		tag.New("title", html.Text(title)),
 		oatTag,
 		workbenchTag,
