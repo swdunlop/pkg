@@ -22,6 +22,7 @@ fi
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
+export GOWORK=off
 
 if [[ -f go.work || -f go.work.sum ]]; then
   echo "error: remove temporary go.work / go.work.sum before releasing" >&2

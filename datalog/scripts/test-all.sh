@@ -3,6 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
+export GOWORK=off
 
 echo "==> Running go vet across all 5 modules..."
 go vet ./...
