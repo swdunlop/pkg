@@ -11,6 +11,7 @@ import (
 	"swdunlop.dev/pkg/datalog"
 	"swdunlop.dev/pkg/datalog/cmd/datalog/internal/view"
 	"swdunlop.dev/pkg/datalog/jsonfacts"
+	"swdunlop.dev/pkg/datalog/parquetedb"
 )
 
 // This file builds the Schema and Rules tab panels (doc/features/
@@ -141,13 +142,77 @@ func declTermNames(d datalog.Declaration) []view.SchemaDeclTerm {
 // (renderConversationPage) and the change fan-out (publishSessionChanged)
 // get them, so the two can never drift. Callers must hold wb.h.mu.
 func (wb *workbench) renderBrowserPanels() (schema, rules html.Content) {
-	schema = renderSchemaPanel(wb.h.sess.authoringCfg)
+	if wb.h.sess.parquetCfg != nil {
+		schema = renderParquetSchemaPanel(*wb.h.sess.parquetCfg, wb.h.sess.dataDB)
+	} else {
+		schema = renderSchemaPanel(wb.h.sess.authoringCfg)
+	}
 	if wb.h.rules == nil {
 		rules = legacyRulesPanel(wb.h.sess.rulesText)
 	} else {
 		rules = wb.renderRulesPanel()
 	}
 	return schema, rules
+}
+
+// renderParquetSchemaPanel renders #schema-panel for a parquetedb config:
+// tables, partitions, projected columns, flags (omit_null / unnest), and
+// declarations from the opened database. Callers must hold wb.h.mu.
+func renderParquetSchemaPanel(cfg parquetedb.Config, db datalog.Database) html.Content {
+	var decls []view.SchemaDeclInfo
+	declArities := map[string]int{}
+	if db != nil {
+		for d := range db.Declarations() {
+			declArities[d.Name] = len(d.Terms)
+			decls = append(decls, view.SchemaDeclInfo{Name: d.Name, Terms: declTermNames(d), Use: d.Use})
+		}
+	}
+
+	tables := make([]view.SchemaParquetTableInfo, 0, len(cfg.Tables))
+	for _, t := range cfg.Tables {
+		loc := t.File
+		if loc == "" {
+			loc = t.PartitionGlob
+		}
+		if loc == "" {
+			loc = fmt.Sprintf("%d partitions", len(t.Partitions))
+		}
+		ti := view.SchemaParquetTableInfo{
+			Location:        loc,
+			PartitionColumn: t.PartitionColumn,
+			PartitionCount:  len(t.Partitions),
+		}
+		for _, p := range t.Predicates {
+			cols := make([]string, 0, len(p.Columns)+1)
+			if t.PartitionColumn != "" {
+				cols = append(cols, t.PartitionColumn)
+			}
+			cols = append(cols, p.Columns...)
+			arity := len(cols)
+			if da, ok := declArities[p.Name]; ok {
+				arity = da
+			}
+			var flags []string
+			if p.OmitNull {
+				flags = append(flags, "omit_null")
+			}
+			if p.Unnest != "" {
+				flags = append(flags, "unnest: "+p.Unnest)
+			}
+			if len(cols) == 0 {
+				cols = []string{"*"}
+			}
+			ti.Predicates = append(ti.Predicates, view.SchemaParquetPredicateInfo{
+				Name:    p.Name,
+				Arity:   arity,
+				Columns: cols,
+				Flags:   flags,
+				Use:     p.Use,
+			})
+		}
+		tables = append(tables, ti)
+	}
+	return view.ParquetSchemaPanel(tables, decls)
 }
 
 // legacyRulesPanel is the Rules tab for a session without a rules/
@@ -174,8 +239,9 @@ func (wb *workbench) renderRulesPanel() html.Content {
 			Head:       k.Head,
 			Arity:      k.Arity,
 			File:       g.File,
-			Statements: len(g.Rules) + len(g.AggRules),
+			Statements: len(g.Lattices) + len(g.Rules) + len(g.AggRules),
 			Facts:      counts[predArity{k.Head, k.Arity}],
+			HasLattice: len(g.Lattices) > 0,
 		})
 	}
 	return view.RulesPanel(items)
@@ -245,11 +311,17 @@ func (wb *workbench) handleRuleGroup(w http.ResponseWriter, r *http.Request) {
 	}
 
 	info := view.RuleGroupDetailInfo{
-		Head:     head,
-		Arity:    arity,
-		File:     g.File,
-		Revision: g.Revision,
-		Facts:    predicateFactCounts(wb.h.sess)[predArity{head, arity}],
+		Head:       head,
+		Arity:      arity,
+		File:       g.File,
+		Revision:   g.Revision,
+		Facts:      predicateFactCounts(wb.h.sess)[predArity{head, arity}],
+		HasLattice: len(g.Lattices) > 0,
+	}
+	for _, lat := range g.Lattices {
+		stmt := lat
+		stmt.Doc = ""
+		info.Statements = append(info.Statements, view.RuleStatementInfo{Doc: lat.Doc, Text: stmt.String()})
 	}
 	for _, rule := range g.Rules {
 		stmt := rule // strip the doc from the source text; it renders as prose
@@ -284,7 +356,10 @@ func (wb *workbench) handleRuleGroup(w http.ResponseWriter, r *http.Request) {
 func (wb *workbench) ruleGroupUses(g *ruleStoreGroup) []view.RuleDepLink {
 	var out []view.RuleDepLink
 	seen := map[groupKey]bool{}
-	add := func(pred string, arity int) {
+	add := func(pred string, arity int, hasExpr bool) {
+		if pred == "is" || hasExpr || !isPredicateIdent(pred) {
+			return
+		}
 		k := groupKey{Head: pred, Arity: arity}
 		if seen[k] {
 			return
@@ -295,12 +370,12 @@ func (wb *workbench) ruleGroupUses(g *ruleStoreGroup) []view.RuleDepLink {
 	}
 	for _, rule := range g.Rules {
 		for _, atom := range rule.Body {
-			add(atom.Pred, len(atom.Terms))
+			add(atom.Pred, len(atom.Terms), atom.Expr != nil)
 		}
 	}
 	for _, ar := range g.AggRules {
 		for _, atom := range ar.Body {
-			add(atom.Pred, len(atom.Terms))
+			add(atom.Pred, len(atom.Terms), atom.Expr != nil)
 		}
 	}
 	return out

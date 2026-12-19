@@ -61,10 +61,11 @@ func (wb *workbench) renderConversationPage(w http.ResponseWriter, active *conve
 	// The same initial-state fragments handleEvents emits on connect, but
 	// baked into the page HTML: during the background startup load this is
 	// what makes the "loading dataset…" tell visible on FIRST paint rather
-	// than only once the CDN script loads and /events connects
+	// than only once the script loads and /events connects
 	// (view.FactBrowser's doc comment). The /events replay then morphs the
 	// same ids, so the two sources converge within one bus event.
 	baseFacts, derivedFacts := renderPredicates(wb.h.sess, wb.isLoading())
+	headerInfo := wb.renderHeaderInfo()
 	wb.h.mu.Unlock()
 
 	var transcript, composer html.Content
@@ -77,9 +78,10 @@ func (wb *workbench) renderConversationPage(w http.ResponseWriter, active *conve
 	}
 
 	page := view.Page{
-		Title: "Datalog Workbench",
-		Left:  view.ConversationPane(wb.renderRail(active), transcript, composer),
-		Right: view.Browser(schemaPanel, rulesPanel, baseFacts, derivedFacts),
+		Title:  "Datalog Workbench",
+		Header: view.WorkbenchHeader(headerInfo, wb.renderStatusBar()),
+		Left:   view.ConversationPane(wb.renderRail(active), transcript, composer),
+		Right:  view.Browser(schemaPanel, rulesPanel, baseFacts, derivedFacts),
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	buf := html.Append(nil, page)
@@ -276,7 +278,7 @@ func (wb *workbench) handleConversationSend(w http.ResponseWriter, r *http.Reque
 
 	_ = stream.Emit(datastar.Signal(map[string]any{"prompt": ""}))
 	wb.consoleAppend(id, "user", html.Text(text))
-	wb.publishBusyConv(id, name)
+	wb.startBusy("agent", id, name)
 
 	// The prompt the model sees carries the workbench preamble (design
 	// decision 8): command/result pairs run since its last turn, plus a
@@ -297,7 +299,7 @@ func (wb *workbench) handleConversationSend(w http.ResponseWriter, r *http.Reque
 
 	go func() {
 		defer done()
-		defer wb.publishBusy("")
+		defer wb.endBusy("agent")
 		wb.runAgentTurn(jobCtx, driver, promptText, id)
 		wb.publishRail()
 	}()
@@ -373,7 +375,7 @@ func (wb *workbench) dropConversationDriver(id string) {
 // either shows a different conversation (append target absent, no-op) or
 // already showed these entries.
 func (wb *workbench) seedTranscript(info *conversationInfo) {
-	if len(wb.console.Render(info.ID)) > 0 || info.MessageCount == 0 {
+	if len(wb.console.Render(info.ID)) > 0 {
 		return
 	}
 	tm, err := kit.OpenTreeSession(info.Path)
@@ -483,18 +485,79 @@ func renderSessionHistory(tm *kit.TreeManager) []historyEntry {
 	return out
 }
 
-// commandHistoryEntry renders a persisted command/result pair on resume —
-// the plain-text sibling of the live rendering (runComposerCommand), which
-// carried richer HTML the record deliberately doesn't store.
+// commandHistoryEntry renders a persisted command/result pair on resume,
+// reconstructing structured tables and predicate cross-links for `?` queries
+// whenever the persisted TSV summary has tabular shape.
 func commandHistoryEntry(rec commandRecord) html.Content {
 	marker := "? "
 	if rec.Kind == "expr" {
 		marker = "! "
 	}
+	echo := queryEcho(marker + rec.Input)
+	if rec.Kind == "query" {
+		if blk, ok := parseSummarizedQuery(rec.Result); ok {
+			parts := html.Group{echo, resultBlock(blk)}
+			if rs, err := parseUserProgram(ensureQueryTerminator(rec.Input)); err == nil && len(rs.Queries) > 0 {
+				parts = append(parts, linkRow("predicates", atomPredicateLinks(rs.Queries[0].Body)))
+			}
+			return parts
+		}
+	}
 	return html.Group{
-		queryEcho(marker + rec.Input),
+		echo,
 		tag.New("pre", html.Text(rec.Result)),
 	}
+}
+
+func ensureQueryTerminator(input string) string {
+	s := strings.TrimSpace(input)
+	if s != "" && !strings.HasSuffix(s, "?") && !strings.HasSuffix(s, ".") {
+		s += "?"
+	}
+	return s
+}
+
+// parseSummarizedQuery recovers a queryResultBlock from summarizeQueryBlock's
+// plain-text format (line 0: query, line 1: tab-separated header or "(no matches)"
+// / "(true)", lines 2+: tab-separated rows).
+func parseSummarizedQuery(summary string) (queryResultBlock, bool) {
+	lines := strings.Split(strings.TrimSpace(summary), "\n")
+	if len(lines) < 2 {
+		return queryResultBlock{}, false
+	}
+	qLine := strings.TrimSpace(lines[0])
+	if !strings.HasSuffix(qLine, "?") {
+		return queryResultBlock{}, false
+	}
+	second := strings.TrimSpace(lines[1])
+	if strings.HasPrefix(second, "error:") {
+		return queryResultBlock{}, false
+	}
+	if second == "(no matches)" {
+		return queryResultBlock{Query: qLine, Total: 0}, true
+	}
+	if second == "(true)" {
+		return queryResultBlock{Query: qLine, Vars: []string{"match"}, Rows: [][]string{{"true"}}, Total: 1}, true
+	}
+	vars := strings.Split(lines[1], "\t")
+	var rows [][]string
+	truncated := false
+	total := 0
+	for _, line := range lines[2:] {
+		if strings.HasPrefix(line, "... (") && strings.HasSuffix(line, " more rows)") {
+			truncated = true
+			continue
+		}
+		rows = append(rows, strings.Split(line, "\t"))
+	}
+	total = len(rows)
+	return queryResultBlock{
+		Query:     qLine,
+		Vars:      vars,
+		Rows:      rows,
+		Truncated: truncated,
+		Total:     total,
+	}, true
 }
 
 // strippedPreamble removes the workbench-context framing a persisted

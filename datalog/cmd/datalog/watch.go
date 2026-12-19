@@ -62,6 +62,7 @@ func (wb *workbench) recordReload(status reloadStatus) {
 	case len(status.Changed) > 0:
 		fmt.Fprintf(os.Stderr, "datalog serve: reloaded from disk: %s\n", strings.Join(status.Changed, ", "))
 	}
+	wb.publishStatusBar()
 }
 
 // watchDebounce is how long the watcher waits after the last relevant
@@ -295,7 +296,7 @@ func (wb *workbench) reloadSchema() (changed []string, swapped bool, err error) 
 	}
 
 	if isParquetConfig(data, path) {
-		pdb, err := loadParquetData(context.Background(), data, path, wb.h.dataDir)
+		pdb, pcfg, err := loadParquetData(context.Background(), data, path, wb.h.dataDir)
 		if err != nil {
 			return nil, false, fmt.Errorf("%s: %w", path, err)
 		}
@@ -310,7 +311,7 @@ func (wb *workbench) reloadSchema() (changed []string, swapped bool, err error) 
 			_ = pdb.Close()
 			return nil, false, nil
 		}
-		wb.h.sess.setParquetData(text, pdb)
+		wb.h.sess.setParquetData(text, pcfg, pdb)
 		wb.h.schemaRev = newSchemaRevisions(wb.h.sess.authoringCfg)
 		return []string{"parquet tables reloaded"}, true, nil
 	}
@@ -370,8 +371,8 @@ func (wb *workbench) autoReevaluate() error {
 		return nil
 	}
 	defer done()
-	wb.publishBusy(reloadJobKey)
-	defer wb.publishBusy("")
+	wb.startBusy(reloadJobKey, "", "")
+	defer wb.endBusy(reloadJobKey)
 
 	ctx, cancel := wb.h.evalContext(jobCtx)
 	defer cancel()

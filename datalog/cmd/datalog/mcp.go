@@ -221,6 +221,9 @@ func (h *mcpHandlers) cacheDerivedQuery(base datalog.Database, prov *seminaive.P
 	if h.sess.gen == snapGen {
 		h.sess.derivedDB = base
 		h.sess.derivedProv = prov
+		if h.onChange != nil {
+			h.onChange()
+		}
 	}
 }
 
@@ -447,11 +450,11 @@ func loadConfigSchema(sess *session, configPath, dataDir string, fsys fs.FS, con
 		return fmt.Errorf("reading config %s: %w", configPath, err)
 	}
 	if isParquetConfig(data, configPath) {
-		pdb, err := loadParquetData(context.Background(), data, configPath, dataDir)
+		pdb, pcfg, err := loadParquetData(context.Background(), data, configPath, dataDir)
 		if err != nil {
 			return fmt.Errorf("loading parquet config %s: %w", configPath, err)
 		}
-		sess.setParquetData(string(data), pdb)
+		sess.setParquetData(string(data), pcfg, pdb)
 		return nil
 	}
 	format := "yaml"
@@ -495,7 +498,7 @@ func (h *mcpHandlers) loadDeferredSchema() error {
 	}
 	text := string(data)
 	if isParquetConfig(data, h.configPath) {
-		pdb, err := loadParquetData(context.Background(), data, h.configPath, h.dataDir)
+		pdb, pcfg, err := loadParquetData(context.Background(), data, h.configPath, h.dataDir)
 		if err != nil {
 			return fmt.Errorf("loading parquet config %s: %w", h.configPath, err)
 		}
@@ -505,7 +508,7 @@ func (h *mcpHandlers) loadDeferredSchema() error {
 			_ = pdb.Close()
 			return nil
 		}
-		h.sess.setParquetData(text, pdb)
+		h.sess.setParquetData(text, pcfg, pdb)
 		h.schemaRev = newSchemaRevisions(h.sess.authoringCfg)
 		if h.onChange != nil {
 			h.onChange()
@@ -885,8 +888,13 @@ type setSchemaOutput struct {
 // pairing (session.derivedProv's doc comment). Callers must hold h.mu, and
 // authoring/runtime/db must come from the SAME prepareSchema call.
 func (h *mcpHandlers) commitSchemaLocked(schemaText string, authoring, runtime jsonfacts.Config, db *memory.Database) {
+	if h.sess.dataCloser != nil {
+		_ = h.sess.dataCloser.Close()
+		h.sess.dataCloser = nil
+	}
 	h.sess.cfg = runtime
 	h.sess.authoringCfg = authoring
+	h.sess.parquetCfg = nil
 	h.sess.schemaText = schemaText
 	h.sess.dataDB = db
 	h.sess.derivedDB = nil

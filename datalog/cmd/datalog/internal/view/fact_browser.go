@@ -47,10 +47,11 @@ func predicatesID(kind string) string { return "predicates-" + kind }
 // predicate/arity pair, its fact count, and whether it is base (EDB, present
 // in the loaded data source) or derived (IDB, a rule/aggregate-rule head).
 type PredicateEntry struct {
-	Name    string
-	Arity   int
-	Facts   int
-	Derived bool // true = IDB (has rules deriving it); false = base (EDB)
+	Name      string
+	Arity     int
+	Facts     int  // < 0 means count unknown (e.g. lazy/unnest Parquet table)
+	Estimated bool // true when Facts came from RowEstimator (~N)
+	Derived   bool // true = IDB (has rules deriving it); false = base (EDB)
 }
 
 // Predicates renders the #predicates-{kind} fragment: one expandable entry
@@ -98,12 +99,19 @@ func predicateEntry(e PredicateEntry) html.Content {
 		label = "derived"
 	}
 	id := factsContainerID(e.Name, e.Arity)
+	countText := fmt.Sprintf(" (%d facts)", e.Facts)
+	switch {
+	case e.Facts < 0:
+		countText = " (count unknown)"
+	case e.Estimated:
+		countText = fmt.Sprintf(" (~%d facts)", e.Facts)
+	}
 	header := tag.New("div.predicate-row").
 		Set("data-on:click", fmt.Sprintf("@get('/facts/%s/%d')", e.Name, e.Arity)).
 		Add(
 			html.Text(fmt.Sprintf("%s/%d", e.Name, e.Arity)),
 			tag.New("span.badge", html.Text(" "+label)),
-			tag.New("span.count", html.Text(fmt.Sprintf(" (%d facts)", e.Facts))),
+			tag.New("span.count", html.Text(countText)),
 		)
 	return tag.New("div.predicate-entry",
 		header,
@@ -211,10 +219,23 @@ func loadMoreControl(name string, arity, offset, pageLen, total int, hasMore boo
 		return tag.New("div").Set("id", id)
 	}
 	next := offset + pageLen
+	label := fmt.Sprintf("Load more (%d of %d)", next, total)
+	if total < 0 {
+		label = fmt.Sprintf("Load more (showing %d+)", next)
+	}
 	return tag.New("div").Set("id", id).Add(
 		tag.New("button.action").
 			Set("data-on:click", fmt.Sprintf("@get('/facts/%s/%d?offset=%d')", name, arity, next)).
-			Add(html.Text(fmt.Sprintf("Load more (%d of %d)", next, total))),
+			Add(html.Text(label)),
+	)
+}
+
+// FactsError renders an inline error inside a predicate's facts container so
+// scan errors (e.g. Parquet I/O or closed DB) surface cleanly over SSE instead
+// of corrupting the stream with http.Error.
+func FactsError(name string, arity int, msg string) html.Content {
+	return tag.New("div").Set("id", factsContainerID(name, arity)).Add(
+		tag.New("ul.errors", tag.New("li", html.Text(msg))),
 	)
 }
 

@@ -37,10 +37,14 @@ type RailItem struct {
 // the EmptyState pair when no conversation is selected.
 func ConversationPane(rail, transcript, composer html.Content) html.Content {
 	return tag.New("section#conversations").
-		Set("data-signals", `{busy: '', busyConv: '', busyConvName: '', prompt: ''}`).
+		Set("data-signals", `{prompt: ''}`).
 		Add(
 			rail,
-			tag.New("div#conv-main", transcript, composer),
+			tag.New("div#conv-main",
+				transcript,
+				tag.New("button#scroll-latest[type=button][hidden]", html.Text("↓ Latest")),
+				composer,
+			),
 		)
 }
 
@@ -132,7 +136,7 @@ func EmptyState() html.Content {
 // Enter sends (guarded on !$busy so it cannot double-fire mid-turn),
 // Shift+Enter inserts a newline via the browser's default behavior.
 func Composer(convID string) html.Content {
-	own := "$busy === 'agent' && $busyConv === '" + convID + "'"
+	own := "($busy === 'agent' || $busy === 'query') && $busyConv === '" + convID + "'"
 	return tag.New("div#composer",
 		activityLine(convID),
 		turnElsewhereNote(convID),
@@ -140,10 +144,10 @@ func Composer(convID string) html.Content {
 			tag.New("textarea#prompt[rows=3][placeholder=Ask the agent…]").
 				Set("spellcheck", "false").
 				Set("data-bind:prompt").
-				Set("data-on:keydown", "evt.key === 'Enter' && !evt.shiftKey && (evt.preventDefault(), !$busy && @post('/c/"+convID+"/send'))"),
+				Set("data-on:keydown", "evt.key === 'Enter' && !evt.shiftKey && !evt.isComposing && (evt.preventDefault(), !$busy && @post('/c/"+convID+"/send'))"),
 			tag.New("button#send").
 				Set("data-attr:disabled", "$busy && !("+own+")").
-				Set("data-attr:title", own+" ? 'stop the running turn' : 'send'").
+				Set("data-attr:title", own+" ? 'stop the running job' : 'send'").
 				Set("data-text", own+" ? '■' : '↑'").
 				Set("data-on:click", own+" ? @post('/cancel') : @post('/c/"+convID+"/send')").
 				Add(html.Text("↑")),
@@ -152,26 +156,31 @@ func Composer(convID string) html.Content {
 }
 
 // activityLine is the turn-level activity indicator, pinned between the
-// transcript and the composer while THIS conversation's turn runs. It is
-// the ONE running indicator in the pane (workbench UI conventions: the oat
-// [aria-busy] spinner is the single activity tell) — the composer's ■
-// carries no ring and tool entries don't spin. aria-busy is static —
-// data-show removes the whole line when this conversation isn't the one
-// running, so the spinner never spins unseen.
+// transcript and the composer while THIS conversation's turn or ? query runs.
+// When a consent card or permission prompt is waiting for the operator's click,
+// it switches from "agent turn running…" to "waiting for your approval…" so an
+// off-screen prompt cannot masquerade as a stuck LLM.
 func activityLine(convID string) html.Content {
+	own := "($busy === 'agent' || $busy === 'query') && $busyConv === '" + convID + "'"
+	awaiting := "$awaitingApproval && $awaitingConv === '" + convID + "'"
 	return tag.New("div.agent-activity").
-		Set("data-show", "$busy === 'agent' && $busyConv === '"+convID+"'").
+		Set("data-show", own).
+		Set("data-class:awaiting", awaiting).
 		Set("aria-busy", "true").
 		Set("data-spinner", "small").
+		Set("data-text", awaiting+" ? 'waiting for your approval…' : ($busy === 'query' ? 'running query…' : 'agent turn running…')").
 		Add(html.Text("agent turn running…"))
 }
 
 // turnElsewhereNote renders the global one-turn gate's visible face
 // (design decision 6: "the composer disabled with a 'turn running in
 // <conversation>' note"): shown when a turn runs in a DIFFERENT
-// conversation than this composer's.
+// conversation than this composer's, escalating to an approval notice if that
+// conversation is waiting for consent.
 func turnElsewhereNote(convID string) html.Content {
+	elsewhere := "($busy === 'agent' || $busy === 'query') && $busyConv !== '" + convID + "'"
+	awaitingElsewhere := "$awaitingApproval && $awaitingConv !== '" + convID + "'"
 	return tag.New("p.turn-elsewhere.text-light").
-		Set("data-show", "$busy === 'agent' && $busyConv !== '"+convID+"'").
-		Set("data-text", "'turn running in ' + ($busyConvName || 'another conversation')")
+		Set("data-show", elsewhere).
+		Set("data-text", "("+awaitingElsewhere+" ? 'waiting for your approval in ' : 'turn running in ') + ($busyConvName || 'another conversation')")
 }

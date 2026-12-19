@@ -29,7 +29,7 @@ import (
 // handler rather than via data-bind, so the underscore name never has to
 // round-trip datastar's attribute-name casing rules.
 func DataBrowser() html.Content {
-	filterAction := "@get('/data/' + encodeURIComponent($dataFile) + '?filter=' + encodeURIComponent($_dataFilter))"
+	filterAction := "$dataFile && @get('/data/' + encodeURIComponent($dataFile) + '?filter=' + encodeURIComponent($_dataFilter))"
 	return PaneSection.Set("id", "pane-data-browser").
 		Set("data-signals", `{_dataFilter: ''}`).
 		Add(
@@ -154,13 +154,19 @@ func DataFileList(files []string) html.Content {
 	return tag.New("div#data-files").Add(
 		tag.New("select").
 			Set("data-bind:data-file").
-			Set("data-on:change", "@get('/data/' + encodeURIComponent($dataFile) + '?filter=' + encodeURIComponent($_dataFilter))").
+			Set("data-on:change", "$dataFile && @get('/data/' + encodeURIComponent($dataFile) + '?filter=' + encodeURIComponent($_dataFilter))").
 			Add(
 				html.Map(files, func(f string) html.Content {
 					return tag.New("option").Set("value", f).Add(html.Text(f))
 				}),
 			),
 	)
+}
+
+// DataFileNotice replaces #data-files with an informational note (e.g. when a
+// Parquet config is active rather than JSONL sources).
+func DataFileNotice(msg string) html.Content {
+	return tag.New("div#data-files", tag.New("p.text-light", html.Text(msg)))
 }
 
 // DataErrors renders the #data-error fragment: an in-form error list,

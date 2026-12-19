@@ -17,6 +17,7 @@ import (
 	"swdunlop.dev/pkg/datalog"
 	"swdunlop.dev/pkg/datalog/jsonfacts"
 	"swdunlop.dev/pkg/datalog/memory"
+	"swdunlop.dev/pkg/datalog/parquetedb"
 	"swdunlop.dev/pkg/datalog/seminaive"
 	"swdunlop.dev/pkg/datalog/syntax"
 )
@@ -124,8 +125,9 @@ type session struct {
 	configPath string
 	dataDir    string
 	cfg        jsonfacts.Config
-	dataDB     datalog.Database  // facts loaded from data source (replaced on reload)
-	dataCloser *refCountedCloser // refcounted closer for lazy/Parquet EDB handles
+	parquetCfg *parquetedb.Config // non-nil when loaded from a parquetedb config
+	dataDB     datalog.Database   // facts loaded from data source (replaced on reload)
+	dataCloser *refCountedCloser  // refcounted closer for lazy/Parquet EDB handles
 
 	// authoringCfg is the AUTHORING-form config: parsed from the same schema
 	// text as cfg but NOT run through ResolveFromFS, so every matcher's
@@ -332,11 +334,11 @@ func (s *session) loadData() error {
 	}
 
 	if isParquetConfig(data, s.configPath) {
-		pdb, err := loadParquetData(context.Background(), data, s.configPath, s.dataDir)
+		pdb, pcfg, err := loadParquetData(context.Background(), data, s.configPath, s.dataDir)
 		if err != nil {
 			return fmt.Errorf("loading parquet data from %s: %w", s.dataDir, err)
 		}
-		s.setParquetData(string(data), pdb)
+		s.setParquetData(string(data), pcfg, pdb)
 		return nil
 	}
 
@@ -383,6 +385,7 @@ func (s *session) loadData() error {
 	}
 	s.cfg = cfg
 	s.authoringCfg = authoring
+	s.parquetCfg = nil
 	s.schemaText = string(data)
 	s.dataDB = db
 	s.derivedDB = nil
@@ -393,7 +396,7 @@ func (s *session) loadData() error {
 
 // setParquetData installs an opened Parquet database onto s, releasing any
 // previously open data handle and invalidating cached derivations.
-func (s *session) setParquetData(schemaText string, pdb interface {
+func (s *session) setParquetData(schemaText string, cfg parquetedb.Config, pdb interface {
 	datalog.Database
 	io.Closer
 }) {
@@ -402,6 +405,8 @@ func (s *session) setParquetData(schemaText string, pdb interface {
 	}
 	s.cfg = jsonfacts.Config{}
 	s.authoringCfg = jsonfacts.Config{}
+	cfgCopy := cfg
+	s.parquetCfg = &cfgCopy
 	s.schemaText = schemaText
 	s.dataDB = pdb
 	s.dataCloser = newRefCountedCloser(pdb)

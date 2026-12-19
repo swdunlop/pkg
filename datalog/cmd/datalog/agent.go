@@ -621,6 +621,7 @@ func (wb *workbench) runAgentTurn(ctx context.Context, driver agentDriver, text,
 			wb.permMu.Lock()
 			wb.pendingPerm[ev.RequestID] = pendingPermission{entryID: id, event: ev, tab: tab}
 			wb.permMu.Unlock()
+			wb.publishApprovalState()
 		case "plan":
 			body := planEntry(ev.PlanEntries)
 			if planID == 0 {
@@ -675,6 +676,9 @@ func (wb *workbench) runAgentTurn(ctx context.Context, driver agentDriver, text,
 	stale := wb.pendingPerm
 	wb.pendingPerm = map[string]pendingPermission{}
 	wb.permMu.Unlock()
+	if len(stale) > 0 {
+		wb.publishApprovalState()
+	}
 	for _, p := range stale {
 		ev := p.event
 		wb.consoleUpdate(p.entryID, "permission",

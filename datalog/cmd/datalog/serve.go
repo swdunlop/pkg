@@ -10,11 +10,13 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
-
-	"sync"
 
 	"github.com/mark3labs/mcp-go/server"
 	html "github.com/swdunlop/html-go"
@@ -124,7 +126,12 @@ func runServe(args []string) {
 		sw, err := wb.startWatcher()
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "datalog serve: %v\n", err)
-			os.Exit(1)
+			wb.reloadMu.Lock()
+			wb.watcherErr = err.Error()
+			wb.reloadMu.Unlock()
+			wb.publishStatusBar()
+			close(watcherReady)
+			return
 		}
 		stopWatcher = sw
 		close(watcherReady)
@@ -251,6 +258,7 @@ func newWorkbenchAsync(dataDir, configPath string, ruleFiles []string, rulesDir 
 		h:             h,
 		bus:           newBus(),
 		jobs:          newJobs(),
+		activeBusy:    map[string]busyEntry{},
 		console:       &consoleLog{},
 		mcpSrv:        srv,
 		agentCfg:      agentCfg,
@@ -280,30 +288,23 @@ func newWorkbenchAsync(dataDir, configPath string, ruleFiles []string, rulesDir 
 	}
 
 	// The patch-back seam (doc/features/web-ui.md Deployment section): an
-	// agent mutating via /mcp must repaint the human's browser. onChange
-	// fires from inside setSchema/setRules while h.mu is still held, matching
-	// publishSessionChanged's documented contract (fact_browser.go).
-	// runMCP (stdio `datalog mcp`) never sets this field, so stdio behavior
-	// is unchanged.
-	h.onChange = wb.publishSessionChanged
+	// agent mutating via /mcp or a conversation tool repaints the browser and
+	// schedules background re-evaluation if derivedDB was invalidated so derived
+	// predicates don't sit at 0 facts.
+	h.onChange = wb.onSessionMutated
 
-	// The background load job (doc/features/workbench-scale.md design
-	// decision 3): loads configPath's dataset (if any, via
-	// h.loadDeferredSchema — the deferred half of newMCPHandlers'
-	// construction above) and then runs the initial rule evaluation,
-	// mirroring what Run does (rules_editor.go handleRulesRun) — nothing
-	// populates session.derivedDB until someone presses Run, and the agent
-	// has no Run button, so without an initial evaluation it would see every
-	// derived predicate as 0 facts until the human remembered to click.
-	// wb.loading is set BEFORE the goroutine starts (not inside it) so a
-	// caller that checks it immediately after newWorkbenchAsync returns
-	// never sees a false "not loading" window before the goroutine gets
-	// scheduled.
 	wb.setLoading(true)
 	done := make(chan struct{})
 	go wb.runLoadJob(done)
 
-	return wb, closeFn, done, nil
+	wrappedClose := func() error {
+		wb.closing.Store(true)
+		wb.jobs.CancelAll()
+		wb.bgWG.Wait()
+		return closeFn()
+	}
+
+	return wb, wrappedClose, done, nil
 }
 
 // setLoading records whether the background load job is in flight, read by
@@ -371,12 +372,13 @@ func (wb *workbench) runLoadJob(done chan<- struct{}) {
 		return
 	}
 	defer jobDone()
-	wb.publishBusy(loadJobKey)
-	defer wb.publishBusy("")
+	wb.startBusy(loadJobKey, "", "")
+	defer wb.endBusy(loadJobKey)
 
 	start := time.Now()
 	const loadTab = "" // startup load has no owning conversation; the empty tab is the shared/global scrollback (consoleLog.Render("") — see handleRoot's empty-state page, which reads the same tab).
 	wb.consoleAppend(loadTab, "status", html.Text("loading dataset…"))
+	wb.publishStatusBar()
 
 	var loadErr error
 	if wb.h.configPath != "" {
@@ -437,6 +439,13 @@ func (wb *workbench) runLoadJob(done chan<- struct{}) {
 
 	if loadErr != nil {
 		fmt.Fprintf(os.Stderr, "datalog serve: background dataset load: %v\n", loadErr)
+		wb.reloadMu.Lock()
+		wb.loadErr = loadErr.Error()
+		wb.reloadMu.Unlock()
+		wb.h.mu.Lock()
+		wb.publishSessionChanged()
+		wb.h.mu.Unlock()
+		wb.publishStatusBar()
 		wb.consoleAppend(loadTab, "error", html.Text("dataset load failed: "+loadErr.Error()))
 		return
 	}
@@ -476,11 +485,17 @@ func (wb *workbench) runLoadJob(done chan<- struct{}) {
 	// "loading dataset…" tell against an empty session until this call
 	// (fact_browser.go's publishSessionChanged, called under h.mu per its
 	// documented contract).
+	summary := fmt.Sprintf(
+		"dataset loaded: %d facts in %d predicates (took %s)", n, predicates, time.Since(start).Round(time.Millisecond))
+	wb.reloadMu.Lock()
+	wb.loadErr = ""
+	wb.loadSummary = summary
+	wb.reloadMu.Unlock()
 	wb.publishSessionChanged()
 	wb.h.mu.Unlock()
 
-	wb.consoleAppend(loadTab, "status", html.Text(fmt.Sprintf(
-		"dataset loaded: %d facts in %d predicates (took %s)", n, predicates, time.Since(start).Round(time.Millisecond))))
+	wb.publishStatusBar()
+	wb.consoleAppend(loadTab, "status", html.Text(summary))
 }
 
 // mcpURL derives the /mcp URL an acpDriver hands its agent from the
@@ -586,22 +601,33 @@ func (wb *workbench) requireBearerToken(next http.Handler) http.Handler {
 // the MCP tools use); reads may use session state under the same mutex for
 // now — the design's snapshot-pointer optimization (design constraint 2) can
 // layer in later without changing this struct's shape.
+type busyEntry struct {
+	convID   string
+	convName string
+}
+
 type workbench struct {
 	h    *mcpHandlers
 	bus  *bus
 	jobs *jobs
 
-	// busyMu guards busyKey (the current $busy value as of the last
-	// publishBusy call) and busyConvID/busyConvName (WHICH conversation
-	// owns a running "agent" turn, riding the same signal batch) —
-	// handleEvents replays them to a freshly connecting SSE subscription
-	// (see publishBusy's doc comment) so a tab opened mid-job can still
-	// see and stop the job, instead of showing idle (and offering no Stop
-	// control) until the job happens to end.
-	busyMu       sync.Mutex
-	busyKey      string
-	busyConvID   string
-	busyConvName string
+	// busyMu guards activeBusy (per-kind running jobs so a background reload
+	// cannot erase a running agent's Stop button) and the derived summary
+	// fields replayed to newly connected /events subscribers.
+	busyMu         sync.Mutex
+	activeBusy     map[string]busyEntry
+	lastSingleBusy string
+	busyKey        string
+	busyConvID     string
+	busyConvName   string
+
+	// closing and bgWG coordinate clean teardown of background re-evaluations
+	// triggered by agent CRUD mutations.
+	closing       atomic.Bool
+	bgWG          sync.WaitGroup
+	reevalMu      sync.Mutex
+	reevalRunning bool
+	reevalPending bool
 
 	// loadMu guards loading, which is true from the moment newWorkbenchAsync
 	// launches the background load job until runLoadJob's completion path
@@ -668,9 +694,12 @@ type workbench struct {
 	// session mutex. reloadSeq counts recordReload calls so the agent-turn
 	// preamble (commands_composer.go's consumePreamble) can tell "changed
 	// since this conversation's last turn" from "ever changed."
-	reloadMu   sync.Mutex
-	lastReload reloadStatus
-	reloadSeq  int
+	reloadMu    sync.Mutex
+	lastReload  reloadStatus
+	reloadSeq   int
+	loadErr     string
+	loadSummary string
+	watcherErr  string
 
 	// cmdMu guards the composer-command bookkeeping (commands_composer.go):
 	// pendingCmds holds each conversation's command/result pairs run since
@@ -730,6 +759,7 @@ func (wb *workbench) routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /oat.css", wb.handleOatCSS)
 	mux.HandleFunc("GET /workbench.css", wb.handleWorkbenchCSS)
 	mux.HandleFunc("GET /datastar.js", wb.handleDatastarJS)
+	mux.HandleFunc("GET /workbench.js", wb.handleWorkbenchJS)
 	mux.HandleFunc("GET /events", wb.handleEvents)
 
 	// Browser: Data tab (data_browser.go).
@@ -770,6 +800,12 @@ func (wb *workbench) handleDatastarJS(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(view.DatastarJS)
 }
 
+// handleWorkbenchJS serves the small vanilla-JS helper bundle.
+func (wb *workbench) handleWorkbenchJS(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+	_, _ = w.Write(view.WorkbenchJS)
+}
+
 // handleCancel is the Global Cancel emergency brake: fires every in-flight
 // job's CancelFunc. Single-user makes the blunt instrument acceptable —
 // see jobs.CancelAll's doc. There is no dedicated Stop button anymore:
@@ -780,38 +816,88 @@ func (wb *workbench) handleCancel(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// publishBusy fans the page-wide $busy mutex signal out to every open page:
-// key is "run", "apply", "query" or "agent" while that job runs, "" when it
-// ends. The UI greys out the other action buttons and morphs the holder's
-// own button into Stop (view.BusyActionButton, view/console.go's send
-// button). Job keys are distinct, so this is a UI-level mutex, not a
-// server-side one — direct POSTs can still overlap jobs; the signal just
-// reflects the most recent transition (last-writer-wins across distinct job
-// keys — a second job ending can publish "" while the first is still
-// running), which is fine for the single-user workbench's UI gating, though
-// a genuinely careful "still busy with something else" signal would need a
-// reference count instead of a single key. wb.busyKey caches the same value
-// this call publishes so handleEvents can replay it to a page that connects
-// mid-job (see busyKey's doc comment on workbench).
-func (wb *workbench) publishBusy(key string) {
-	wb.publishBusySignals(key, "", "")
-}
-
-// publishBusyConv is publishBusy for a conversation turn: the "agent" key
-// plus WHICH conversation owns it (id and display name), so every
-// composer can tell "my turn is running" from "a turn is running
-// elsewhere" (view/conversation.go's signal vocabulary).
-func (wb *workbench) publishBusyConv(convID, convName string) {
-	wb.publishBusySignals("agent", convID, convName)
-}
-
-func (wb *workbench) publishBusySignals(key, convID, convName string) {
+// startBusy marks job key as active and fans out the highest-priority active
+// busy state to every open page. Distinct job keys (e.g. "agent" and "reload")
+// coexist safely so a background reload finishing never clobbers a running
+// agent's Stop control.
+func (wb *workbench) startBusy(key, convID, convName string) {
+	if key == "" {
+		return
+	}
 	wb.busyMu.Lock()
-	wb.busyKey, wb.busyConvID, wb.busyConvName = key, convID, convName
+	if wb.activeBusy == nil {
+		wb.activeBusy = map[string]busyEntry{}
+	}
+	wb.activeBusy[key] = busyEntry{convID: convID, convName: convName}
+	pk, pcid, pcname := wb.recomputeBusyLocked()
 	wb.busyMu.Unlock()
+	wb.emitBusySignals(pk, pcid, pcname)
+}
+
+// endBusy removes job key from activeBusy and publishes the next highest-
+// priority still-active job (or idle if none remain).
+func (wb *workbench) endBusy(key string) {
+	if key == "" {
+		return
+	}
+	wb.busyMu.Lock()
+	delete(wb.activeBusy, key)
+	pk, pcid, pcname := wb.recomputeBusyLocked()
+	wb.busyMu.Unlock()
+	wb.emitBusySignals(pk, pcid, pcname)
+}
+
+func (wb *workbench) recomputeBusyLocked() (key, convID, convName string) {
+	for _, k := range []string{"agent", "query", loadJobKey, reloadJobKey} {
+		if e, ok := wb.activeBusy[k]; ok {
+			wb.busyKey, wb.busyConvID, wb.busyConvName = k, e.convID, e.convName
+			return k, e.convID, e.convName
+		}
+	}
+	for k, e := range wb.activeBusy {
+		wb.busyKey, wb.busyConvID, wb.busyConvName = k, e.convID, e.convName
+		return k, e.convID, e.convName
+	}
+	wb.busyKey, wb.busyConvID, wb.busyConvName = "", "", ""
+	return "", "", ""
+}
+
+func (wb *workbench) emitBusySignals(key, convID, convName string) {
 	wb.bus.Publish(datastar.Signal(map[string]any{
 		"busy": key, "busyConv": convID, "busyConvName": convName,
 	}))
+}
+
+// publishBusy is the legacy single-key helper retained for tests: non-empty
+// keys register via startBusy and "" clears the last single key registered
+// through publishBusy (or "agent" if publishBusyConv was used).
+func (wb *workbench) publishBusy(key string) {
+	if key != "" {
+		wb.busyMu.Lock()
+		wb.lastSingleBusy = key
+		wb.busyMu.Unlock()
+		wb.startBusy(key, "", "")
+		return
+	}
+	wb.busyMu.Lock()
+	last := wb.lastSingleBusy
+	wb.lastSingleBusy = ""
+	if last != "" {
+		delete(wb.activeBusy, last)
+	} else {
+		clear(wb.activeBusy)
+	}
+	pk, pcid, pcname := wb.recomputeBusyLocked()
+	wb.busyMu.Unlock()
+	wb.emitBusySignals(pk, pcid, pcname)
+}
+
+// publishBusyConv marks an "agent" turn active in convID.
+func (wb *workbench) publishBusyConv(convID, convName string) {
+	wb.busyMu.Lock()
+	wb.lastSingleBusy = "agent"
+	wb.busyMu.Unlock()
+	wb.startBusy("agent", convID, convName)
 }
 
 // currentBusy returns the $busy signal values as of the last publish.
@@ -821,15 +907,210 @@ func (wb *workbench) currentBusy() (key, convID, convName string) {
 	return wb.busyKey, wb.busyConvID, wb.busyConvName
 }
 
+// currentApproval reports whether any permission or consent card is currently
+// waiting for the operator's decision, and which conversation owns it.
+func (wb *workbench) currentApproval() (bool, string) {
+	wb.permMu.Lock()
+	defer wb.permMu.Unlock()
+	for _, p := range wb.pendingPerm {
+		return true, p.tab
+	}
+	return false, ""
+}
+
+// publishApprovalState fans out $awaitingApproval and $awaitingConv so the
+// activity line and cross-conversation note immediately reflect blocked
+// approval prompts instead of looking like a hung LLM.
+func (wb *workbench) publishApprovalState() {
+	awaiting, conv := wb.currentApproval()
+	wb.bus.Publish(datastar.Signal(map[string]any{
+		"awaitingApproval": awaiting,
+		"awaitingConv":     conv,
+	}))
+}
+
+// onSessionMutated is installed as mcpHandlers.onChange. Callers hold h.mu.
+// It repaints the browser immediately and, when a mutation invalidated
+// derivedDB while rules are loaded, schedules a coalesced background
+// re-evaluation so derived predicates don't sit at 0 facts after agent CRUD.
+func (wb *workbench) onSessionMutated() {
+	wb.publishSessionChanged()
+	if wb.closing.Load() || wb.isLoading() {
+		return
+	}
+	if wb.h.sess.derivedDB == nil && len(wb.h.sess.rules)+len(wb.h.sess.aggRules) > 0 {
+		wb.triggerAutoReevaluate()
+	}
+}
+
+func (wb *workbench) triggerAutoReevaluate() {
+	wb.reevalMu.Lock()
+	if wb.reevalRunning {
+		wb.reevalPending = true
+		wb.reevalMu.Unlock()
+		return
+	}
+	wb.reevalRunning = true
+	wb.reevalMu.Unlock()
+
+	wb.bgWG.Add(1)
+	go func() {
+		defer wb.bgWG.Done()
+		for {
+			if wb.closing.Load() {
+				wb.reevalMu.Lock()
+				wb.reevalRunning = false
+				wb.reevalPending = false
+				wb.reevalMu.Unlock()
+				return
+			}
+			if err := wb.autoReevaluate(); err != nil && !wb.closing.Load() {
+				wb.recordReload(reloadStatus{Time: time.Now(), Err: "re-evaluation: " + err.Error()})
+			} else if !wb.closing.Load() {
+				// Clear any stale re-evaluation error once a fresh pass succeeds.
+				wb.reloadMu.Lock()
+				hadErr := wb.lastReload.Err != ""
+				if hadErr && strings.HasPrefix(wb.lastReload.Err, "re-evaluation:") {
+					wb.lastReload.Err = ""
+				}
+				wb.reloadMu.Unlock()
+				if hadErr {
+					wb.publishStatusBar()
+				}
+			}
+			wb.reevalMu.Lock()
+			if !wb.reevalPending || wb.closing.Load() {
+				wb.reevalRunning = false
+				wb.reevalPending = false
+				wb.reevalMu.Unlock()
+				return
+			}
+			wb.reevalPending = false
+			wb.reevalMu.Unlock()
+		}
+	}()
+}
+
+// renderHeaderInfo summarizes the active workspace, agent driver, and file
+// watcher state for WorkbenchHeader.
+func (wb *workbench) renderHeaderInfo() view.HeaderInfo {
+	var parts []string
+	if wb.h.configPath != "" {
+		parts = append(parts, filepath.Base(wb.h.configPath))
+	}
+	if wb.h.rules != nil {
+		parts = append(parts, filepath.Base(wb.h.rules.Dir)+"/")
+	} else if wb.h.dataDir != "" && len(parts) == 0 {
+		parts = append(parts, filepath.Base(wb.h.dataDir))
+	}
+
+	agent := "solo (no agent)"
+	switch {
+	case wb.agentCfg.AgentCommand != "":
+		agent = "acp: " + filepath.Base(strings.Fields(wb.agentCfg.AgentCommand)[0])
+	case wb.agentCfg.Model != "":
+		agent = "kit: " + wb.agentCfg.Model
+	case os.Getenv("KIT_MODEL") != "":
+		agent = "kit: " + os.Getenv("KIT_MODEL")
+	}
+
+	watching := ""
+	switch {
+	case wb.h.configPath != "" || wb.h.rules != nil:
+		watching = "watching disk"
+	case len(wb.h.sess.rules)+len(wb.h.sess.aggRules) > 0:
+		watching = "rules not watched (use --rules)"
+	}
+
+	return view.HeaderInfo{
+		Workspace: strings.Join(parts, " · "),
+		Agent:     agent,
+		Watching:  watching,
+	}
+}
+
+// renderStatusBar builds the #workbench-status fragment reflecting the most
+// urgent persistent system state: active startup load, startup load failure,
+// fsnotify reload error, watcher error, last reload summary, or loaded summary.
+func (wb *workbench) renderStatusBar() html.Content {
+	if wb.isLoading() {
+		return view.WorkbenchStatus("loading dataset…", "info")
+	}
+	wb.reloadMu.Lock()
+	loadErr := wb.loadErr
+	loadSummary := wb.loadSummary
+	watcherErr := wb.watcherErr
+	lr := wb.lastReload
+	wb.reloadMu.Unlock()
+
+	switch {
+	case loadErr != "":
+		return view.WorkbenchStatus("load failed: "+loadErr, "error")
+	case lr.Err != "":
+		return view.WorkbenchStatus("reload failed (keeping last good state): "+lr.Err, "error")
+	case watcherErr != "":
+		return view.WorkbenchStatus("file watcher unavailable: "+watcherErr, "warn")
+	case len(lr.Changed) > 0:
+		ts := ""
+		if !lr.Time.IsZero() {
+			ts = lr.Time.Format("15:04:05") + " "
+		}
+		return view.WorkbenchStatus("reloaded "+ts+"— "+strings.Join(lr.Changed, ", "), "info")
+	case loadSummary != "":
+		return view.WorkbenchStatus(loadSummary, "info")
+	default:
+		return view.WorkbenchStatus("", "")
+	}
+}
+
+func (wb *workbench) publishStatusBar() {
+	wb.bus.Publish(datastar.Elements(wb.renderStatusBar()))
+}
+
+// emitResyncState writes authoritative predicates, browser panels, status bar,
+// busy state, and approval state to stream — used both on initial connect and
+// to recover cleanly if a slow subscriber overflowed its bus buffer.
+func (wb *workbench) emitResyncState(stream datastar.Stream, includePanels bool) error {
+	wb.h.mu.Lock()
+	base, derived := renderPredicates(wb.h.sess, wb.isLoading())
+	var schema, rules html.Content
+	if includePanels {
+		schema, rules = wb.renderBrowserPanels()
+	}
+	wb.h.mu.Unlock()
+
+	if err := stream.Emit(datastar.Batch(datastar.Elements(base), datastar.Elements(derived))); err != nil {
+		return err
+	}
+	key, convID, convName := wb.currentBusy()
+	if key != "" || includePanels {
+		if err := stream.Emit(datastar.Signal(map[string]any{
+			"busy": key, "busyConv": convID, "busyConvName": convName,
+		})); err != nil {
+			return err
+		}
+	}
+	events := []datastar.Event{datastar.Elements(wb.renderStatusBar())}
+	if includePanels {
+		events = append(events, datastar.Elements(schema), datastar.Elements(rules))
+	}
+	if err := stream.Emit(datastar.Batch(events...)); err != nil {
+		return err
+	}
+	awaiting, aconv := wb.currentApproval()
+	if awaiting || includePanels {
+		if err := stream.Emit(datastar.Signal(map[string]any{
+			"awaitingApproval": awaiting, "awaitingConv": aconv,
+		})); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // handleEvents is the page's one long-lived subscription connection
 // (doc/notes/datastar.md §8), opened once per page load by the
-// data-init="@get('/events', ...)" div in view.Page's body (both the
-// Facts and Rules views carry it, page-scoped rather than pane-scoped, so
-// a view with two Fact Browser panes still shares a single connection).
-// Ordering matters: subscribe to the bus BEFORE sending the initial
-// fragment, so a Transform-completed notification that lands mid-render is
-// queued rather than lost (the subscribe-before-render trap the design doc
-// calls out).
+// data-init="@get('/events', ...)" div in view.Page's body.
 func (wb *workbench) handleEvents(w http.ResponseWriter, r *http.Request) {
 	stream, err := datastar.RequestStream(w, r)
 	if err != nil {
@@ -839,30 +1120,8 @@ func (wb *workbench) handleEvents(w http.ResponseWriter, r *http.Request) {
 	sub := wb.bus.Subscribe() // 1. attach to the bus FIRST
 	defer sub.Close()
 
-	// 2. then send current state — just the #predicates-{base,derived}
-	// fragments, not the whole pane: re-emitting the subscribe div itself
-	// here would re-trigger Datastar's subscribe-on-mount behavior. Both
-	// fragments go out regardless of which Fact Browser pane(s) the current
-	// view actually has on screen; Datastar morphs whichever id is present
-	// and no-ops on the other (view/page.go's doc comment).
-	wb.h.mu.Lock()
-	base, derived := renderPredicates(wb.h.sess, wb.isLoading())
-	wb.h.mu.Unlock()
-	_ = stream.Emit(datastar.Batch(datastar.Elements(base), datastar.Elements(derived)))
-
-	// $busy defaults to '' client-side and this connection has seen no
-	// publishBusy calls yet, so a tab opened while a job is already running
-	// would otherwise show idle — no Stop control, and no visible feedback —
-	// until that job happens to end and publish "". Replaying the current
-	// key here (captured AFTER subscribing, so a transition landing in the
-	// gap is still caught by the subscription rather than missed entirely)
-	// fixes that for every fresh connection, not just ones that happen to be
-	// open when a job starts.
-	if key, convID, convName := wb.currentBusy(); key != "" {
-		_ = stream.Emit(datastar.Signal(map[string]any{
-			"busy": key, "busyConv": convID, "busyConvName": convName,
-		}))
-	}
+	// 2. emit current state (predicates, status bar, busy & approval signals)
+	_ = wb.emitResyncState(stream, false)
 
 	for { // 3. drain anything that arrived between 1 and 2, plus all future events
 		select {
@@ -871,6 +1130,11 @@ func (wb *workbench) handleEvents(w http.ResponseWriter, r *http.Request) {
 		case ev := <-sub.Events():
 			if err := stream.Emit(ev); err != nil {
 				return
+			}
+			if sub.ConsumeOverflow() {
+				if err := wb.emitResyncState(stream, true); err != nil {
+					return
+				}
 			}
 		}
 	}

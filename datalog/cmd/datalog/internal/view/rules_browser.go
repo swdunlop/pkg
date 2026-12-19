@@ -21,6 +21,7 @@ type RuleGroupItem struct {
 	File       string
 	Statements int
 	Facts      int
+	HasLattice bool
 }
 
 // RulesPanel renders the #rules-panel fragment: the group list and the
@@ -44,13 +45,18 @@ func RulesPanel(groups []RuleGroupItem) html.Content {
 }
 
 func ruleGroupRow(g RuleGroupItem) html.Content {
-	return tag.New("div.predicate-row").
+	row := tag.New("div.predicate-row").
 		Set("data-on:click", fmt.Sprintf("@get('/rules/%s/%d')", g.Head, g.Arity)).
 		Add(
 			html.Text(fmt.Sprintf("%s/%d", g.Head, g.Arity)),
-			tag.New("span.count", html.Text(fmt.Sprintf(" %d stmt · %d facts", g.Statements, g.Facts))),
-			tag.New("div.rule-group-file", tag.New("code", html.Text(g.File))),
 		)
+	if g.HasLattice {
+		row = row.Add(tag.New("span.badge", html.Text("lattice")))
+	}
+	return row.Add(
+		tag.New("span.count", html.Text(fmt.Sprintf(" %d stmt · %d facts", g.Statements, g.Facts))),
+		tag.New("div.rule-group-file", tag.New("code", html.Text(g.File))),
+	)
 }
 
 // RuleStatementInfo is one statement in a group's detail: its %% doc (may
@@ -77,6 +83,7 @@ type RuleGroupDetailInfo struct {
 	File           string
 	Revision       int
 	Facts          int
+	HasLattice     bool
 	Statements     []RuleStatementInfo
 	Uses           []RuleDepLink // body predicates of this group's own statements
 	UsedBy         []RuleDepLink // groups whose bodies reference this head
@@ -85,13 +92,17 @@ type RuleGroupDetailInfo struct {
 
 // RuleGroupDetail renders the #rule-group-detail fragment.
 func RuleGroupDetail(info RuleGroupDetailInfo) html.Content {
-	root := tag.New("div#rule-group-detail").Add(
-		tag.New("div.rule-detail-head").Add(
-			tag.New("h3", html.Text(fmt.Sprintf("%s/%d", info.Head, info.Arity))),
-			tag.New("span.count", html.Text(fmt.Sprintf("%d facts", info.Facts))),
-			tag.New("code.rule-detail-file", html.Text(fmt.Sprintf("%s · rev %d", info.File, info.Revision))),
-		),
+	head := tag.New("div.rule-detail-head").Add(
+		tag.New("h3", html.Text(fmt.Sprintf("%s/%d", info.Head, info.Arity))),
 	)
+	if info.HasLattice {
+		head = head.Add(tag.New("span.badge", html.Text("lattice")))
+	}
+	head = head.Add(
+		tag.New("span.count", html.Text(fmt.Sprintf("%d facts", info.Facts))),
+		tag.New("code.rule-detail-file", html.Text(fmt.Sprintf("%s · rev %d", info.File, info.Revision))),
+	)
+	root := tag.New("div#rule-group-detail").Add(head)
 	for _, s := range info.Statements {
 		stmt := tag.New("div.rule-statement")
 		if s.Doc != "" {
@@ -194,6 +205,22 @@ func HighlightDatalog(text string) html.Content {
 		case r == ':' && i+1 < len(runes) && runes[i+1] == '-':
 			span("dl-op", ":-")
 			i += 2
+		case r == '.' && i+1 < len(runes) && isIdentStart(runes[i+1]):
+			// Directive such as .lattice
+			j := i + 1
+			for j < len(runes) && isIdentRune(runes[j]) {
+				j++
+			}
+			span("dl-kw", string(runes[i:j]))
+			i = j
+		case r == '@' && i+1 < len(runes) && isIdentStart(runes[i+1]):
+			// Builtin or external predicate such as @starts_with / @time_diff
+			j := i + 1
+			for j < len(runes) && isIdentRune(runes[j]) {
+				j++
+			}
+			span("dl-pred", string(runes[i:j]))
+			i = j
 		case r >= '0' && r <= '9':
 			j := i
 			for j < len(runes) && (runes[j] >= '0' && runes[j] <= '9' || runes[j] == '.' || runes[j] == 'e' || runes[j] == 'E' || runes[j] == '-' && j > i) {
@@ -210,7 +237,8 @@ func HighlightDatalog(text string) html.Content {
 			switch {
 			case r >= 'A' && r <= 'Z' || r == '_':
 				span("dl-var", word)
-			case word == "not":
+			case word == "not" || word == "is" || word == "true" || word == "false" || word == "null" ||
+				word == "count" || word == "sum" || word == "min" || word == "max":
 				span("dl-kw", word)
 			default:
 				// Predicate position: identifier followed (past spaces) by '('.

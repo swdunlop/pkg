@@ -65,6 +65,75 @@ type SchemaDeclInfo struct {
 	Use   string
 }
 
+// SchemaParquetPredicateInfo is one predicate exposed by a Parquet table spec.
+type SchemaParquetPredicateInfo struct {
+	Name    string
+	Arity   int
+	Columns []string
+	Flags   []string
+	Use     string
+}
+
+// SchemaParquetTableInfo is one Parquet table entry rendered in the Schema tab.
+type SchemaParquetTableInfo struct {
+	Location        string // file path, partition glob, or "N partitions"
+	PartitionColumn string
+	PartitionCount  int
+	Predicates      []SchemaParquetPredicateInfo
+}
+
+// ParquetSchemaPanel renders #schema-panel for a parquetedb configuration,
+// showing tables, partitions, projected columns, flags (omit_null / unnest),
+// and declarations with deep links into the Facts tab.
+func ParquetSchemaPanel(tables []SchemaParquetTableInfo, decls []SchemaDeclInfo) html.Content {
+	root := tag.New("div#schema-panel")
+	if len(tables) == 0 && len(decls) == 0 {
+		return root.Add(tag.New("p.text-light", html.Text("no schema loaded")))
+	}
+	return root.Add(
+		When(len(tables) > 0, schemaParquetTablesSection(tables)),
+		When(len(decls) > 0, schemaDeclsSection(decls)),
+	)
+}
+
+func schemaParquetTablesSection(tables []SchemaParquetTableInfo) html.Content {
+	return tag.New("section.schema-section").Add(
+		tag.New("h3", html.Text("Parquet Tables")),
+		html.Map(tables, func(t SchemaParquetTableInfo) html.Content {
+			head := tag.New("div.schema-item-head").Add(
+				tag.New("code", html.Text(t.Location)),
+				tag.New("span.badge", html.Text("parquet")),
+			)
+			if t.PartitionColumn != "" {
+				label := "partition: " + t.PartitionColumn
+				if t.PartitionCount > 0 {
+					label = fmt.Sprintf("partition: %s (%d)", t.PartitionColumn, t.PartitionCount)
+				}
+				head = head.Add(tag.New("span.badge", html.Text(label)))
+			}
+			preds := make([]html.Content, 0, len(t.Predicates))
+			for _, p := range t.Predicates {
+				li := tag.New("li.schema-mapping").Add(
+					tag.New("span.schema-arrow", html.Text("→ ")),
+					FactsLink(p.Name, p.Arity, p.Name),
+					tag.New("code", html.Text("("+strings.Join(p.Columns, ", ")+")")),
+				)
+				for _, f := range p.Flags {
+					li = li.Add(html.Text(" "), tag.New("span.badge", html.Text(f)))
+				}
+				if p.Use != "" {
+					li = li.Add(tag.New("p.predicate-use", html.Text(p.Use)))
+				}
+				preds = append(preds, li)
+			}
+			return tag.New("div.schema-item").Add(
+				head,
+				tag.New("ul.schema-mappings").Add(preds...),
+			)
+		}),
+	)
+}
+
 // SchemaPanel renders the #schema-panel fragment: the whole authoring
 // schema, structurally. It carries a stable id so publishSessionChanged can
 // re-patch it after agent CRUD or an fsnotify reload.

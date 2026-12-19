@@ -56,11 +56,17 @@ func composerCommand(text string) (kind, rest string, ok bool) {
 // session file, and queues it for the next turn's preamble. It never
 // starts a turn.
 func (wb *workbench) runComposerCommand(convID string, mode conversationMode, kind, input string) {
+	convName := ""
+	if wb.conversations != nil {
+		if info, err := wb.conversations.Get(convID); err == nil {
+			convName = conversationTitle(*info)
+		}
+	}
 	var rendered html.Content
 	var result string
 	switch kind {
 	case "query":
-		rendered, result = wb.runComposerQuery(input)
+		rendered, result = wb.runComposerQuery(convID, convName, input)
 	case "expr":
 		rendered, result = wb.runComposerExpr(mode, input)
 	}
@@ -68,9 +74,47 @@ func (wb *workbench) runComposerCommand(convID string, mode conversationMode, ki
 
 	rec := commandRecord{Kind: kind, Input: input, Result: result}
 	wb.persistCommand(convID, rec)
+	wb.autoTitleFromCommand(convID, kind, input)
 	wb.cmdMu.Lock()
 	wb.pendingCmds[convID] = append(wb.pendingCmds[convID], rec)
 	wb.cmdMu.Unlock()
+}
+
+// autoTitleFromCommand names an untitled conversation from its first `?`/`!`
+// command so solo interactive query sessions don't all stay "untitled" in the
+// rail. When a kit agent owns the session file, the rename routes through its
+// SessionManager so the in-memory tree stays consistent.
+func (wb *workbench) autoTitleFromCommand(convID, kind, input string) {
+	if wb.conversations == nil || input == "" {
+		return
+	}
+	info, err := wb.conversations.Get(convID)
+	if err != nil || info.Name != "" {
+		return
+	}
+	marker := "? "
+	if kind == "expr" {
+		marker = "! "
+	}
+	title := truncateTitle(marker+input, conversationTitleMaxLen)
+	if title == "" {
+		return
+	}
+
+	wb.agentMu.Lock()
+	driver := wb.agent
+	ownsConv := wb.agentConvID == convID
+	wb.agentMu.Unlock()
+	if ownsConv {
+		if kd, ok := driver.(*kitDriver); ok && kd != nil {
+			_ = kd.k.GetSessionManager().SetSessionName(title)
+			wb.publishRail()
+			return
+		}
+	}
+	if wb.conversations.AutoTitle(convID, title) == nil {
+		wb.publishRail()
+	}
 }
 
 // runComposerQuery runs one `?` command through the same pipeline the
@@ -78,7 +122,7 @@ func (wb *workbench) runComposerCommand(convID string, mode conversationMode, ki
 // resolved --eval-timeout, outcomes ordered by classifyQueryOutcome),
 // returning the transcript rendering and the plain-text summary for
 // persistence/preamble.
-func (wb *workbench) runComposerQuery(input string) (html.Content, string) {
+func (wb *workbench) runComposerQuery(convID, convName, input string) (html.Content, string) {
 	echo := queryEcho("? " + input)
 	if input == "" {
 		return html.Group{echo, commandError("no query given")}, "error: no query given"
@@ -112,8 +156,8 @@ func (wb *workbench) runComposerQuery(input string) (html.Content, string) {
 			"error: another command is already running"
 	}
 	defer done()
-	wb.publishBusy("query")
-	defer wb.publishBusy("")
+	wb.startBusy("query", convID, convName)
+	defer wb.endBusy("query")
 
 	ctx, cancel := wb.h.evalContext(jobCtx)
 	defer cancel()
@@ -130,6 +174,9 @@ func (wb *workbench) runComposerQuery(input string) (html.Content, string) {
 			}
 			defer snap.close()
 			rows, vars, _, err := snap.runQuery(ctx, &q)
+			if snap.derived != nil {
+				wb.h.cacheDerivedQuery(snap.derived, snap.derivedProv, snap.gen)
+			}
 			if err == nil {
 				blk = renderQueryResult(q.String(), vars, rows)
 			}

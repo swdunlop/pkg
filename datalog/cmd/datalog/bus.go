@@ -2,6 +2,7 @@ package main
 
 import (
 	"sync"
+	"sync/atomic"
 
 	"github.com/swdunlop/html-go/datastar"
 )
@@ -25,11 +26,19 @@ type bus struct {
 // user, so a dropped notification just means the next one repaints
 // everything current anyway).
 type subscriber struct {
-	ch chan datastar.Event
-	b  *bus
+	ch         chan datastar.Event
+	b          *bus
+	overflowed atomic.Bool
 }
 
-const subscriberBuffer = 8
+const subscriberBuffer = 256
+
+// ConsumeOverflow reports whether one or more events were dropped for this
+// subscriber due to a full channel, resetting the flag so the SSE loop can
+// resync authoritative state once the consumer catches up.
+func (s *subscriber) ConsumeOverflow() bool {
+	return s.overflowed.Swap(false)
+}
 
 // newBus constructs an empty bus.
 func newBus() *bus {
@@ -69,7 +78,8 @@ func (b *bus) Publish(ev datastar.Event) {
 	for sub := range b.subs {
 		select {
 		case sub.ch <- ev:
-		default: // subscriber too slow; drop rather than block the publisher
+		default: // subscriber too slow; mark overflow so handleEvents can resync
+			sub.overflowed.Store(true)
 		}
 	}
 }

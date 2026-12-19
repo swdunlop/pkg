@@ -256,9 +256,11 @@ func (h *mcpHandlers) putRuleGroup(in putRuleGroupInput) (putRuleGroupOutput, er
 		g := h.rules.Groups[k]
 		prospective.Rules = append(prospective.Rules, g.Rules...)
 		prospective.AggRules = append(prospective.AggRules, g.AggRules...)
+		prospective.Lattices = append(prospective.Lattices, g.Lattices...)
 	}
 	prospective.Rules = append(prospective.Rules, newGroup.Rules...)
 	prospective.AggRules = append(prospective.AggRules, newGroup.AggRules...)
+	prospective.Lattices = append(prospective.Lattices, newGroup.Lattices...)
 
 	if _, err := seminaive.New(defaultEngineOpts(h.sess.engineOpts...)...).Compile(prospective); err != nil {
 		return putRuleGroupOutput{}, fmt.Errorf("put_rule_group: %s/%d compiles alone but breaks the full ruleset: %w",
@@ -290,6 +292,7 @@ func (h *mcpHandlers) putRuleGroup(in putRuleGroupInput) (putRuleGroupOutput, er
 		Text:     verbatimText,
 		Rules:    newGroup.Rules,
 		AggRules: newGroup.AggRules,
+		Lattices: newGroup.Lattices,
 		Revision: newRevision,
 	}
 	if isCreate {

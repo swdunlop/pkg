@@ -19,3 +19,9 @@ var WorkbenchCSS []byte
 //
 //go:embed datastar.js
 var DatastarJS []byte
+
+// WorkbenchJS is the small vanilla-JS helper bundle (transcript auto-scroll,
+// SSE disconnect badge, keyboard/composer ergonomics), served at /workbench.js.
+//
+//go:embed workbench.js
+var WorkbenchJS []byte

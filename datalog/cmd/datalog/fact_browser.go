@@ -52,33 +52,29 @@ func (wb *workbench) handleFacts(w http.ResponseWriter, r *http.Request) {
 
 	wb.h.mu.Lock()
 	db, dbErr := wb.h.sess.evaluatedDB()
+	closer := wb.h.sess.dataCloser
+	if closer != nil {
+		closer.acquire()
+	}
 	derived := isDerivedPredicate(wb.h.sess, name, arity)
 	provOK := wb.h.sess.provenanceEnabled
 	prov := wb.h.sess.derivedProv
 	decl, use := declarationForHeader(wb.h.sess, name, arity)
 	wb.h.mu.Unlock()
+	if closer != nil {
+		defer closer.release()
+	}
 	if dbErr != nil {
 		_ = stream.Emit(datastar.Elements(view.FactsTable(name, arity, nil, nil, offset, 0, false, "")))
 		return
 	}
-	// The "why?" affordance (doc/features/provenance.md's Fact Browser
-	// surface) only makes sense for a derived (IDB) predicate with
-	// provenance actually enabled — a base-fact row has no witness to
-	// explain by construction (see seminaive.Provenance's Base marker), and
-	// showing the button when provenance is off would just produce an error
-	// on every click.
 	showWhy := derived && provOK
 
-	// total comes from PredicateCounts — O(#predicates), not a full fact
-	// scan — so paging deep into a 300k-fact predicate no longer re-counts
-	// every fact on every Load More (doc/features/workbench-scale.md design
-	// decision 5: "total is the cheap half"). The window walk below stays
-	// O(offset) — Load More is sequential, so amortized it is one scan; the
-	// early break at a full page keeps each request from scanning past its
-	// own window. countedTotal stays false only for a non-*memory.Database,
-	// which no session path produces (evaluatedDB's contract) — the full
-	// walk below then counts as it always did.
-	total := 0
+	// total comes from FactCount when known (O(1) on memory DB and single-file
+	// Parquet). When FactCount < 0 (lazy multi-partition, omit_null, or unnest
+	// Parquet tables), cap the scan at offset+factsPageSize+1 so expanding a
+	// huge table never triggers a full scan just to compute a total count.
+	total := -1
 	countedTotal := false
 	if cdb, ok := db.(datalog.CountedDatabase); ok {
 		if n := cdb.FactCount(name, arity); n >= 0 {
@@ -87,10 +83,11 @@ func (wb *workbench) handleFacts(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	var page [][]html.Content
+	hasMore := false
 	i := 0
 	for row, err := range db.Facts(r.Context(), name, arity) {
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			_ = stream.Emit(datastar.Elements(view.FactsError(name, arity, err.Error())))
 			return
 		}
 		if i >= offset && len(page) < factsPageSize {
@@ -98,13 +95,18 @@ func (wb *workbench) handleFacts(w http.ResponseWriter, r *http.Request) {
 			if countedTotal && len(page) == factsPageSize {
 				break
 			}
+		} else if !countedTotal && i >= offset+factsPageSize {
+			// At least one more row exists past this page; stop scanning.
+			hasMore = true
+			break
 		}
 		i++
-		if !countedTotal {
-			total = i
-		}
 	}
-	hasMore := offset+len(page) < total
+	if countedTotal {
+		hasMore = offset+len(page) < total
+	} else if !hasMore {
+		total = i
+	}
 
 	header := factHeaderNames(decl, arity)
 	if showWhy {
@@ -469,15 +471,22 @@ func renderPredicates(sess *session, loading bool) (base, derived html.Content) 
 		arity int
 	}
 	counts := map[key]int{}
+	estimated := map[key]bool{}
 
 	db, err := sess.evaluatedDB()
 	if err == nil {
-		// evaluatedDB always yields a *memory.Database under the hood (see
-		// mcp.go's listPredicates); PredicateCounts gives each count in O(1)
-		// instead of scanning every fact of every predicate under wb.h.mu.
 		if cdb, ok := db.(datalog.CountedDatabase); ok {
+			re, hasEst := db.(datalog.RowEstimator)
 			for pa, n := range cdb.PredicateCounts() {
-				counts[key{pa.Name, pa.Arity}] = int(n)
+				k := key{pa.Name, pa.Arity}
+				if n < 0 && hasEst {
+					if est, ok := re.EstimateRows(pa.Name, pa.Arity); ok && est >= 0 {
+						counts[k] = int(est)
+						estimated[k] = true
+						continue
+					}
+				}
+				counts[k] = int(n)
 			}
 		}
 	}
@@ -501,10 +510,11 @@ func renderPredicates(sess *session, loading bool) (base, derived html.Content) 
 	var baseEntries, derivedEntries []view.PredicateEntry
 	for k, n := range counts {
 		e := view.PredicateEntry{
-			Name:    k.name,
-			Arity:   k.arity,
-			Facts:   n,
-			Derived: isDerived[k],
+			Name:      k.name,
+			Arity:     k.arity,
+			Facts:     n,
+			Estimated: estimated[k],
+			Derived:   isDerived[k],
 		}
 		if e.Derived {
 			derivedEntries = append(derivedEntries, e)

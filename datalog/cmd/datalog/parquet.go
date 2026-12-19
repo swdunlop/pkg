@@ -49,14 +49,20 @@ func parseParquetConfig(data []byte, path string) (parquetedb.Config, error) {
 	return cfg, nil
 }
 
-func loadParquetData(ctx context.Context, data []byte, configPath, dataDir string) (*parquetedb.Database, error) {
+func loadParquetData(ctx context.Context, data []byte, configPath, dataDir string) (*parquetedb.Database, parquetedb.Config, error) {
 	cfg, err := parseParquetConfig(data, configPath)
 	if err != nil {
-		return nil, err
+		return nil, parquetedb.Config{}, err
 	}
 	opts := parquetedb.Options{}
+	var db *parquetedb.Database
 	if strings.HasSuffix(strings.ToLower(dataDir), ".zip") {
-		return parquetedb.OpenZip(ctx, cfg, dataDir, opts)
+		db, err = parquetedb.OpenZip(ctx, cfg, dataDir, opts)
+	} else {
+		db, err = parquetedb.OpenLocal(ctx, cfg, dataDir, opts)
 	}
-	return parquetedb.OpenLocal(ctx, cfg, dataDir, opts)
+	if err != nil {
+		return nil, parquetedb.Config{}, err
+	}
+	return db, cfg, nil
 }

@@ -75,6 +75,7 @@ func (g *consentGate) Request(ctx context.Context, action, oldText, newText stri
 		g.wb.permMu.Lock()
 		delete(g.wb.pendingPerm, requestID)
 		g.wb.permMu.Unlock()
+		g.wb.publishApprovalState()
 	}()
 
 	// The card is a "permission" entry so handleAnswer's morph-to-resolved
@@ -94,6 +95,7 @@ func (g *consentGate) Request(ctx context.Context, action, oldText, newText stri
 	g.wb.permMu.Lock()
 	g.wb.pendingPerm[ev.RequestID] = pendingPermission{entryID: entryID, event: ev, tab: g.convID}
 	g.wb.permMu.Unlock()
+	g.wb.publishApprovalState()
 
 	select {
 	case approved := <-ch:

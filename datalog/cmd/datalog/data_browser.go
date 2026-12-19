@@ -33,11 +33,20 @@ func (wb *workbench) handleDataList(w http.ResponseWriter, r *http.Request) {
 	}
 
 	wb.h.mu.Lock()
+	isParquet := wb.h.sess.parquetCfg != nil
 	files := make([]string, 0, len(wb.h.sess.cfg.Sources))
 	for _, src := range wb.h.sess.cfg.Sources {
 		files = append(files, src.File)
 	}
 	wb.h.mu.Unlock()
+
+	if isParquet {
+		_ = stream.Emit(datastar.Batch(
+			datastar.Elements(view.DataFileNotice("Parquet dataset loaded — browse tables in Schema and Facts.")),
+			datastar.Elements(view.DataDetail("", 0, tag.New("p.text-light", html.Text("Parquet configs query columnar files directly; JSONL record inspection is not used.")))),
+		))
+		return
+	}
 
 	_ = stream.Emit(datastar.Elements(view.DataFileList(files)))
 	if len(files) > 0 {

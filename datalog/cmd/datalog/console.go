@@ -38,10 +38,9 @@ type consoleEntry struct {
 	content html.Content
 }
 
-// consoleLogCap bounds the scrollback across ALL conversations. Oldest
-// entries fall off the server log; a long-history conversation re-renders
-// from its session file on the next restart-then-open anyway
-// (seedTranscript), so the cap bounds memory, not history.
+// consoleLogCap bounds the scrollback PER conversation so activity in one
+// conversation never evicts entries from another (which would otherwise leave
+// a partial in-memory log and prevent seedTranscript from rehydrating history).
 const consoleLogCap = 200
 
 // Append adds a new entry to tab's log and returns its id (for later
@@ -53,8 +52,23 @@ func (c *consoleLog) Append(tab, kind string, content ...html.Content) (uint64, 
 	id := c.seq
 	rendered := view.ConsoleEntry(id, kind, content...)
 	c.entries = append(c.entries, consoleEntry{id: id, tab: tab, content: rendered})
-	if len(c.entries) > consoleLogCap {
-		c.entries = c.entries[len(c.entries)-consoleLogCap:]
+	// Enforce consoleLogCap per tab without touching other conversations.
+	count := 0
+	for _, e := range c.entries {
+		if e.tab == tab {
+			count++
+		}
+	}
+	if excess := count - consoleLogCap; excess > 0 {
+		kept := c.entries[:0]
+		for _, e := range c.entries {
+			if e.tab == tab && excess > 0 {
+				excess--
+				continue
+			}
+			kept = append(kept, e)
+		}
+		c.entries = kept
 	}
 	return id, rendered
 }
@@ -154,6 +168,9 @@ func (wb *workbench) handleAnswer(w http.ResponseWriter, r *http.Request) {
 		delete(wb.pendingPerm, requestID)
 	}
 	wb.permMu.Unlock()
+	if ok {
+		wb.publishApprovalState()
+	}
 	if !ok {
 		// The button bakes its own conversation id into the URL (see
 		// permissionEntry), so even a request the server no longer tracks

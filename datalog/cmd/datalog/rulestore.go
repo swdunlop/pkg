@@ -258,6 +258,7 @@ type ruleStoreGroup struct {
 	Text     string
 	Rules    []syntax.Rule
 	AggRules []syntax.AggregateRule
+	Lattices []syntax.LatticeDecl
 
 	// Revision is this group's in-memory, per-process edit counter (phase 1b,
 	// doc/features/workbench-v2.md design decision 4's "per-part revision
@@ -423,6 +424,7 @@ func loadRuleStore(dir string) (*ruleStore, error) {
 			Text:     strings.TrimRight(string(data), "\n"),
 			Rules:    g.Rules,
 			AggRules: g.AggRules,
+			Lattices: g.Lattices,
 		}
 		rs.Order = append(rs.Order, key)
 	}

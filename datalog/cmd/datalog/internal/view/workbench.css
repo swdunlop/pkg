@@ -43,6 +43,148 @@ body {
   overflow: hidden;
 }
 
+/* Compact top status bar: workspace identity, persistent load/reload status,
+ * global Stop control for non-agent jobs, and SSE connection badge. */
+header#workbench-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-2) var(--space-4);
+  background: var(--card);
+  border-bottom: 1px solid var(--border);
+  font-size: var(--text-7);
+  min-height: 2.25rem;
+}
+.wb-meta,
+.wb-status-group {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+.wb-brand {
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+.wb-workspace,
+.wb-watch {
+  color: var(--muted-foreground);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.wb-badge {
+  flex: none;
+  font-size: var(--text-8, 0.7rem);
+  color: var(--muted-foreground);
+  background: var(--faint);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-full);
+  padding: 0 var(--space-2);
+}
+#workbench-status {
+  padding: 2px var(--space-2);
+  border-radius: var(--radius-medium);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 38rem;
+}
+#workbench-status.info {
+  color: var(--muted-foreground);
+}
+#workbench-status.warn {
+  background: light-dark(#fff3cd, #3d3218);
+  color: light-dark(#664d03, #ebcb8b);
+  border: 1px solid light-dark(#ffda6a, #6c5723);
+}
+#workbench-status.error {
+  background: var(--danger);
+  color: var(--danger-foreground);
+}
+#job-control {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+.wb-job-label {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  color: var(--primary);
+}
+button#job-stop {
+  padding: 2px var(--space-2);
+  font-size: var(--text-7);
+  border: 1px solid var(--danger);
+  border-radius: var(--radius-medium);
+  background: transparent;
+  color: var(--danger);
+  cursor: pointer;
+}
+button#job-stop:hover {
+  background: var(--danger);
+  color: var(--danger-foreground);
+}
+#sse-status {
+  flex: none;
+  padding: 2px var(--space-2);
+  border-radius: var(--radius-medium);
+  background: light-dark(#fff3cd, #3d3218);
+  color: light-dark(#664d03, #ebcb8b);
+}
+#sse-status.error {
+  background: var(--danger);
+  color: var(--danger-foreground);
+}
+#toast {
+  position: fixed;
+  top: var(--space-3);
+  right: var(--space-4);
+  z-index: 100;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-medium);
+  background: var(--card);
+  border: 1px solid var(--border);
+  box-shadow: 0 4px 12px rgb(0 0 0 / 0.25);
+  font-size: var(--text-7);
+}
+#toast.error {
+  background: var(--danger);
+  color: var(--danger-foreground);
+  border-color: var(--danger);
+}
+
+/* Jump-to-latest pill when scrolled up in transcript. */
+div#conv-main {
+  position: relative;
+}
+button#scroll-latest {
+  position: absolute;
+  right: var(--space-4);
+  bottom: 6.5rem;
+  z-index: 10;
+  padding: 2px var(--space-3);
+  font-size: var(--text-7);
+  border: 1px solid var(--primary);
+  border-radius: var(--radius-full);
+  background: var(--card);
+  color: var(--primary);
+  cursor: pointer;
+  box-shadow: 0 2px 8px rgb(0 0 0 / 0.2);
+}
+button#scroll-latest:hover {
+  background: var(--primary);
+  color: var(--primary-foreground);
+}
+.agent-activity.awaiting {
+  color: var(--danger);
+  font-weight: 600;
+}
+
 /* Two halves (workbench-v2 design decision 2): conversations left,
  * browser right. main fills the viewport (body is the flex container);
  * each half manages its own scrolling. */
