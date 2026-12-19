@@ -3,8 +3,8 @@ module swdunlop.dev/pkg/datalog/cmd/datalog
 go 1.26.4
 
 require (
-	swdunlop.dev/pkg/datalog v0.1.0
-	swdunlop.dev/pkg/datalog/parquetedb v0.1.0
+	swdunlop.dev/pkg/datalog v0.1.1
+	swdunlop.dev/pkg/datalog/parquetedb v0.1.1
 )
 
 require (
