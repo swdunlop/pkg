@@ -176,7 +176,7 @@ func (fh *fileHandle) resolveCols(pb *predBinding) ([]columnInfo, error) {
 			cols[i] = ci
 			continue
 		}
-		if ci.termType != exp.termType || ci.repeated != exp.repeated {
+		if ci.termType != exp.termType || ci.repeated != exp.repeated || (ci.kind == kindJSON) != (exp.kind == kindJSON) {
 			return nil, fmt.Errorf("parquetedb: schema drift in %s: column %q has incompatible type (got %v/repeated=%v, expected %v/repeated=%v)",
 				fh.path, exp.name, ci.termType, ci.repeated, exp.termType, exp.repeated)
 		}
@@ -626,26 +626,39 @@ func (db *Database) Query(ctx context.Context, pred string, terms ...datalog.Ter
 }
 
 // FactCount implements datalog.CountedDatabase in O(1) from Parquet footers
-// without reading data pages. Returns -1 when exact count cannot be determined
-// without scanning (e.g. omit_null, unnest, or unopened lazy partitions).
+// (and optional Manifest row counts) without reading data pages. Returns -1
+// when exact count cannot be determined without scanning (e.g. non-empty
+// omit_null or unnest predicates, or unopened lazy partitions without Manifest).
 func (db *Database) FactCount(pred string, arity int) int64 {
 	pb, ok := db.preds[datalog.PredArity{Name: pred, Arity: arity}]
 	if !ok {
 		return 0
 	}
-	if pb.omitNull || pb.unnestIdx >= 0 {
-		return -1
-	}
 	var total int64
+	allKnown := true
 	for _, fh := range pb.files {
 		fh.mu.Lock()
 		pf := fh.pf
 		opened := fh.opened
 		fh.mu.Unlock()
-		if !opened || pf == nil {
-			return -1
+		if opened && pf != nil {
+			total += pf.NumRows()
+		} else if db.opts.Manifest != nil {
+			if fm, ok := db.opts.Manifest.Files[fh.path]; ok {
+				total += fm.NumRows
+				continue
+			}
+			allKnown = false
+		} else {
+			allKnown = false
 		}
-		total += pf.NumRows()
+	}
+	if allKnown && total == 0 {
+		// Zero underlying Parquet rows guarantees zero facts even with omit_null or unnest.
+		return 0
+	}
+	if pb.omitNull || pb.unnestIdx >= 0 || !allKnown {
+		return -1
 	}
 	return total
 }

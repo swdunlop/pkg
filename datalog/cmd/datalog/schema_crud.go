@@ -67,6 +67,12 @@ import (
 var errSchemaPathRequired = fmt.Errorf("schema editing requires the session to be started with -c " +
 	"(a schema file path); this session has no schema file to read or write")
 
+// errParquetSchemaReadOnly is returned by schema CRUD tools when the session is
+// backed by a parquetedb tables config rather than a jsonfacts config, so
+// jsonfacts serialization can never overwrite a Parquet YAML/JSON file on disk.
+var errParquetSchemaReadOnly = fmt.Errorf("schema editing tools (put_source/put_matcher/put_declaration) " +
+	"only support jsonfacts schemas; this session is backed by a read-only parquetedb tables config")
+
 // schemaRevisions tracks the in-memory, per-process revision counter for
 // every keyed schema item currently loaded, keyed by the same key types
 // schema_serialize.go defines for sorting (matcherKey, declarationKey) plus
@@ -263,6 +269,9 @@ func (h *mcpHandlers) commitSchemaWrite(
 	text string, authoring, runtime jsonfacts.Config, db *memory.Database,
 	recheck func(newRevs *schemaRevisions) bool,
 ) (result schemaWriteResult, ok bool, err error) {
+	if h.sess.parquetCfg != nil {
+		return schemaWriteResult{}, false, errParquetSchemaReadOnly
+	}
 	if h.sess.schemaText != snapshotSchemaText {
 		// The whole document moved on since this write's step-1 snapshot —
 		// a vim save, another agent write, or anything else that reached
@@ -370,6 +379,10 @@ func (h *mcpHandlers) putSource(in putSourceInput) (putSourceOutput, error) {
 	}
 
 	h.mu.Lock()
+	if h.sess.parquetCfg != nil {
+		h.mu.Unlock()
+		return putSourceOutput{}, errParquetSchemaReadOnly
+	}
 	snapshotText := h.sess.schemaText
 	cfg := h.sess.authoringCfg
 	current, exists := findSource(cfg.Sources, in.File)
@@ -445,6 +458,10 @@ func (h *mcpHandlers) deleteSource(in deleteSourceInput) (deleteSourceOutput, er
 	}
 
 	h.mu.Lock()
+	if h.sess.parquetCfg != nil {
+		h.mu.Unlock()
+		return deleteSourceOutput{}, errParquetSchemaReadOnly
+	}
 	snapshotText := h.sess.schemaText
 	cfg := h.sess.authoringCfg
 	current, exists := findSource(cfg.Sources, in.File)
@@ -565,6 +582,10 @@ func (h *mcpHandlers) putMatcher(in putMatcherInput) (putMatcherOutput, error) {
 	key := matcherKeyOf(in.Matcher)
 
 	h.mu.Lock()
+	if h.sess.parquetCfg != nil {
+		h.mu.Unlock()
+		return putMatcherOutput{}, errParquetSchemaReadOnly
+	}
 	snapshotText := h.sess.schemaText
 	cfg := h.sess.authoringCfg
 	current, exists := findMatcher(cfg.Matchers, key)
@@ -642,6 +663,10 @@ func (h *mcpHandlers) deleteMatcher(in deleteMatcherInput) (deleteMatcherOutput,
 	key := matcherKey{Predicate: in.Predicate, Term: in.Term, CaseInsensitive: in.CaseInsensitive, Windash: in.Windash}
 
 	h.mu.Lock()
+	if h.sess.parquetCfg != nil {
+		h.mu.Unlock()
+		return deleteMatcherOutput{}, errParquetSchemaReadOnly
+	}
 	snapshotText := h.sess.schemaText
 	cfg := h.sess.authoringCfg
 	current, exists := findMatcher(cfg.Matchers, key)
@@ -758,6 +783,10 @@ func (h *mcpHandlers) putDeclaration(in putDeclarationInput) (putDeclarationOutp
 	key := declarationKeyOf(in.Declaration)
 
 	h.mu.Lock()
+	if h.sess.parquetCfg != nil {
+		h.mu.Unlock()
+		return putDeclarationOutput{}, errParquetSchemaReadOnly
+	}
 	snapshotText := h.sess.schemaText
 	cfg := h.sess.authoringCfg
 	current, exists := findDeclaration(cfg.Declarations, key)
@@ -833,6 +862,10 @@ func (h *mcpHandlers) deleteDeclaration(in deleteDeclarationInput) (deleteDeclar
 	key := declarationKey{Name: in.Name, Arity: in.Arity}
 
 	h.mu.Lock()
+	if h.sess.parquetCfg != nil {
+		h.mu.Unlock()
+		return deleteDeclarationOutput{}, errParquetSchemaReadOnly
+	}
 	snapshotText := h.sess.schemaText
 	cfg := h.sess.authoringCfg
 	current, exists := findDeclaration(cfg.Declarations, key)

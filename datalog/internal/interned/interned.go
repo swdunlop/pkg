@@ -68,11 +68,32 @@ func (vs *VarSub) Clear(idx int) {
 
 // --- Compiled atoms (pre-interned rule terms) ---
 
+// CompiledTerm VarIdx sentinel values. Non-negative indices address VarSub.Vals.
+const (
+	// ConstVarIdx marks a CompiledTerm holding a pre-interned constant (ConstID).
+	ConstVarIdx int8 = -1
+	// WildcardVarIdx marks a single-occurrence anonymous/don't-care variable
+	// that matches any value without occupying a VarSub slot.
+	WildcardVarIdx int8 = -2
+)
+
 // CompiledTerm is a rule term with constants pre-interned to uint64 IDs.
 type CompiledTerm struct {
 	VarName string // non-empty for variables
-	VarIdx  int8   // per-rule variable index (-1 for constants)
-	ConstID uint64 // pre-interned constant ID (valid when VarName == "")
+	VarIdx  int8   // per-rule variable index (>=0), ConstVarIdx (-1), or WildcardVarIdx (-2)
+	ConstID uint64 // pre-interned constant ID (valid when VarIdx == ConstVarIdx)
+}
+
+// NextVarIdx returns the next available non-negative VarSub slot in varMap,
+// ignoring pre-populated WildcardVarIdx entries.
+func NextVarIdx(varMap map[string]int8) int8 {
+	var n int8
+	for _, idx := range varMap {
+		if idx >= 0 {
+			n++
+		}
+	}
+	return n
 }
 
 // CompiledAtom is a rule atom with predicate and constants pre-interned.
@@ -116,18 +137,18 @@ func CompileAtomV(pred string, terms []datalog.Term, dict *Dict, varMap map[stri
 		switch v := t.(type) {
 		case datalog.Variable:
 			name := string(v)
-			idx := int8(-1)
+			idx := ConstVarIdx
 			if varMap != nil {
 				if existing, ok := varMap[name]; ok {
 					idx = existing
 				} else {
-					idx = int8(len(varMap))
+					idx = NextVarIdx(varMap)
 					varMap[name] = idx
 				}
 			}
 			compiled[i] = CompiledTerm{VarName: name, VarIdx: idx}
 		case datalog.Constant:
-			compiled[i] = CompiledTerm{VarIdx: -1, ConstID: dict.InternConstant(v)}
+			compiled[i] = CompiledTerm{VarIdx: ConstVarIdx, ConstID: dict.InternConstant(v)}
 		}
 	}
 	return CompiledAtom{
@@ -316,6 +337,9 @@ func GroundCompiled(ca CompiledAtom, sub InternedSub) (InternedFact, bool) {
 func AllTermsBoundV(ca CompiledAtom, sub *VarSub) bool {
 	for i := range ca.Arity {
 		t := ca.Terms[i]
+		if t.VarIdx == WildcardVarIdx {
+			return false
+		}
 		if t.VarIdx >= 0 {
 			if sub.Mask>>uint(t.VarIdx)&1 == 0 {
 				return false
@@ -338,6 +362,9 @@ func HashAndGroundV(ca CompiledAtom, sub *VarSub) (InternedFact, uint64, bool) {
 		t := ca.Terms[i]
 		h ^= 0xff
 		h *= FNVPrime64
+		if t.VarIdx == WildcardVarIdx {
+			return InternedFact{}, 0, false
+		}
 		if t.VarIdx >= 0 {
 			if sub.Mask>>uint(t.VarIdx)&1 == 0 {
 				return InternedFact{}, 0, false
@@ -361,6 +388,9 @@ func GroundV(ca CompiledAtom, sub *VarSub) (InternedFact, bool) {
 	f.Arity = ca.Arity
 	for i := range ca.Arity {
 		t := ca.Terms[i]
+		if t.VarIdx == WildcardVarIdx {
+			return InternedFact{}, false
+		}
 		if t.VarIdx >= 0 {
 			if sub.Mask>>uint(t.VarIdx)&1 == 0 {
 				return InternedFact{}, false
@@ -393,6 +423,9 @@ func UnifyV(ca CompiledAtom, fact *InternedFact, sub *VarSub) bool {
 	for i := range ca.Arity {
 		val := fact.Values[i]
 		t := ca.Terms[i]
+		if t.VarIdx == WildcardVarIdx {
+			continue
+		}
 		if t.VarIdx < 0 {
 			if t.ConstID != val {
 				return false
@@ -418,6 +451,9 @@ func BoundArgsV(ca CompiledAtom, sub *VarSub) BoundSet {
 	var bs BoundSet
 	for i := range ca.Arity {
 		t := ca.Terms[i]
+		if t.VarIdx == WildcardVarIdx {
+			continue
+		}
 		if t.VarIdx < 0 {
 			bs.Set(i, t.ConstID)
 		} else if sub.Mask>>uint(t.VarIdx)&1 != 0 {

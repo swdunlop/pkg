@@ -82,26 +82,37 @@ func cmdList(r *repl, _ string) error {
 		pred  string
 		arity int
 	}
-	counts := map[predArity]int64{}
+	type predCount struct {
+		exact   int64 // >= 0 when exact, -1 when unknown without scanning
+		est     int64
+		hasEst  bool
+	}
+	counts := map[predArity]predCount{}
 	db, err := r.buildDB()
 	if err != nil {
 		return err
 	}
 	cdb, hasCount := db.(datalog.CountedDatabase)
+	rem, hasEst := db.(datalog.RowEstimator)
 	for pred, arity := range db.Predicates() {
 		key := predArity{pred, arity}
 		if hasCount {
-			if n := cdb.FactCount(pred, arity); n >= 0 {
-				counts[key] = n
-				continue
+			n := cdb.FactCount(pred, arity)
+			pc := predCount{exact: n}
+			if n < 0 && hasEst {
+				pc.est, pc.hasEst = rem.EstimateRows(pred, arity)
 			}
+			counts[key] = pc
+			continue
 		}
+		var n int64
 		for _, err := range db.Facts(context.Background(), pred, arity) {
 			if err != nil {
 				return err
 			}
-			counts[key]++
+			n++
 		}
+		counts[key] = predCount{exact: n}
 	}
 	if len(counts) == 0 {
 		fmt.Fprintln(r.out, "No facts in database.")
@@ -118,7 +129,14 @@ func cmdList(r *repl, _ string) error {
 		return keys[i].arity < keys[j].arity
 	})
 	for _, k := range keys {
-		fmt.Fprintf(r.out, "  %s/%d  (%d facts)\n", k.pred, k.arity, counts[k])
+		pc := counts[k]
+		if pc.exact >= 0 {
+			fmt.Fprintf(r.out, "  %s/%d  (%d facts)\n", k.pred, k.arity, pc.exact)
+		} else if pc.hasEst {
+			fmt.Fprintf(r.out, "  %s/%d  (~%d rows est.)\n", k.pred, k.arity, pc.est)
+		} else {
+			fmt.Fprintf(r.out, "  %s/%d  (count unknown)\n", k.pred, k.arity)
+		}
 	}
 	return nil
 }
@@ -186,8 +204,20 @@ func cmdDescribe(r *repl, args string) error {
 	if err != nil {
 		return err
 	}
+	db, _ := r.evaluatedDB()
+	rem, hasEst := db.(datalog.RowEstimator)
 	for _, a := range result.Arities {
-		fmt.Fprintf(r.out, "%s/%d  (%d facts)\n", result.Name, a.Arity, a.FactCount)
+		if a.FactCount >= 0 {
+			fmt.Fprintf(r.out, "%s/%d  (%d facts)\n", result.Name, a.Arity, a.FactCount)
+		} else if hasEst {
+			if est, ok := rem.EstimateRows(result.Name, a.Arity); ok {
+				fmt.Fprintf(r.out, "%s/%d  (~%d rows est.)\n", result.Name, a.Arity, est)
+			} else {
+				fmt.Fprintf(r.out, "%s/%d  (count unknown)\n", result.Name, a.Arity)
+			}
+		} else {
+			fmt.Fprintf(r.out, "%s/%d  (count unknown)\n", result.Name, a.Arity)
+		}
 		if a.Declaration != nil {
 			if a.Declaration.Use != "" {
 				fmt.Fprintf(r.out, "  use: %s\n", a.Declaration.Use)

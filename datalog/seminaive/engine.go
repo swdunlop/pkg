@@ -211,12 +211,12 @@ func WithProfile(fn func([]StratumStats)) Option {
 	return func(e *Engine) { e.profile = fn }
 }
 
-// New creates a new semi-naive Engine. The JSON destructuring builtins
-// (@json_get, @json_len, @json_type, @json_slice, @json_each, @json_items)
+// New creates a new semi-naive Engine. The default builtins (@json_get,
+// @json_len, @json_type, @json_slice, @json_each, @json_items, @lower)
 // are always registered; options may override them by name.
 func New(options ...Option) *Engine {
 	e := &Engine{maxIter: defaultMaxIter}
-	registerJSONBuiltins(e)
+	registerDefaultBuiltins(e)
 	for _, o := range options {
 		o(e)
 	}
@@ -283,7 +283,7 @@ func (e *Engine) Compile(ruleset syntax.Ruleset) (datalog.Transformer, error) {
 			if err := checkRuleSafety(r, e.builtins, e.multiBuiltins, e.externals); err != nil {
 				return nil, err
 			}
-			if err := checkRuleVarLimit(r.Head, r.Body); err != nil {
+			if err := checkRuleVarLimit(r.Head, nil, r.Body); err != nil {
 				return nil, err
 			}
 			if e.decls.Len() > 0 {
@@ -304,7 +304,7 @@ func (e *Engine) Compile(ruleset syntax.Ruleset) (datalog.Transformer, error) {
 		if err := checkAggRuleSafety(ar, e.builtins, e.multiBuiltins, e.externals); err != nil {
 			return nil, err
 		}
-		if err := checkRuleVarLimit(ar.Head, ar.Body); err != nil {
+		if err := checkRuleVarLimit(ar.Head, ar.AggTerm, ar.Body); err != nil {
 			return nil, err
 		}
 		if e.decls.Len() > 0 {
@@ -650,15 +650,14 @@ func checkRuleArity(head syntax.Atom, body []syntax.Atom) error {
 	return nil
 }
 
-// checkRuleVarLimit errors when a rule uses more distinct variables than the
-// evaluator's fixed-size substitution supports. Destructuring patterns consume
-// fresh variables for intermediates, so pattern-heavy rules can hit this.
-func checkRuleVarLimit(head syntax.Atom, body []syntax.Atom) error {
-	vars := map[string]bool{}
+// countVarOccurrences counts total occurrences of each variable name across an
+// optional head atom, optional aggregate term, and rule/query body.
+func countVarOccurrences(head *syntax.Atom, aggTerm datalog.Term, body []syntax.Atom) map[string]int {
+	counts := map[string]int{}
 	addTerms := func(terms []datalog.Term) {
 		for _, t := range terms {
 			if v, ok := t.(datalog.Variable); ok {
-				vars[string(v)] = true
+				counts[string(v)]++
 			}
 		}
 	}
@@ -672,16 +671,54 @@ func checkRuleVarLimit(head syntax.Atom, body []syntax.Atom) error {
 			addExpr(e.Right)
 		}
 	}
-	addTerms(head.Terms)
+	if head != nil {
+		addTerms(head.Terms)
+	}
+	if aggTerm != nil {
+		addTerms([]datalog.Term{aggTerm})
+	}
 	for _, a := range body {
 		addTerms(a.Terms)
 		if a.Expr != nil {
 			addExpr(a.Expr)
 		}
 	}
-	if len(vars) > interned.MaxRuleVars {
+	return counts
+}
+
+// wildcardVarSet returns the set of single-occurrence anonymous/don't-care
+// variables that do not need a VarSub slot. Single-occurrence ?0/?1/...
+// (parser-generated from ? and _) are always wildcards; when includeUnderscore
+// is true, single-occurrence _Name don't-care variables are also treated as
+// wildcards. Pattern intermediates always appear at least twice (once in the
+// enclosing atom and once in a desugared @json_* builtin), so they retain slots.
+func wildcardVarSet(counts map[string]int, includeUnderscore bool) map[string]bool {
+	var wildcards map[string]bool
+	for name, n := range counts {
+		if n != 1 {
+			continue
+		}
+		if isAnonymousVar(name) || (includeUnderscore && strings.HasPrefix(name, "_")) {
+			if wildcards == nil {
+				wildcards = make(map[string]bool)
+			}
+			wildcards[name] = true
+		}
+	}
+	return wildcards
+}
+
+// checkRuleVarLimit errors when a rule uses more distinct non-wildcard
+// variables than the evaluator's fixed-size substitution supports.
+// Destructuring patterns consume fresh variables for intermediates (count >= 2),
+// while standalone anonymous `?`/`_`/`_Ignored` wildcards occupy no VarSub slot.
+func checkRuleVarLimit(head syntax.Atom, aggTerm datalog.Term, body []syntax.Atom) error {
+	counts := countVarOccurrences(&head, aggTerm, body)
+	wildcards := wildcardVarSet(counts, true)
+	nonWildcard := len(counts) - len(wildcards)
+	if nonWildcard > interned.MaxRuleVars {
 		return fmt.Errorf("rule %s uses %d distinct variables (including pattern intermediates); the maximum is %d",
-			head.Pred, len(vars), interned.MaxRuleVars)
+			head.Pred, nonWildcard, interned.MaxRuleVars)
 	}
 	return nil
 }

@@ -76,7 +76,8 @@ func (ev *evaluator) evalAggregates(ctx context.Context, aggRules []syntax.Aggre
 			flatIdx = aggRuleIdx[ari]
 		}
 
-		items, negativeBody, varNames, err := ev.compileQueryBody(ar.Body)
+		wildcards := wildcardVarSet(countVarOccurrences(&ar.Head, ar.AggTerm, ar.Body), true)
+		items, negativeBody, joinCount, varNames, err := ev.compileQueryBodyWithWildcards(ar.Body, wildcards)
 		if err != nil {
 			return result, err
 		}
@@ -122,7 +123,11 @@ func (ev *evaluator) evalAggregates(ctx context.Context, aggRules []syntax.Aggre
 		noDelta := interned.InternedFactSet{}
 		noEmitted := interned.InternedFactSet{}
 		var sub interned.VarSub
-		ev.evalBodyRecursiveV(items, negativeBody, varNames, -1, noDelta, memFacts, noEmitted, &sub, 0, func(vs *interned.VarSub) {
+		var matched []interned.InternedFact
+		if ev.rec != nil && joinCount > 0 {
+			matched = make([]interned.InternedFact, joinCount)
+		}
+		ev.evalBodyRecursiveV(items, negativeBody, varNames, -1, noDelta, memFacts, noEmitted, &sub, matched, 0, func(vs *interned.VarSub) {
 			gk := groupKeyHash(vs, groupByIdx)
 			bucket := groups[gk]
 			var g *aggGroup
@@ -164,7 +169,7 @@ func (ev *evaluator) evalAggregates(ctx context.Context, aggRules []syntax.Aggre
 			// determinism buildWitness relies on for plain rules: fixed
 			// rule/join order makes the retained sample stable across runs.
 			if ev.rec != nil && len(g.samples) < witnessSampleCap {
-				g.samples = append(g.samples, buildAggSample(items, negativeBody, vs, ev.dict))
+				g.samples = append(g.samples, buildAggSample(items, negativeBody, vs, matched, ev.dict))
 			}
 		})
 

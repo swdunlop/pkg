@@ -154,6 +154,9 @@ func resolveCompiledTermID(t interned.CompiledTerm, sub *interned.VarSub) (uint6
 		}
 		return 0, false
 	}
+	if t.VarIdx == interned.WildcardVarIdx {
+		return 0, false
+	}
 	return t.ConstID, true
 }
 
@@ -163,6 +166,9 @@ func resolveCompiledTermValue(t interned.CompiledTerm, sub *interned.VarSub, dic
 		if sub.Mask>>uint(t.VarIdx)&1 != 0 {
 			return dict.Resolve(sub.Vals[t.VarIdx]), true
 		}
+		return nil, false
+	}
+	if t.VarIdx == interned.WildcardVarIdx {
 		return nil, false
 	}
 	return dict.Resolve(t.ConstID), true
@@ -903,7 +909,14 @@ type bodyItem struct {
 // comment for why the bounds check belongs there rather than at each of its
 // call sites.
 func compileBody(body []syntax.Atom, dict *interned.Dict, builtins map[string]BuiltinFunc, multiBuiltins map[string]multiBuiltin) (items []bodyItem, negativeBody []interned.CompiledAtom, joinCount int, varMap map[string]int8, err error) {
-	varMap = make(map[string]int8)
+	return compileBodyWithWildcards(body, dict, builtins, multiBuiltins, nil)
+}
+
+func compileBodyWithWildcards(body []syntax.Atom, dict *interned.Dict, builtins map[string]BuiltinFunc, multiBuiltins map[string]multiBuiltin, wildcards map[string]bool) (items []bodyItem, negativeBody []interned.CompiledAtom, joinCount int, varMap map[string]int8, err error) {
+	varMap = make(map[string]int8, len(wildcards))
+	for w := range wildcards {
+		varMap[w] = interned.WildcardVarIdx
+	}
 	items = make([]bodyItem, 0, len(body))
 
 	for _, a := range body {
@@ -916,13 +929,13 @@ func compileBody(body []syntax.Atom, dict *interned.Dict, builtins map[string]Bu
 			negativeBody = append(negativeBody, ca)
 		case a.Pred == "is":
 			registerExprVars(a.Expr, varMap)
-			outVarIdx := int8(-1)
+			outVarIdx := interned.ConstVarIdx
 			if v, ok := a.Terms[0].(datalog.Variable); ok {
 				name := string(v)
 				if idx, exists := varMap[name]; exists {
 					outVarIdx = idx
 				} else {
-					outVarIdx = int8(len(varMap))
+					outVarIdx = interned.NextVarIdx(varMap)
 					varMap[name] = outVarIdx
 				}
 			}
@@ -936,13 +949,13 @@ func compileBody(body []syntax.Atom, dict *interned.Dict, builtins map[string]Bu
 			items = append(items, bodyItem{kind: bodyItemCompare, atom: a, ca: ca})
 		case isBindBuiltin(a, builtins):
 			registerAtomVars(a, varMap)
-			outVarIdx := int8(-1)
+			outVarIdx := interned.ConstVarIdx
 			if v, ok := a.Terms[len(a.Terms)-1].(datalog.Variable); ok {
 				name := string(v)
 				if idx, exists := varMap[name]; exists {
 					outVarIdx = idx
 				} else {
-					outVarIdx = int8(len(varMap))
+					outVarIdx = interned.NextVarIdx(varMap)
 					varMap[name] = outVarIdx
 				}
 			}
@@ -968,6 +981,17 @@ func compileBody(body []syntax.Atom, dict *interned.Dict, builtins map[string]Bu
 		}
 	}
 	return items, negativeBody, joinCount, varMap, nil
+}
+
+// buildVarNames projects only non-wildcard (idx >= 0) variable slots from varMap.
+func buildVarNames(varMap map[string]int8) []string {
+	varNames := make([]string, int(interned.NextVarIdx(varMap)))
+	for name, idx := range varMap {
+		if idx >= 0 {
+			varNames[idx] = name
+		}
+	}
+	return varNames
 }
 
 // evaluator holds per-evaluation state.
@@ -1149,7 +1173,8 @@ func (ev *evaluator) evalRules(ctx context.Context, rules []syntax.Rule, ruleIdx
 		if ruleIdx != nil {
 			cr.flatIdx = ruleIdx[ri]
 		}
-		items, negativeBody, joinCount, varMap, err := compileBody(rule.Body, ev.dict, ev.builtins, ev.multiBuiltins)
+		wildcards := wildcardVarSet(countVarOccurrences(&rule.Head, nil, rule.Body), true)
+		items, negativeBody, joinCount, varMap, err := compileBodyWithWildcards(rule.Body, ev.dict, ev.builtins, ev.multiBuiltins, wildcards)
 		if err != nil {
 			return 0, 0, err
 		}
@@ -1171,10 +1196,7 @@ func (ev *evaluator) evalRules(ctx context.Context, rules []syntax.Rule, ruleIdx
 		// only the per-iteration dispatch below (see "iterations == 0"
 		// below) treats it specially, running it once and never again.
 		cr.body = reorderBody(items, -1)
-		cr.varNames = make([]string, len(varMap))
-		for name, idx := range varMap {
-			cr.varNames[idx] = name
-		}
+		cr.varNames = buildVarNames(varMap)
 		// Precompute joinIdx -> CompiledAtom once from the unordered items;
 		// stable regardless of any particular reordering, so it doesn't need
 		// to be rebuilt per iteration or per delta-designated join.
@@ -1237,6 +1259,10 @@ func (ev *evaluator) evalRules(ctx context.Context, rules []syntax.Rule, ruleIdx
 
 		for _, cr := range compiled {
 			headLatRel := latStore.relFor(cr.head.Pred, cr.head.Arity)
+			var matched []interned.InternedFact
+			if ev.rec != nil && cr.joinCount > 0 {
+				matched = make([]interned.InternedFact, cr.joinCount)
+			}
 			emit := func(sub *interned.VarSub) {
 				fact, fk, ok := interned.HashAndGroundV(cr.head, sub)
 				if !ok {
@@ -1253,7 +1279,7 @@ func (ev *evaluator) evalRules(ctx context.Context, rules []syntax.Rule, ruleIdx
 					factCount++
 					ev.checkFactLimit()
 					if ev.rec != nil {
-						ev.rec.replace(oldFK, winFK, buildWitness(cr.flatIdx, cr.sourceItems, cr.negativeBody, sub, ev.dict))
+						ev.rec.replace(oldFK, winFK, buildWitness(cr.flatIdx, cr.sourceItems, cr.negativeBody, sub, matched, ev.dict))
 					}
 					return
 				}
@@ -1275,14 +1301,14 @@ func (ev *evaluator) evalRules(ctx context.Context, rules []syntax.Rule, ruleIdx
 				// The disabled path (ev.rec == nil) costs exactly this one
 				// nil check.
 				if ev.rec != nil {
-					ev.rec.record(fk, buildWitness(cr.flatIdx, cr.sourceItems, cr.negativeBody, sub, ev.dict))
+					ev.rec.record(fk, buildWitness(cr.flatIdx, cr.sourceItems, cr.negativeBody, sub, matched, ev.dict))
 				}
 			}
 
 			var sub interned.VarSub
 			if iterations == 0 {
 				ev.evalBodyRecursiveV(cr.body, cr.negativeBody, cr.varNames,
-					-1, delta, existing, emitted, &sub, 0, emit)
+					-1, delta, existing, emitted, &sub, matched, 0, emit)
 			} else if cr.joinCount > 0 {
 				// Join-free rules (joinCount == 0) were already fully
 				// evaluated on iteration 0 above -- their derivations don't
@@ -1298,7 +1324,7 @@ func (ev *evaluator) evalRules(ctx context.Context, rules []syntax.Rule, ruleIdx
 					sub = interned.VarSub{}
 					ev.evalBodyRecursiveV(cr.bodyByDelta[deltaJoinIdx], cr.negativeBody, cr.varNames,
 						deltaJoinIdx, delta, existing, emitted,
-						&sub, 0, emit)
+						&sub, matched, 0, emit)
 				}
 			}
 		}
@@ -1334,7 +1360,7 @@ func registerAtomVars(a syntax.Atom, varMap map[string]int8) {
 		if v, ok := t.(datalog.Variable); ok {
 			name := string(v)
 			if _, exists := varMap[name]; !exists {
-				varMap[name] = int8(len(varMap))
+				varMap[name] = interned.NextVarIdx(varMap)
 			}
 		}
 	}
@@ -1350,7 +1376,7 @@ func registerExprVars(expr syntax.Expr, varMap map[string]int8) {
 		if v, ok := e.Term.(datalog.Variable); ok {
 			name := string(v)
 			if _, exists := varMap[name]; !exists {
-				varMap[name] = int8(len(varMap))
+				varMap[name] = interned.NextVarIdx(varMap)
 			}
 		}
 	case syntax.BinExpr:
@@ -1408,6 +1434,9 @@ func (ev *evaluator) evalBindMulti(item bodyItem, sub *interned.VarSub, next fun
 			if err != nil {
 				panic(builtinValueError{pred: item.atom.Pred, err: err})
 			}
+			if t.VarIdx == interned.WildcardVarIdx {
+				continue
+			}
 			if t.VarIdx < 0 {
 				// Constant output position acts as a filter.
 				if t.ConstID != valID {
@@ -1444,6 +1473,7 @@ func (ev *evaluator) evalBodyRecursiveV(
 	existing interned.InternedFactSet,
 	emitted interned.InternedFactSet,
 	sub *interned.VarSub,
+	matched []interned.InternedFact,
 	bodyIdx int,
 	emit func(*interned.VarSub),
 ) {
@@ -1461,7 +1491,7 @@ func (ev *evaluator) evalBodyRecursiveV(
 	switch item.kind {
 	case bodyItemCompare:
 		if checkConstraintV(item.atom.Pred, item.ca.Terms, sub, ev.dict) {
-			ev.evalBodyRecursiveV(body, negativeBody, varNames, deltaJoinIdx, delta, existing, emitted, sub, bodyIdx+1, emit)
+			ev.evalBodyRecursiveV(body, negativeBody, varNames, deltaJoinIdx, delta, existing, emitted, sub, matched, bodyIdx+1, emit)
 		}
 
 	case bodyItemIs:
@@ -1477,16 +1507,20 @@ func (ev *evaluator) evalBodyRecursiveV(
 			return
 		}
 		idx := item.outVarIdx
+		if idx == interned.WildcardVarIdx {
+			ev.evalBodyRecursiveV(body, negativeBody, varNames, deltaJoinIdx, delta, existing, emitted, sub, matched, bodyIdx+1, emit)
+			return
+		}
 		if idx < 0 {
 			return
 		}
 		if sub.Mask>>uint(idx)&1 != 0 {
 			if sub.Vals[idx] == valID {
-				ev.evalBodyRecursiveV(body, negativeBody, varNames, deltaJoinIdx, delta, existing, emitted, sub, bodyIdx+1, emit)
+				ev.evalBodyRecursiveV(body, negativeBody, varNames, deltaJoinIdx, delta, existing, emitted, sub, matched, bodyIdx+1, emit)
 			}
 		} else {
 			sub.Set(int(idx), valID)
-			ev.evalBodyRecursiveV(body, negativeBody, varNames, deltaJoinIdx, delta, existing, emitted, sub, bodyIdx+1, emit)
+			ev.evalBodyRecursiveV(body, negativeBody, varNames, deltaJoinIdx, delta, existing, emitted, sub, matched, bodyIdx+1, emit)
 			sub.Clear(int(idx))
 		}
 
@@ -1496,26 +1530,30 @@ func (ev *evaluator) evalBodyRecursiveV(
 			return
 		}
 		idx := item.outVarIdx
+		if idx == interned.WildcardVarIdx {
+			ev.evalBodyRecursiveV(body, negativeBody, varNames, deltaJoinIdx, delta, existing, emitted, sub, matched, bodyIdx+1, emit)
+			return
+		}
 		if idx < 0 {
 			// Constant output position acts as a filter.
-			if last := item.ca.Terms[item.ca.Arity-1]; last.VarIdx < 0 && last.ConstID == valID {
-				ev.evalBodyRecursiveV(body, negativeBody, varNames, deltaJoinIdx, delta, existing, emitted, sub, bodyIdx+1, emit)
+			if last := item.ca.Terms[item.ca.Arity-1]; last.VarIdx == interned.ConstVarIdx && last.ConstID == valID {
+				ev.evalBodyRecursiveV(body, negativeBody, varNames, deltaJoinIdx, delta, existing, emitted, sub, matched, bodyIdx+1, emit)
 			}
 			return
 		}
 		if sub.Mask>>uint(idx)&1 != 0 {
 			if sub.Vals[idx] == valID {
-				ev.evalBodyRecursiveV(body, negativeBody, varNames, deltaJoinIdx, delta, existing, emitted, sub, bodyIdx+1, emit)
+				ev.evalBodyRecursiveV(body, negativeBody, varNames, deltaJoinIdx, delta, existing, emitted, sub, matched, bodyIdx+1, emit)
 			}
 		} else {
 			sub.Set(int(idx), valID)
-			ev.evalBodyRecursiveV(body, negativeBody, varNames, deltaJoinIdx, delta, existing, emitted, sub, bodyIdx+1, emit)
+			ev.evalBodyRecursiveV(body, negativeBody, varNames, deltaJoinIdx, delta, existing, emitted, sub, matched, bodyIdx+1, emit)
 			sub.Clear(int(idx))
 		}
 
 	case bodyItemBindMulti:
 		ev.evalBindMulti(item, sub, func() {
-			ev.evalBodyRecursiveV(body, negativeBody, varNames, deltaJoinIdx, delta, existing, emitted, sub, bodyIdx+1, emit)
+			ev.evalBodyRecursiveV(body, negativeBody, varNames, deltaJoinIdx, delta, existing, emitted, sub, matched, bodyIdx+1, emit)
 		})
 
 	case bodyItemJoin:
@@ -1526,7 +1564,10 @@ func (ev *evaluator) evalBodyRecursiveV(
 				if ok {
 					fk := interned.InternedFactHash(fact)
 					if _, exists := delta.Index[fk]; exists {
-						ev.evalBodyRecursiveV(body, negativeBody, varNames, deltaJoinIdx, delta, existing, emitted, sub, bodyIdx+1, emit)
+						if matched != nil {
+							matched[item.joinIdx] = fact
+						}
+						ev.evalBodyRecursiveV(body, negativeBody, varNames, deltaJoinIdx, delta, existing, emitted, sub, matched, bodyIdx+1, emit)
 					}
 				}
 				return
@@ -1541,7 +1582,10 @@ func (ev *evaluator) evalBodyRecursiveV(
 					continue
 				}
 				if interned.UnifyV(ca, fact, sub) {
-					ev.evalBodyRecursiveV(body, negativeBody, varNames, deltaJoinIdx, delta, existing, emitted, sub, bodyIdx+1, emit)
+					if matched != nil {
+						matched[item.joinIdx] = *fact
+					}
+					ev.evalBodyRecursiveV(body, negativeBody, varNames, deltaJoinIdx, delta, existing, emitted, sub, matched, bodyIdx+1, emit)
 					sub.Mask = savedMask
 				}
 			}
@@ -1551,9 +1595,15 @@ func (ev *evaluator) evalBodyRecursiveV(
 				if ok {
 					fk := interned.InternedFactHash(fact)
 					if _, exists := existing.Index[fk]; exists {
-						ev.evalBodyRecursiveV(body, negativeBody, varNames, deltaJoinIdx, delta, existing, emitted, sub, bodyIdx+1, emit)
+						if matched != nil {
+							matched[item.joinIdx] = fact
+						}
+						ev.evalBodyRecursiveV(body, negativeBody, varNames, deltaJoinIdx, delta, existing, emitted, sub, matched, bodyIdx+1, emit)
 					} else if _, exists := emitted.Index[fk]; exists {
-						ev.evalBodyRecursiveV(body, negativeBody, varNames, deltaJoinIdx, delta, existing, emitted, sub, bodyIdx+1, emit)
+						if matched != nil {
+							matched[item.joinIdx] = fact
+						}
+						ev.evalBodyRecursiveV(body, negativeBody, varNames, deltaJoinIdx, delta, existing, emitted, sub, matched, bodyIdx+1, emit)
 					}
 				}
 				return
@@ -1568,7 +1618,10 @@ func (ev *evaluator) evalBodyRecursiveV(
 					continue
 				}
 				if interned.UnifyV(ca, fact, sub) {
-					ev.evalBodyRecursiveV(body, negativeBody, varNames, deltaJoinIdx, delta, existing, emitted, sub, bodyIdx+1, emit)
+					if matched != nil {
+						matched[item.joinIdx] = *fact
+					}
+					ev.evalBodyRecursiveV(body, negativeBody, varNames, deltaJoinIdx, delta, existing, emitted, sub, matched, bodyIdx+1, emit)
 					sub.Mask = savedMask
 				}
 			}
@@ -1580,7 +1633,10 @@ func (ev *evaluator) evalBodyRecursiveV(
 					continue
 				}
 				if interned.UnifyV(ca, fact, sub) {
-					ev.evalBodyRecursiveV(body, negativeBody, varNames, deltaJoinIdx, delta, existing, emitted, sub, bodyIdx+1, emit)
+					if matched != nil {
+						matched[item.joinIdx] = *fact
+					}
+					ev.evalBodyRecursiveV(body, negativeBody, varNames, deltaJoinIdx, delta, existing, emitted, sub, matched, bodyIdx+1, emit)
 					sub.Mask = savedMask
 				}
 			}
@@ -1771,9 +1827,9 @@ func joinSelectivityScore(ca interned.CompiledAtom, boundVars uint16) float64 {
 	boundCount := 0
 	for i := range ca.Arity {
 		t := ca.Terms[i]
-		if t.VarIdx < 0 {
+		if t.VarIdx == interned.ConstVarIdx {
 			boundCount++ // constant
-		} else if boundVars>>uint(t.VarIdx)&1 != 0 {
+		} else if t.VarIdx >= 0 && boundVars>>uint(t.VarIdx)&1 != 0 {
 			boundCount++ // already-bound variable
 		}
 	}
@@ -1864,7 +1920,8 @@ func exprVarsBound(expr compiledExpr, boundVars uint16) bool {
 func (ev *evaluator) queryInternedFacts(ctx context.Context, body []syntax.Atom, memFacts interned.InternedFactSet) (_ []interned.InternedSub, err error) {
 	defer recoverEvalError(ctx, &err)
 
-	items, negativeBody, varNames, err := ev.compileQueryBody(body)
+	wildcards := wildcardVarSet(countVarOccurrences(nil, nil, body), false)
+	items, negativeBody, _, varNames, err := ev.compileQueryBodyWithWildcards(body, wildcards)
 	if err != nil {
 		return nil, err
 	}
@@ -1874,27 +1931,22 @@ func (ev *evaluator) queryInternedFacts(ctx context.Context, body []syntax.Atom,
 
 	var results []interned.InternedSub
 	var sub interned.VarSub
-	ev.evalBodyRecursiveV(items, negativeBody, varNames, -1, noDelta, memFacts, noEmitted, &sub, 0, func(vs *interned.VarSub) {
+	ev.evalBodyRecursiveV(items, negativeBody, varNames, -1, noDelta, memFacts, noEmitted, &sub, nil, 0, func(vs *interned.VarSub) {
 		results = append(results, varSubToInternedSub(vs, varNames))
 	})
 	return results, nil
 }
 
-// compileQueryBody compiles and reorders a query/aggregate-rule body,
+// compileQueryBodyWithWildcards compiles and reorders a query/aggregate-rule body,
 // shared by queryInternedFacts and evalAggregates (which runs
 // evalBodyRecursiveV directly, streaming solutions into aggregate groups
 // instead of collecting them into a slice first -- see evalAggregates) so
 // both agree on atom classification and join order.
-func (ev *evaluator) compileQueryBody(body []syntax.Atom) (items []bodyItem, negativeBody []interned.CompiledAtom, varNames []string, err error) {
-	items, negativeBody, _, varMap, err := compileBody(body, ev.dict, ev.builtins, ev.multiBuiltins)
+func (ev *evaluator) compileQueryBodyWithWildcards(body []syntax.Atom, wildcards map[string]bool) (items []bodyItem, negativeBody []interned.CompiledAtom, joinCount int, varNames []string, err error) {
+	items, negativeBody, joinCount, varMap, err := compileBodyWithWildcards(body, ev.dict, ev.builtins, ev.multiBuiltins, wildcards)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, 0, nil, err
 	}
 	items = reorderBody(items, -1)
-
-	varNames = make([]string, len(varMap))
-	for name, idx := range varMap {
-		varNames[idx] = name
-	}
-	return items, negativeBody, varNames, nil
+	return items, negativeBody, joinCount, buildVarNames(varMap), nil
 }

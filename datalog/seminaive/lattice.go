@@ -91,34 +91,7 @@ func flipLatticeOp(op syntax.LatticeOp) syntax.LatticeOp {
 }
 
 func countRuleVars(r syntax.Rule) map[string]int {
-	counts := make(map[string]int)
-	addTerms := func(terms []datalog.Term) {
-		for _, t := range terms {
-			if v, ok := t.(datalog.Variable); ok {
-				counts[string(v)]++
-			}
-		}
-	}
-	var addExpr func(syntax.Expr)
-	addExpr = func(e syntax.Expr) {
-		switch ex := e.(type) {
-		case syntax.TermExpr:
-			if v, ok := ex.Term.(datalog.Variable); ok {
-				counts[string(v)]++
-			}
-		case syntax.BinExpr:
-			addExpr(ex.Left)
-			addExpr(ex.Right)
-		}
-	}
-	addTerms(r.Head.Terms)
-	for _, a := range r.Body {
-		addTerms(a.Terms)
-		if a.Expr != nil {
-			addExpr(a.Expr)
-		}
-	}
-	return counts
+	return countVarOccurrences(&r.Head, nil, r.Body)
 }
 
 type exprSignKind uint8

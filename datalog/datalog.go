@@ -1,7 +1,6 @@
 package datalog
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -90,22 +89,9 @@ func (f *Fact) UnmarshalJSON(data []byte) error {
 	}
 	terms := make([]Constant, len(raw.Terms))
 	for i, elem := range raw.Terms {
-		dec := json.NewDecoder(bytes.NewReader(elem))
-		dec.UseNumber()
-		v, err := decodeStrict(dec)
+		c, err := ParseJSON(elem)
 		if err != nil {
 			return fmt.Errorf("term %d: %w", i, err)
-		}
-		if _, err := dec.Token(); err == nil {
-			return fmt.Errorf("term %d: unexpected trailing JSON data", i)
-		}
-		norm, err := normalizeJSON(v)
-		if err != nil {
-			return fmt.Errorf("term %d: %w", i, err)
-		}
-		c, ok := normalizedToConstant(norm)
-		if !ok {
-			return fmt.Errorf("term %d: unsupported JSON value %T", i, norm)
 		}
 		terms[i] = c
 	}

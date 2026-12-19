@@ -35,6 +35,7 @@ const (
 	kindFloat32
 	kindFloat64
 	kindString
+	kindJSON
 	kindBytes
 	kindTimestampMillis
 	kindTimestampMicros
@@ -73,9 +74,16 @@ func classifyColumn(name string, leafIndex int, col *parquet.Column, repeated bo
 
 	if lt != nil && lt.Value != nil {
 		switch v := lt.Value.(type) {
-		case *format.StringType, *format.EnumType, *format.JsonType:
+		case *format.StringType, *format.EnumType:
 			ci.kind = kindString
 			ci.termType = datalog.TermString
+			return ci, nil
+		case *format.JsonType:
+			// Parquet JSON columns can hold objects, arrays, or JSON scalars
+			// (strings, numbers, booleans, null — e.g. polymorphic registry values),
+			// so declare TermAny while decoding values via datalog.ParseJSON.
+			ci.kind = kindJSON
+			ci.termType = datalog.TermAny
 			return ci, nil
 		case *format.IntType:
 			if v.IsSigned {
@@ -174,6 +182,12 @@ func (ci columnInfo) valueToConstant(v parquet.Value) datalog.Constant {
 		return datalog.Float(v.Double())
 	case kindString:
 		return datalog.String(v.ByteArray())
+	case kindJSON:
+		b := v.ByteArray()
+		if c, err := datalog.ParseJSON(b); err == nil {
+			return c
+		}
+		return datalog.String(b)
 	case kindBytes:
 		b := v.ByteArray()
 		if utf8.Valid(b) {
@@ -306,6 +320,11 @@ func (ci columnInfo) constantToParquetValue(c datalog.Constant) (parquet.Value, 
 		}
 		return parquet.ByteArrayValue([]byte(s)), true
 
+	case kindJSON:
+		// Raw JSON bytes in Bloom filters / statistics depend on writer
+		// formatting and key ordering, not canonical parsed values.
+		return parquet.Value{}, false
+
 	case kindBytes:
 		s, ok := c.(datalog.String)
 		if !ok {
@@ -414,6 +433,9 @@ func (ci columnInfo) decodeStatBytes(b []byte) (datalog.Constant, bool) {
 		return datalog.Float(f), true
 	case kindString:
 		return datalog.String(b), true
+	case kindJSON:
+		// Raw JSON byte ordering does not match parsed JSON value ordering.
+		return nil, false
 	case kindBytes:
 		if utf8.Valid(b) {
 			return datalog.String(b), true

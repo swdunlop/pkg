@@ -134,6 +134,45 @@ func TestDecodedIsACopy(t *testing.T) {
 	}
 }
 
+func TestParseJSON(t *testing.T) {
+	cases := []struct {
+		in   string
+		want Constant
+	}{
+		{`"C:\\Users\\Public\\x.exe"`, String(`C:\Users\Public\x.exe`)},
+		{`26100`, Integer(26100)},
+		{`18446744073709551615`, Uint(18446744073709551615)},
+		{`3.5`, Float(3.5)},
+		{`true`, Bool(true)},
+		{`false`, Bool(false)},
+		{`null`, Null{}},
+	}
+	for _, tc := range cases {
+		got, err := ParseJSON([]byte(tc.in))
+		if err != nil {
+			t.Errorf("ParseJSON(%s): unexpected error: %v", tc.in, err)
+			continue
+		}
+		if got != tc.want {
+			t.Errorf("ParseJSON(%s) = %T(%v), want %T(%v)", tc.in, got, got, tc.want, tc.want)
+		}
+	}
+	comp, err := ParseJSON([]byte(`{"b": 1.0, "a": [true, null]}`))
+	if err != nil {
+		t.Fatalf("ParseJSON object: %v", err)
+	}
+	c, ok := comp.(*Composite)
+	if !ok || c.Canonical() != `{"a":[true,null],"b":1}` {
+		t.Fatalf("ParseJSON object = %T(%v)", comp, comp)
+	}
+	if _, err := ParseJSON([]byte(`{"a":1,"a":2}`)); err == nil {
+		t.Error("ParseJSON should reject duplicate keys")
+	}
+	if _, err := ParseJSON([]byte(`1 2`)); err == nil {
+		t.Error("ParseJSON should reject trailing tokens")
+	}
+}
+
 func TestParseComposite(t *testing.T) {
 	c, err := ParseComposite([]byte(`{"b": 2, "a": 1.0}`))
 	if err != nil {

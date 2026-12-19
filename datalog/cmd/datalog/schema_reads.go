@@ -9,6 +9,7 @@ import (
 
 	"swdunlop.dev/pkg/datalog"
 	"swdunlop.dev/pkg/datalog/jsonfacts"
+	"swdunlop.dev/pkg/datalog/parquetedb"
 	"swdunlop.dev/pkg/datalog/seminaive"
 )
 
@@ -45,15 +46,17 @@ type configDeclaration struct {
 }
 
 type getConfigOutput struct {
-	Sources      []configSource      `json:"sources"`
-	Matchers     []configMatcher     `json:"matchers"`
-	Declarations []configDeclaration `json:"declarations"`
+	Sources      []configSource         `json:"sources"`
+	Matchers     []configMatcher        `json:"matchers"`
+	Declarations []configDeclaration    `json:"declarations"`
+	Tables       []parquetedb.TableSpec `json:"tables,omitempty"`
 }
 
 // getConfig returns the whole schema as structured JSON (design decision 7:
 // "the whole schema as structured JSON... No YAML text in the output"):
 // every source/matcher/declaration with its full item content and current
-// revision. Items are returned in the SAME deterministic order
+// revision, plus parquetedb tables when the session is backed by a Parquet
+// config. Items are returned in the SAME deterministic order
 // serializeConfigYAML would write them in (schema_serialize.go's sort
 // functions), so get_config's output order always matches what a caller
 // would see re-reading the file from disk after any write.
@@ -76,6 +79,9 @@ func (h *mcpHandlers) getConfig(_ getConfigInput) (getConfigOutput, error) {
 	}
 	for i, d := range sorted.Declarations {
 		out.Declarations[i] = configDeclaration{Declaration: d, Revision: h.schemaRev.declarations[declarationKeyOf(d)]}
+	}
+	if h.sess.parquetCfg != nil && len(h.sess.parquetCfg.Tables) > 0 {
+		out.Tables = slices.Clone(h.sess.parquetCfg.Tables)
 	}
 	return out, nil
 }

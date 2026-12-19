@@ -72,10 +72,11 @@ func normalizedToConstant(v any) (Constant, bool) {
 	return nil, false
 }
 
-// ParseComposite decodes JSON text into a [Composite]. Unlike encoding/json,
-// it rejects objects with duplicate keys, since silently keeping one of two
-// conflicting values would corrupt joins.
-func ParseComposite(data []byte) (*Composite, error) {
+// ParseJSON decodes any JSON value (object, array, string, number, bool, or
+// null) into a typed [Constant] using strict duplicate-key checking and
+// canonical numeric normalization (matching [ParseComposite] and
+// [Fact.UnmarshalJSON]).
+func ParseJSON(data []byte) (Constant, error) {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.UseNumber()
 	v, err := decodeStrict(dec)
@@ -86,7 +87,30 @@ func ParseComposite(data []byte) (*Composite, error) {
 	if _, err := dec.Token(); err == nil {
 		return nil, fmt.Errorf("unexpected data after JSON value")
 	}
-	return NewComposite(v)
+	norm, err := normalizeJSON(v)
+	if err != nil {
+		return nil, err
+	}
+	c, ok := normalizedToConstant(norm)
+	if !ok {
+		return nil, fmt.Errorf("unsupported JSON value %T", norm)
+	}
+	return c, nil
+}
+
+// ParseComposite decodes JSON text into a [Composite]. Unlike encoding/json,
+// it rejects objects with duplicate keys, since silently keeping one of two
+// conflicting values would corrupt joins.
+func ParseComposite(data []byte) (*Composite, error) {
+	c, err := ParseJSON(data)
+	if err != nil {
+		return nil, err
+	}
+	comp, ok := c.(*Composite)
+	if !ok {
+		return nil, fmt.Errorf("composite must be a JSON object or array, got %T", c)
+	}
+	return comp, nil
 }
 
 // decodeStrict decodes one JSON value from dec, erroring on duplicate object keys.

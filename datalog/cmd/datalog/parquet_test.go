@@ -1,13 +1,17 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/parquet-go/parquet-go"
 	"swdunlop.dev/pkg/datalog"
+	"swdunlop.dev/pkg/datalog/jsonfacts"
 	"swdunlop.dev/pkg/datalog/syntax"
 )
 
@@ -114,5 +118,134 @@ func TestSessionParquetEndToEnd(t *testing.T) {
 	}
 	if len(sf.Facts) != 1 || sf.Total != 2 || !sf.Truncated {
 		t.Fatalf("sampleFacts = %+v", sf)
+	}
+
+	// Verify get_config surfaces the Parquet tables configuration.
+	h.configPath = cfgPath
+	gc, err := h.getConfig(getConfigInput{})
+	if err != nil {
+		t.Fatalf("getConfig: %v", err)
+	}
+	if len(gc.Tables) != 1 || gc.Tables[0].File != "processes.parquet" {
+		t.Fatalf("getConfig.Tables = %+v, want 1 table processes.parquet", gc.Tables)
+	}
+
+	// Verify all 6 JSONL schema CRUD tools refuse to clobber a Parquet config.
+	if _, err := h.putSource(putSourceInput{File: "x.jsonl"}); !errors.Is(err, errParquetSchemaReadOnly) {
+		t.Errorf("putSource err = %v, want errParquetSchemaReadOnly", err)
+	}
+	if _, err := h.deleteSource(deleteSourceInput{File: "x.jsonl", Revision: 1}); !errors.Is(err, errParquetSchemaReadOnly) {
+		t.Errorf("deleteSource err = %v, want errParquetSchemaReadOnly", err)
+	}
+	if _, err := h.putMatcher(putMatcherInput{Matcher: jsonfacts.Matcher{Predicate: "process"}}); !errors.Is(err, errParquetSchemaReadOnly) {
+		t.Errorf("putMatcher err = %v, want errParquetSchemaReadOnly", err)
+	}
+	if _, err := h.deleteMatcher(deleteMatcherInput{Predicate: "process", Revision: 1}); !errors.Is(err, errParquetSchemaReadOnly) {
+		t.Errorf("deleteMatcher err = %v, want errParquetSchemaReadOnly", err)
+	}
+	if _, err := h.putDeclaration(putDeclarationInput{Declaration: datalog.Declaration{Name: "process"}}); !errors.Is(err, errParquetSchemaReadOnly) {
+		t.Errorf("putDeclaration err = %v, want errParquetSchemaReadOnly", err)
+	}
+	if _, err := h.deleteDeclaration(deleteDeclarationInput{Name: "process", Arity: 4, Revision: 1}); !errors.Is(err, errParquetSchemaReadOnly) {
+		t.Errorf("deleteDeclaration err = %v, want errParquetSchemaReadOnly", err)
+	}
+	afterBytes, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(afterBytes) != cfgYAML {
+		t.Errorf("Parquet config file on disk was modified:\n%s", afterBytes)
+	}
+}
+
+type cliUnnestRow struct {
+	ID   int64    `parquet:"id"`
+	Tags []string `parquet:"tags,list"`
+}
+
+func TestParquetREPLListAndDescribeUnknownCounts(t *testing.T) {
+	dir := t.TempDir()
+
+	// Write one non-empty file with a LIST column and one 0-row file with a LIST column.
+	writeFile := func(name string, rows []cliUnnestRow) {
+		f, err := os.Create(filepath.Join(dir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := parquet.NewGenericWriter[cliUnnestRow](f)
+		if len(rows) > 0 {
+			if _, err := w.Write(rows); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		_ = f.Close()
+	}
+	writeFile("items.parquet", []cliUnnestRow{
+		{ID: 1, Tags: []string{"a", "b", "c"}},
+		{ID: 2, Tags: []string{"d"}},
+	})
+	writeFile("empty.parquet", nil)
+
+	cfgPath := filepath.Join(dir, "parquet.yaml")
+	cfgYAML := `tables:
+  - file: items.parquet
+    predicates:
+      - name: item
+        columns: [id]
+      - name: item_tag
+        columns: [id, tags]
+        unnest: tags
+  - file: empty.parquet
+    predicates:
+      - name: empty_tag
+        columns: [id, tags]
+        unnest: tags
+`
+	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var out bytes.Buffer
+	r := &repl{
+		session: &session{provenanceEnabled: true},
+		out:     &out,
+	}
+	r.setDataSource(cfgPath, dir)
+	if err := r.loadData(); err != nil {
+		t.Fatalf("loadData: %v", err)
+	}
+	if r.dataCloser != nil {
+		defer r.dataCloser.Close()
+	}
+
+	if err := cmdList(r, ""); err != nil {
+		t.Fatalf("cmdList: %v", err)
+	}
+	listOut := out.String()
+	// item/1 is exact (2 facts), item_tag/2 is unnested (~2 rows est., NOT scanned to 4),
+	// and empty_tag/2 is exact (0 facts, NOT dropped!).
+	if !strings.Contains(listOut, "item/1  (2 facts)") {
+		t.Errorf(".list missing exact item/1 count:\n%s", listOut)
+	}
+	if !strings.Contains(listOut, "item_tag/2  (~2 rows est.)") {
+		t.Errorf(".list should show estimated count without scanning unnest:\n%s", listOut)
+	}
+	if !strings.Contains(listOut, "empty_tag/2  (0 facts)") {
+		t.Errorf(".list dropped or miscounted 0-row unnested empty_tag/2:\n%s", listOut)
+	}
+
+	out.Reset()
+	if err := cmdDescribe(r, "item_tag"); err != nil {
+		t.Fatalf("cmdDescribe: %v", err)
+	}
+	descOut := out.String()
+	if strings.Contains(descOut, "-1 facts") {
+		t.Errorf(".describe printed literal -1 facts:\n%s", descOut)
+	}
+	if !strings.Contains(descOut, "item_tag/2  (~2 rows est.)") {
+		t.Errorf(".describe missing estimated row count:\n%s", descOut)
 	}
 }

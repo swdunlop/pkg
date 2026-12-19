@@ -424,7 +424,7 @@ func collectWave2Ranges(
 			cm := &cc.MetaData
 
 			// Page Index (ColumnIndex + OffsetIndex) for filtered column.
-			if !f.col.missing && f.col.kind != kindBytes && cc.ColumnIndexOffset > 0 && cc.ColumnIndexLength > 0 {
+			if !f.col.missing && f.col.kind != kindBytes && f.col.kind != kindJSON && cc.ColumnIndexOffset > 0 && cc.ColumnIndexLength > 0 {
 				ranges = append(ranges, rangereader.ByteRange{
 					Offset: cc.ColumnIndexOffset,
 					Length: int64(cc.ColumnIndexLength),
@@ -439,7 +439,7 @@ func collectWave2Ranges(
 			}
 
 			// Bloom filter (for equality bound filters when BloomFilterLength is present).
-			if !f.col.missing && f.col.kind != kindBytes && f.hasBound && len(f.boundVals) > 0 && len(f.boundVals) <= maxBloomProbes && !f.hasNull && cm.BloomFilterOffset > 0 {
+			if !f.col.missing && f.col.kind != kindBytes && f.col.kind != kindJSON && f.hasBound && len(f.boundVals) > 0 && len(f.boundVals) <= maxBloomProbes && !f.hasNull && cm.BloomFilterOffset > 0 {
 				bfLen := int64(cm.BloomFilterLength)
 				if bfLen <= 0 {
 					// Unknown length (older writer): skip blind over-read.
@@ -538,8 +538,9 @@ func pruneRowGroupTier2(
 
 		// 1. Bloom filter check (for bound values when BloomFilterLength > 0).
 		// Skip kindBytes (non-UTF8 bytes hex-encode to strings in Datalog, so
-		// raw Bloom checks would false-prune) and high-cardinality sets.
-		if f.col.kind != kindBytes && f.hasBound && len(f.boundVals) > 0 && len(f.boundVals) <= maxBloomProbes && !f.hasNull && cm.BloomFilterOffset > 0 && cm.BloomFilterLength > 0 {
+		// raw Bloom checks would false-prune), kindJSON (raw JSON byte formatting
+		// differs from parsed values), and high-cardinality sets.
+		if f.col.kind != kindBytes && f.col.kind != kindJSON && f.hasBound && len(f.boundVals) > 0 && len(f.boundVals) <= maxBloomProbes && !f.hasNull && cm.BloomFilterOffset > 0 && cm.BloomFilterLength > 0 {
 			var bf parquet.BloomFilter
 			if isFileChunk && reader != nil {
 				fbf, err := fcc.BloomFilterFrom(reader)
@@ -650,8 +651,9 @@ func pruneRowGroupTier2(
 
 		// 3. Page Index (ColumnIndex + OffsetIndex) pruning.
 		// Disabled for kindBytes (hex-encoded non-UTF8 bytes do not follow raw
-		// byte order) and unsupported ColumnOrders.
-		if f.col.kind != kindBytes && columnOrderUsable(meta, f.col.leafIndex) && ccMeta.ColumnIndexOffset > 0 && ccMeta.OffsetIndexOffset > 0 {
+		// byte order), kindJSON (raw JSON text order does not match parsed values),
+		// and unsupported ColumnOrders.
+		if f.col.kind != kindBytes && f.col.kind != kindJSON && columnOrderUsable(meta, f.col.leafIndex) && ccMeta.ColumnIndexOffset > 0 && ccMeta.OffsetIndexOffset > 0 {
 			var (
 				colIdx parquet.ColumnIndex
 				offIdx parquet.OffsetIndex

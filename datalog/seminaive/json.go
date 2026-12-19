@@ -2,22 +2,25 @@ package seminaive
 
 import (
 	"iter"
+	"strings"
 
 	"swdunlop.dev/pkg/datalog"
 )
 
-// registerJSONBuiltins installs the composite destructuring builtins. They are
-// registered by every engine (not opt-in) because destructuring patterns in
-// rule text desugar to them, so they must always exist. All of them only
-// produce subterms (or size-bounded derivatives) of their inputs, preserving
-// Datalog's finite-universe termination guarantee.
-func registerJSONBuiltins(e *Engine) {
+// registerDefaultBuiltins installs the always-present binding builtins: the
+// composite destructuring builtins (which destructuring patterns desugar to)
+// and @lower for case-insensitive normalization (e.g. Windows paths and
+// registry values). All of them only produce subterms or idempotent,
+// size-bounded derivatives of their inputs, preserving Datalog's
+// finite-universe termination guarantee.
+func registerDefaultBuiltins(e *Engine) {
 	WithBuiltin("@json_get", jsonGet)(e)
 	WithBuiltin("@json_len", jsonLen)(e)
 	WithBuiltin("@json_type", jsonType)(e)
 	WithBuiltin("@json_slice", jsonSlice)(e)
 	WithMultiBuiltin("@json_each", 1, jsonEach)(e)
 	WithMultiBuiltin("@json_items", 2, jsonItems)(e)
+	WithBuiltin("@lower", stringLower)(e)
 }
 
 // builtinBuiltinArity is the authoritative expected total-arity table
@@ -47,6 +50,20 @@ var builtinBuiltinArity = map[string]int{
 	"@json_slice": 3, // Arr, From, T
 	"@json_each":  2, // Arr, Elem
 	"@json_items": 3, // Obj, K, V
+	"@lower":      2, // Str, Lower
+}
+
+// stringLower implements @lower(Str, Lower), binding Lower to strings.ToLower(Str).
+// Fails on non-string input.
+func stringLower(inputs []datalog.Constant) (datalog.Constant, bool) {
+	if len(inputs) != 1 {
+		return nil, false
+	}
+	s, ok := inputs[0].(datalog.String)
+	if !ok {
+		return nil, false
+	}
+	return datalog.String(strings.ToLower(string(s))), true
 }
 
 // jsonGet implements @json_get(Obj, Key, V) / @json_get(Arr, Idx, V).

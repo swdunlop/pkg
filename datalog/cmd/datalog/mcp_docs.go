@@ -107,7 +107,7 @@ This dialect, beyond textbook Datalog:
     For recursive min/max over cycles, declare a scalar lattice:
     .lattice dist(node, min(hops)).
   - @-sigil builtins (@contains, @starts_with, @ends_with, @regex_match,
-    @time_diff, @json_*) are evaluated by the engine. The same names
+    @lower, @time_diff, @json_*) are evaluated by the engine. The same names
     WITHOUT the sigil are ordinary fact predicates emitted by schema
     matchers, holding only the patterns the schema declared - do not
     confuse them.
@@ -380,6 +380,7 @@ const mcpDatalogSyntaxSummary = `Datalog syntax summary:
                (also: min, max; aggregates are RULES - to answer "how
                 many", put_rule_group an aggregate, then query its head)
   Builtins:    @contains(Str, "needle")   - constraint form (in the body, must hold)
+               @lower(Str, Lower)         - binding form (lowercase normalization)
                @time_diff(T2, T1, D)      - binding form (D is the output)
                The @ sigil is required: contains(X, P) WITHOUT it names a
                matcher-emitted fact predicate that holds only the patterns

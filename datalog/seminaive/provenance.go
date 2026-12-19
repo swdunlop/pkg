@@ -101,8 +101,8 @@ type bodyWitness struct {
 // exact substitution that just satisfied the whole body, including this
 // item) is skipped rather than panicking -- witness capture must never be
 // able to crash an otherwise-successful Transform.
-func buildWitness(flatIdx int, items []bodyItem, negativeBody []interned.CompiledAtom, sub *interned.VarSub, dict *interned.Dict) witness {
-	body, detail := groundBody(items, negativeBody, sub, dict)
+func buildWitness(flatIdx int, items []bodyItem, negativeBody []interned.CompiledAtom, sub *interned.VarSub, matched []interned.InternedFact, dict *interned.Dict) witness {
+	body, detail := groundBody(items, negativeBody, sub, matched, dict)
 	return witness{rule: flatIdx, body: body, detail: detail}
 }
 
@@ -112,10 +112,15 @@ func buildWitness(flatIdx int, items []bodyItem, negativeBody []interned.Compile
 // sampling) -- both need exactly this body/detail shape, differing only in
 // what they wrap it in (a witness vs. a witnessSample). See buildWitness's
 // doc comment above for the per-item grounding rules this implements.
-func groundBody(items []bodyItem, negativeBody []interned.CompiledAtom, sub *interned.VarSub, dict *interned.Dict) (body []bodyWitness, detail []string) {
+func groundBody(items []bodyItem, negativeBody []interned.CompiledAtom, sub *interned.VarSub, matched []interned.InternedFact, dict *interned.Dict) (body []bodyWitness, detail []string) {
 	for _, item := range items {
 		switch item.kind {
 		case bodyItemJoin:
+			if item.joinIdx >= 0 && item.joinIdx < len(matched) {
+				fact := matched[item.joinIdx]
+				body = append(body, bodyWitness{key: interned.InternedFactHash(fact), fact: fact})
+				continue
+			}
 			fact, fk, ok := interned.HashAndGroundV(item.ca, sub)
 			if !ok {
 				continue
@@ -137,8 +142,8 @@ func groundBody(items []bodyItem, negativeBody []interned.CompiledAtom, sub *int
 // items into a witnessSample, the aggregate mirror of buildWitness: same
 // grounding rules (see groundBody), packaged for aggGroup's capped sample
 // slice (see witnessSampleCap) instead of a plain rule's witness.
-func buildAggSample(items []bodyItem, negativeBody []interned.CompiledAtom, sub *interned.VarSub, dict *interned.Dict) witnessSample {
-	body, detail := groundBody(items, negativeBody, sub, dict)
+func buildAggSample(items []bodyItem, negativeBody []interned.CompiledAtom, sub *interned.VarSub, matched []interned.InternedFact, dict *interned.Dict) witnessSample {
+	body, detail := groundBody(items, negativeBody, sub, matched, dict)
 	return witnessSample{body: body, detail: detail}
 }
 
@@ -171,7 +176,9 @@ func groundDetail(item bodyItem, sub *interned.VarSub, dict *interned.Dict) (str
 		var out string
 		if idx >= 0 && sub.Mask>>uint(idx)&1 != 0 {
 			out = detailValue(dict.Resolve(sub.Vals[idx]))
-		} else if last := item.ca.Terms[item.ca.Arity-1]; last.VarIdx < 0 {
+		} else if idx == interned.WildcardVarIdx {
+			return groundAtomString(item.ca, sub, dict), true
+		} else if last := item.ca.Terms[item.ca.Arity-1]; last.VarIdx == interned.ConstVarIdx {
 			out = detailValue(dict.Resolve(last.ConstID))
 		} else {
 			return "", false

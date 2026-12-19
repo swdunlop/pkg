@@ -407,8 +407,8 @@ Both arguments must be bound strings; any other type fails the atom.
 | `@ends_with(Str, Suffix)` | `Str` ends with `Suffix` |
 | `@regex_match(Str, Pattern)` | `Str` matches Go/RE2 regexp `Pattern` |
 
-Matching is case-sensitive. `@regex_match` uses Go's RE2 syntax (no
-backreferences); an invalid pattern fails the atom rather than erroring.
+Matching is case-sensitive. Use the always-registered `@lower(Str, Lower)` binding builtin to normalize strings (such as Windows paths or registry values) to lowercase before joining or matching; `@lower` fails on non-string inputs. `@regex_match` uses Go's RE2 syntax (no
+backreferences) and supports inline `(?i)` flags; an invalid pattern fails the atom rather than erroring.
 Compiled patterns are cached. These four names are reserved and cannot be
 overridden by custom builtins.
 
@@ -568,5 +568,5 @@ pred        := ident | "@" ident
 - Aggregate keywords (contextual): `count`, `sum`, `min`, `max`.
 - Reserved builtins: `@contains`, `@starts_with`, `@ends_with`,
   `@regex_match` (cannot be overridden).
-- Always-present builtins: `@json_get`, `@json_len`, `@json_type`,
+- Always-present builtins: `@lower`, `@json_get`, `@json_len`, `@json_type`,
   `@json_slice`, `@json_each`, `@json_items`.
