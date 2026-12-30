@@ -72,6 +72,7 @@ func main() {
 |---------|-------------|
 | [`datalog`](.) | Core interfaces: `Database`, `Transformer`, term types |
 | [`datalog/syntax`](./syntax) | Parser and abstract syntax tree for Datalog programs |
+| [`datalog/format`](./format) | Canonical Datalog source formatter (`format.Source` / `format.String`) |
 | [`datalog/memory`](./memory) | Dictionary-encoded in-memory database implementation |
 | [`datalog/seminaive`](./seminaive) | Semi-naive evaluation engine with stratified negation |
 | [`datalog/jsonfacts`](./jsonfacts) | JSONL schema loading, pattern matching, and encoding |
@@ -705,6 +706,9 @@ Flags must come **before** positional `.dl` files.
   constant-time bearer token auth (`Authorization: Bearer <token>`), and
   `DATALOG_MCP_TOKEN=<token> datalog mcp --proxy http://127.0.0.1:8080/mcp`
   bridges stdio-only MCP clients.
+- **Formatter CLI:** `datalog fmt [-l] [-d] [-w] [-check] [path ...]` formats `.dl`
+  source files in place into one canonical style (like `go fmt`), or formats
+  stdin to stdout when piped or given `-`.
 - **Rules CLI:** `datalog rules import` / `datalog rules export` convert between
   monolithic `.dl` files and `--rules` directory stores.
 - **Loopback posture:** Single-user, default bind `127.0.0.1`. Reach remotely

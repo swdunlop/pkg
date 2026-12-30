@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 
+	"swdunlop.dev/pkg/datalog/format"
 	"swdunlop.dev/pkg/datalog/seminaive"
 	"swdunlop.dev/pkg/datalog/syntax"
 )
@@ -116,7 +117,7 @@ func (h *mcpHandlers) getRuleGroup(in getRuleGroupInput) (getRuleGroupOutput, er
 type putRuleGroupInput struct {
 	Head     string `json:"head" jsonschema:"the rule group's head predicate name; text must define exactly this head"`
 	Arity    int    `json:"arity" jsonschema:"the rule group's head arity; text must define exactly this arity"`
-	Text     string `json:"text" jsonschema:"the complete .dl text for this ONE rule group (all statements must share this head/arity); verbatim except a trailing newline is added if missing"`
+	Text     string `json:"text" jsonschema:"the complete .dl text for this ONE rule group (all statements must share this head/arity); canonically formatted via datalog/format before writing"`
 	Revision int    `json:"revision" jsonschema:"0 (or omitted) to create a new group; the group's CURRENT revision (from list_rule_groups/get_rule_group) to edit an existing one — any other value is rejected as stale, with the current text/revision returned"`
 }
 
@@ -206,16 +207,15 @@ func (h *mcpHandlers) putRuleGroup(in putRuleGroupInput) (putRuleGroupOutput, er
 			"%s/%d (the head/arity arguments); found %v", in.Head, in.Arity, headsOf(order))
 	}
 	newGroup := groups[wantKey]
-	// verbatimText is what actually lands on disk and in the store's Text
-	// field: in.Text as the caller wrote it (trailing newline(s) trimmed,
-	// matching loadRuleStore's own convention for on-disk content), NOT
-	// newGroup.Text (splitRuleset/renderGroupText's re-rendered canonical
-	// form, which normalizes statement separators to a single '\n' — that
-	// form is Import/Export-only, per rulestore.go's doc comments). Design
-	// decision 2: "the text lands on disk verbatim" — an agent's exact
-	// formatting, comments, and blank lines survive a put_rule_group call
-	// exactly as they would a vim save.
-	verbatimText := strings.TrimRight(in.Text, "\n")
+	// Format the caller's text into canonical Datalog style via format.String
+	// (preserving comments, blank lines, anonymous wildcard spellings, and
+	// destructuring patterns), with the trailing newline trimmed to match
+	// loadRuleStore's in-memory Text convention (writeFileAtomic appends it).
+	formatted, err := format.String(in.Text)
+	if err != nil {
+		return putRuleGroupOutput{}, err
+	}
+	groupText := strings.TrimRight(formatted, "\n")
 
 	current, exists := h.rules.Groups[wantKey]
 	switch {
@@ -295,7 +295,7 @@ func (h *mcpHandlers) putRuleGroup(in putRuleGroupInput) (putRuleGroupOutput, er
 		newRevision = h.rules.deletedHighWater[wantKey] + 1
 	}
 
-	if err := writeFileAtomic(h.rules.Dir, wantKey.filename(), verbatimText); err != nil {
+	if err := writeFileAtomic(h.rules.Dir, wantKey.filename(), groupText); err != nil {
 		return putRuleGroupOutput{}, err
 	}
 
@@ -313,7 +313,7 @@ func (h *mcpHandlers) putRuleGroup(in putRuleGroupInput) (putRuleGroupOutput, er
 	h.rules.Groups[wantKey] = &ruleStoreGroup{
 		Key:      wantKey,
 		File:     wantKey.filename(),
-		Text:     verbatimText,
+		Text:     groupText,
 		Rules:    newGroup.Rules,
 		AggRules: newGroup.AggRules,
 		Lattices: newGroup.Lattices,

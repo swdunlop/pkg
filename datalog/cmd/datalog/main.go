@@ -25,11 +25,16 @@ func main() {
 		fmt.Fprintf(os.Stderr, "  datalog [flags] [file.dl ...]\n")
 		fmt.Fprintf(os.Stderr, "  datalog <subcommand> [flags]\n\n")
 		fmt.Fprintf(os.Stderr, "Subcommands:\n")
+		fmt.Fprintf(os.Stderr, "  fmt     Format Datalog source files in canonical style\n")
 		fmt.Fprintf(os.Stderr, "  mcp     Run an MCP server over stdio\n")
 		fmt.Fprintf(os.Stderr, "  serve   Run the web workbench and HTTP MCP server\n")
 		fmt.Fprintf(os.Stderr, "  rules   Import or export rules/ directory stores\n\n")
 		fmt.Fprintf(os.Stderr, "Flags:\n")
 		flag.PrintDefaults()
+	}
+	if len(os.Args) > 1 && os.Args[1] == "fmt" {
+		runFmt(os.Args[2:])
+		return
 	}
 	// datalog mcp dispatches to the MCP server before pflag.Parse touches
 	// any global state: mcp owns its own flag.FlagSet (see runMCP) so that

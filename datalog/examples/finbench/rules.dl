@@ -21,17 +21,19 @@ transfer(From, To) :- account_transfer(From, To, _).
 %% aggregate if lengths are ever needed.
 reachable(From, To) :- transfer(From, To).
 %% Extending a known chain by one more transfer keeps To reachable.
-reachable(From, To) :- reachable(From, Mid), transfer(Mid, To).
+reachable(From, To) :-
+	reachable(From, Mid),
+	transfer(Mid, To).
 
 % -- Cycle detection -----------------------------------------------
 %% Owner routed money in a loop: two distinct accounts they own are
 %% connected by a chain of transfers, so funds can leave one of
 %% their accounts and return to another.
 cycle(Owner, A1, A2) :-
-    owns(Owner, A1),
-    owns(Owner, A2),
-    A1 != A2,
-    reachable(A1, A2).
+	owns(Owner, A1),
+	owns(Owner, A2),
+	A1 != A2,
+	reachable(A1, A2).
 
 % -- Example queries -----------------------------------------------
 % Find all cycles:

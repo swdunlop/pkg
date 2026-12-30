@@ -13,14 +13,14 @@
 %% Host initiated an SMB connection (destination port 445) from SrcIp
 %% to DstIp -- the transport that lateral movement rides on.
 smb_conn(Host, SrcIp, DstIp) :-
-    net_conn(Host, ?, SrcIp, ?, DstIp, DstPort, ?, ?),
-    contains(DstPort, "445").
+	net_conn(Host, ?, SrcIp, ?, DstIp, DstPort, ?, ?),
+	contains(DstPort, "445").
 
 % -- Remote logon detection --------------------------------------------
 %% User authenticated to TargetHost over the network (logon type 3)
 %% from a remote IP, rather than at the console.
 remote_logon(TargetHost, User, SrcIp, Auth) :-
-    logon(TargetHost, User, ?, "3", SrcIp, ?, Auth).
+	logon(TargetHost, User, ?, "3", SrcIp, ?, Auth).
 
 % -- Admin share usage -------------------------------------------------
 %% A remote IP accessed the C$ administrative share on Host -- the
@@ -28,29 +28,28 @@ remote_logon(TargetHost, User, SrcIp, Auth) :-
 %% anchored at the path separator so only the share actually named C$
 %% matches, not any share name that happens to contain those bytes.
 admin_share(Host, User, Share, Ip) :-
-    share_access(Host, User, Share, Ip),
-    @ends_with(Share, "\\C$").
+	share_access(Host, User, Share, Ip),
+	@ends_with(Share, "\\C$").
 %% ADMIN$ (the Windows directory) counts the same as C$.
 admin_share(Host, User, Share, Ip) :-
-    share_access(Host, User, Share, Ip),
-    @ends_with(Share, "\\ADMIN$").
+	share_access(Host, User, Share, Ip),
+	@ends_with(Share, "\\ADMIN$").
 %% So does IPC$, the named-pipe share remote service control rides on.
 admin_share(Host, User, Share, Ip) :-
-    share_access(Host, User, Share, Ip),
-    @ends_with(Share, "\\IPC$").
+	share_access(Host, User, Share, Ip),
+	@ends_with(Share, "\\IPC$").
 
 % -- Executable drop via share -----------------------------------------
 %% An executable was written onto Host through a file share from a
 %% remote IP -- payload staging, seen from the share telemetry.
 exe_drop(Host, User, Share, Path, Ip) :-
-    share_file(Host, User, Share, Path, Ip, ?),
-    ci_ends_with(Path, ".exe").
+	share_file(Host, User, Share, Path, Ip, ?),
+	ci_ends_with(Path, ".exe").
 
 % -- Privilege escalation indicator ------------------------------------
 %% User was granted special privileges (SeDebugPrivilege etc.) at
 %% logon on Host.
-elevated_logon(Host, User) :-
-    special_priv(Host, User, ?, ?).
+elevated_logon(Host, User) :- special_priv(Host, User, ?, ?).
 
 % -- Kill chain: lateral movement via SMB ------------------------------
 %% The full SMB lateral-movement kill chain fired for one User and
@@ -59,31 +58,31 @@ elevated_logon(Host, User) :-
 %% executable dropped onto the target -- the corroborated shape of
 %% T1021.002 (Remote Services: SMB/Windows Admin Shares).
 lateral_movement(User, SrcIp, TargetHost, Path) :-
-    smb_conn(?, SrcIp, DstIp),
-    remote_logon(TargetHost, User, SrcIp, ?),
-    admin_share(TargetHost, User, ?, SrcIp),
-    exe_drop(TargetHost, User, ?, Path, SrcIp).
+	smb_conn(?, SrcIp, DstIp),
+	remote_logon(TargetHost, User, SrcIp, ?),
+	admin_share(TargetHost, User, ?, SrcIp),
+	exe_drop(TargetHost, User, ?, Path, SrcIp).
 
 % -- Enrichment: elevated lateral movement -----------------------------
 %% The lateral movement ran with special privileges on the target,
 %% upgrading it from suspicious to likely hands-on-keyboard
 %% compromise.
 elevated_lateral_movement(User, SrcIp, TargetHost, Path) :-
-    lateral_movement(User, SrcIp, TargetHost, Path),
-    elevated_logon(TargetHost, User).
+	lateral_movement(User, SrcIp, TargetHost, Path),
+	elevated_logon(TargetHost, User).
 
 % -- File creation on disk (Sysmon-observed) ---------------------------
 %% Sysmon observed an executable created on Host's disk -- host-level
 %% evidence independent of the share telemetry.
 exe_on_disk(Host, Image, Path) :-
-    file_create(Host, Image, Path),
-    ci_ends_with(Path, ".exe").
+	file_create(Host, Image, Path),
+	ci_ends_with(Path, ".exe").
 
 % -- Corroboration: share drop matches file on disk --------------------
 %% The share-dropped executable is corroborated on disk: Sysmon saw a
 %% file create whose path ends with the SMB share path, tying network
 %% and host telemetry to the same artifact.
 confirmed_drop(User, TargetHost, SharePath, DiskPath) :-
-    exe_drop(TargetHost, User, ?, SharePath, ?),
-    exe_on_disk(TargetHost, ?, DiskPath),
-    @ends_with(DiskPath, SharePath).
+	exe_drop(TargetHost, User, ?, SharePath, ?),
+	exe_on_disk(TargetHost, ?, DiskPath),
+	@ends_with(DiskPath, SharePath).

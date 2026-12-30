@@ -105,6 +105,7 @@
 // # Subpackages
 //
 //   - [swdunlop.dev/pkg/datalog/syntax] -- Datalog parser and abstract syntax tree
+//   - [swdunlop.dev/pkg/datalog/format] -- canonical Datalog source formatter
 //   - [swdunlop.dev/pkg/datalog/memory] -- dictionary-encoded in-memory database
 //   - [swdunlop.dev/pkg/datalog/seminaive] -- semi-naive evaluation engine
 //   - [swdunlop.dev/pkg/datalog/jsonfacts] -- JSONL schema loading and encoding

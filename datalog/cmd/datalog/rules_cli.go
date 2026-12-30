@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 
+	"swdunlop.dev/pkg/datalog/format"
 	"swdunlop.dev/pkg/datalog/syntax"
 )
 
@@ -163,12 +164,20 @@ func runRulesExport(args []string) {
 	}
 
 	text := store.export()
+	if text != "" {
+		formatted, err := format.String(text)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "datalog rules export: formatting output: %v\n", err)
+			os.Exit(1)
+		}
+		text = formatted
+	}
 
 	if *out == "" {
-		fmt.Println(text)
+		fmt.Print(text)
 		return
 	}
-	if err := os.WriteFile(*out, []byte(text+"\n"), 0o644); err != nil {
+	if err := os.WriteFile(*out, []byte(text), 0o644); err != nil {
 		fmt.Fprintf(os.Stderr, "datalog rules export: writing %s: %v\n", *out, err)
 		os.Exit(1)
 	}

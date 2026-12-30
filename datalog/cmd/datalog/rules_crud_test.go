@@ -610,8 +610,39 @@ func TestPutRuleGroup_SurvivesReloadFromDisk(t *testing.T) {
 	if g.Revision != 1 {
 		t.Errorf("loadRuleStore (fresh): revision = %d, want 1 (revisions reset on reload)", g.Revision)
 	}
-	if g.Text != `foo("a"). foo("b").` {
-		t.Errorf("loadRuleStore (fresh): text = %q, want %q (content survives)", g.Text, `foo("a"). foo("b").`)
+	if g.Text != "foo(\"a\").\nfoo(\"b\")." {
+		t.Errorf("loadRuleStore (fresh): text = %q, want %q (canonically formatted content survives)", g.Text, "foo(\"a\").\nfoo(\"b\").")
+	}
+}
+
+func TestPutRuleGroup_FormatsCanonicallyPreservingComments(t *testing.T) {
+	h, rulesDir := newCrudTestHandlers(t, map[string]string{
+		"edge_2.dl": "edge(\"a\", \"b\").\n",
+	})
+
+	input := "% comment\n%% Reachability.\nreach(X,Y):-edge(X,Z),reach(Z,Y).\n"
+	out, err := h.putRuleGroup(putRuleGroupInput{Head: "reach", Arity: 2, Text: input, Revision: 0})
+	if err != nil {
+		t.Fatalf("put_rule_group: %v", err)
+	}
+	if out.IsStale {
+		t.Fatalf("unexpected stale rejection: %+v", out)
+	}
+
+	want := "% comment\n%% Reachability.\nreach(X, Y) :-\n\tedge(X, Z),\n\treach(Z, Y).\n"
+	data, err := os.ReadFile(filepath.Join(rulesDir, "reach_2.dl"))
+	if err != nil {
+		t.Fatalf("reading reach_2.dl: %v", err)
+	}
+	if string(data) != want {
+		t.Errorf("reach_2.dl =\n%s\nwant:\n%s", string(data), want)
+	}
+	got, err := h.getRuleGroup(getRuleGroupInput{Head: "reach", Arity: 2})
+	if err != nil {
+		t.Fatalf("get_rule_group: %v", err)
+	}
+	if got.Text != strings.TrimRight(want, "\n") {
+		t.Errorf("get_rule_group.Text =\n%s\nwant:\n%s", got.Text, strings.TrimRight(want, "\n"))
 	}
 }
 

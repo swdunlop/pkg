@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"swdunlop.dev/pkg/datalog/format"
 	"swdunlop.dev/pkg/datalog/syntax"
 )
 
@@ -216,8 +217,9 @@ func checkFilenameCollisions(keys []groupKey) error {
 }
 
 // renderGroupText renders g's canonical file content: each statement's
-// String() form, in g.Stmts order (the original parse order), one per
-// line, joined by a single '\n' with no trailing blank line.
+// String() form in g.Stmts order (the original parse order), formatted via
+// format.String with no trailing newline (matching loadRuleStore's Text
+// convention; importRuleset appends the final '\n' when writing to disk).
 func renderGroupText(g *ruleGroup) string {
 	var buf strings.Builder
 	for i, s := range g.Stmts {
@@ -226,7 +228,11 @@ func renderGroupText(g *ruleGroup) string {
 		}
 		buf.WriteString(s.String())
 	}
-	return buf.String()
+	raw := buf.String()
+	if formatted, err := format.String(raw); err == nil {
+		return strings.TrimRight(formatted, "\n")
+	}
+	return raw
 }
 
 // ruleStoreGroup is one loaded group file: the parsed statements (used by

@@ -605,6 +605,21 @@ func TestImportRulesetWritesGroupFiles(t *testing.T) {
 	if len(store.Order) != 2 {
 		t.Fatalf("expected 2 groups after import, got %d", len(store.Order))
 	}
+
+	// Verify multi-atom rules are imported in canonical formatted style.
+	dir2 := t.TempDir()
+	rs2 := mustParseAll(t, "path(X, Y) :- edge(X, Z), edge(Z, Y).\n")
+	if _, err := importRuleset(rs2, dir2); err != nil {
+		t.Fatalf("importRuleset multi-atom: %v", err)
+	}
+	data, err := os.ReadFile(filepath.Join(dir2, "path_2.dl"))
+	if err != nil {
+		t.Fatalf("reading path_2.dl: %v", err)
+	}
+	wantPath := "path(X, Y) :-\n\tedge(X, Z),\n\tedge(Z, Y).\n"
+	if string(data) != wantPath {
+		t.Errorf("path_2.dl =\n%s\nwant:\n%s", string(data), wantPath)
+	}
 }
 
 // TestDirIsEmpty covers the three states dirIsEmpty must distinguish: does
